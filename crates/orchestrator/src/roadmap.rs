@@ -831,6 +831,28 @@ pub async fn plan_tickets(
     sprint: Option<i32>,
     actor: &str,
 ) -> Result<String> {
+    plan_tickets_pinned(o, tickets, sprint, Pin::Keep, actor).await
+}
+
+/// Where tickets being planned go on the plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pin {
+    /// As they were: a ticket placed by hand in this sprint stays there.
+    Keep,
+    /// Placed by hand in this window (day, session), or, `None`, wherever the plan puts them.
+    At(Option<(i32, i32)>),
+}
+
+/// [`plan_tickets`], placing the tickets as `pin` says in the same transaction: a ticket dropped
+/// on a window of the planner is never planned first and placed after, which would let a start
+/// that falls between the two run it in the wrong window.
+pub async fn plan_tickets_pinned(
+    o: &Arc<Orchestrator>,
+    tickets: &[(String, String)],
+    sprint: Option<i32>,
+    pin: Pin,
+    actor: &str,
+) -> Result<String> {
     ensure!(!tickets.is_empty(), "name at least one ticket");
     ensure!(tickets.len() <= 200, "at most 200 tickets at a time");
     // Under the roadmap's lock, so a read of Jira never runs between finding a ticket's row and
@@ -849,6 +871,25 @@ pub async fn plan_tickets(
             next.name()
         ),
     };
+    // A window is checked before anything changes: in this sprint, and not one already gone.
+    if let Pin::At(Some((d, s))) = pin {
+        let per_day = o.cfg.roadmap.sessions.len() as i32;
+        ensure!(
+            (0..target.days() as i32).contains(&d) && (0..per_day).contains(&s),
+            "that window is not in sprint {}",
+            target.name()
+        );
+        if target.id == current.id {
+            let cells = target.days() as usize * per_day as usize;
+            let now = sprint_clock(o, &target)
+                .await?
+                .cell(per_day as usize, cells);
+            ensure!(
+                (d * per_day + s) as usize >= now,
+                "that window has passed; pick one from now on"
+            );
+        }
+    }
     let open = vec![current.id, next.id];
     let mut planned_keys = Vec::new();
     let mut notes = Vec::new();
@@ -968,16 +1009,31 @@ pub async fn plan_tickets(
         .bind(project)
         .execute(&mut *tx)
         .await?;
+        if let Pin::At(at) = pin {
+            sqlx::query(
+                "update roadmap_items set pinned_day = $2, pinned_session = $3 where id = $1",
+            )
+            .bind(kept)
+            .bind(at.map(|a| a.0))
+            .bind(at.map(|a| a.1))
+            .execute(&mut *tx)
+            .await?;
+        }
         planned_keys.push(key);
     }
     tx.commit().await?;
     if planned_keys.is_empty() {
         bail!("{}", notes.join("; "));
     }
+    let placed = match pin {
+        Pin::At(Some((d, s))) => json!({"day": d, "session": s}),
+        Pin::At(None) => json!("by the plan"),
+        Pin::Keep => Value::Null,
+    };
     o.audit(
         actor,
         "roadmap.plan",
-        json!({"sprint": target.name(), "issues": planned_keys}),
+        json!({"sprint": target.name(), "issues": planned_keys, "placed": placed}),
     )
     .await;
     tick_soon(o);

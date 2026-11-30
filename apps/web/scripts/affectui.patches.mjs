@@ -87,5 +87,42 @@ export const PATCHES = {
       '        {text(value).replace(/^https?:\\/\\//, "")}\n',
       '        {column.display ? column.display(text(value)) : text(value).replace(/^https?:\\/\\//, "")}\n',
     ],
+    // The roadmap shows the ticket of the row clicked beside the table, and drags a row out of the
+    // table onto the planner. Two props: one told when a person moves the active cell to another row, and one that
+    // takes a press on a cell, so the press drags the row instead of a range following the pointer.
+    [
+      '  onSelectionChange?: (ids: string[]) => void;\n  className?: string;\n};',
+      '  onSelectionChange?: (ids: string[]) => void;\n' +
+        '  /** (fleet patch) A person moved the active cell to another row (a click, the keys) */\n' +
+        '  onActiveRowChange?: (id: string | null) => void;\n' +
+        '  /** (fleet patch) Rows are dragged out of the table: a press on a cell picks that cell and comes here with its row, and no range follows the pointer */\n' +
+        '  onRowDrag?: (id: string, e: ReactPointerEvent) => void;\n' +
+        '  className?: string;\n};',
+    ],
+    [
+      '  onSelectionChange,\n  className,\n}: DataTableProps) {',
+      '  onSelectionChange,\n  onActiveRowChange,\n  onRowDrag,\n  className,\n}: DataTableProps) {',
+    ],
+    [
+      '    else if (!sel.current.anchor) setAnchor(sel.current.active ?? { r, c });\n    setActive({ r, c });\n  };',
+      '    else if (!sel.current.anchor) setAnchor(sel.current.active ?? { r, c });\n    setActive({ r, c });\n' +
+        '    // (fleet patch) Told only when a person moves it: a click or a key, never rows changing under it\n' +
+        '    onActiveRowChange?.(view[r]?.id ?? null);\n  };',
+    ],
+    [
+      '      select({ r, c }, e.shiftKey);\n      setDragging(true);\n',
+      '      select({ r, c }, e.shiftKey);\n' +
+        '      // (fleet patch) A row dragged out of the table takes the press; Shift still extends a range\n' +
+        '      if (onRowDrag && !e.shiftKey && view[r]) onRowDrag(view[r].id, e);\n' +
+        '      else setDragging(true);\n',
+    ],
+    [
+      '            data-dragging={dragging || undefined}\n',
+      '            data-dragging={dragging || undefined}\n            data-row-drag={onRowDrag ? "" : undefined}\n',
+    ],
+    [
+      '.ui-dt__table td[data-cell] { cursor: cell; }',
+      '.ui-dt__table td[data-cell] { cursor: cell; }\n.ui-dt__scroll[data-row-drag] td[data-cell] { cursor: grab; }',
+    ],
   ],
 }

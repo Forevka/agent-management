@@ -65,6 +65,7 @@ pub fn router() -> Router<O> {
         .route("/api/retro", get(retro).post(retro_act))
         .route("/api/roadmap", get(roadmap).post(roadmap_act))
         .route("/api/jira", get(jira_issues).post(jira_act))
+        .route("/api/jira/issue", get(jira_issue))
         .route(
             "/api/integrations",
             get(integrations).post(integrations_act),
@@ -1913,6 +1914,21 @@ async fn jira_issues(State(o): State<O>, h: HeaderMap, Query(q): Query<JiraQuery
     Ok(Json(crate::jira_sync::issues_json(&o, &f).await?))
 }
 
+#[derive(Deserialize)]
+struct JiraIssueQuery {
+    project: String,
+    key: String,
+}
+
+/// One ticket as Jira has it now, for its details on the roadmap: the copy holds no
+/// descriptions, so this one read goes to Jira (the orchestrator's credential, scoped to the
+/// project's key). The text is Jira's, shown as text.
+async fn jira_issue(State(o): State<O>, h: HeaderMap, Query(q): Query<JiraIssueQuery>) -> Api {
+    guard!(o, h);
+    let jira = crate::jira::for_project(&o, q.project.trim()).await?;
+    Ok(Json(jira.issue(q.key.trim()).await?))
+}
+
 /// Reading every Jira again now, in full: what the owner presses when the page looks stale.
 async fn jira_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
     guard!(o, h, write);
@@ -1985,7 +2001,26 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
                 })
                 .collect();
             let sprint = a.body["sprint"].as_i64().map(|s| s as i32);
-            let done = crate::roadmap::plan_tickets(&o, &tickets, sprint, "owner").await?;
+            // A ticket dropped on the planner says where it goes, in the same step: `at` is a
+            // window ({day, session}) or null for wherever the plan puts it. Without `at`, a
+            // ticket placed by hand stays where it is.
+            let bad = |m: &str| ApiError(StatusCode::BAD_REQUEST, m.into());
+            let pin = match a.body.get("at") {
+                None => crate::roadmap::Pin::Keep,
+                Some(Value::Null) => crate::roadmap::Pin::At(None),
+                Some(at) => {
+                    let n = |k: &str| at[k].as_i64().and_then(|v| i32::try_from(v).ok());
+                    let (Some(d), Some(s)) = (n("day"), n("session")) else {
+                        return Err(bad("at is {day, session} or null"));
+                    };
+                    let ([_], Some(_)) = (tickets.as_slice(), sprint) else {
+                        return Err(bad("a window takes one ticket, in a named sprint"));
+                    };
+                    crate::roadmap::Pin::At(Some((d, s)))
+                }
+            };
+            let done =
+                crate::roadmap::plan_tickets_pinned(&o, &tickets, sprint, pin, "owner").await?;
             Ok(Json(json!({"done": done})))
         }
         "spread" => {

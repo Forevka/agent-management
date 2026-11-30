@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { MenuButton, SearchField, SectionHead } from '@/components/ui/app-shell'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { DataTable, type DataColumn, type DataRow, type TagTone } from '@/components/ui/data-table'
 import { Page, PageHeader, Row, Split, Stack, Text } from '@/components/fx/layout'
-import { Planner, type PlannerItem } from '@/components/fx/planner'
+import { Planner, PlannerChip, type PlannerDropTarget, type PlannerIncoming, type PlannerItem } from '@/components/fx/planner'
 import { ProjectDot, useProjectColors } from '@/components/fx/project'
+import { Sheet } from '@/components/fx/sheet'
+import { Facts } from '@/components/fx/table'
 import * as api from '../api'
 import type { JiraIssue, JiraPage, Roadmap as RoadmapT, RoadmapItem } from '../api'
 import { ActionButton, ErrorNote, Loaded, When, useApi } from '../ui'
@@ -24,7 +26,11 @@ import { TaskLink } from '../peek'
  * On the right, the planner: the chosen fleet sprint's Claude usage windows and the tickets that
  * fill them, in the look of affectUI's Rate Limit Planner. It shows the orchestrator's plan as it
  * is; dragging a ticket asks it to start that ticket in another window, and the plan follows.
- * Ticket titles are Jira's text, shown as text.
+ *
+ * A click on a ticket opens its details in a sheet over the right edge (the description is read
+ * from Jira then, the rest is the copy); a ticket dragged from the list onto a window of the
+ * planner is planned into that sprint and starts there, and onto the names, wherever it fits.
+ * Ticket titles and descriptions are Jira's text, shown as text.
  */
 
 const PATH = '/api/roadmap'
@@ -115,6 +121,109 @@ export default function Roadmap() {
     return ok
   }
 
+  const hue = useProjectColors()
+  const issues = useMemo(() => new Map((tickets.data?.issues ?? []).map((i) => [`${i.project}:${i.key}`, i])), [tickets.data])
+  // The ticket whose details are open, by its row's id; gone from the list, they close.
+  const [shown, setShown] = useState<string | null>(null)
+  const shownIssue = shown ? (issues.get(shown) ?? null) : null
+  // Only once the list has answered: rows on their way in are not a ticket gone.
+  const gone = !!shown && !shownIssue && !!tickets.data && !tickets.loading
+  useEffect(() => {
+    if (gone) setShown(null)
+  }, [gone])
+
+  /* A row dragged out of the list onto the planner. The table hands over the press; from there the
+     window's pointer events carry it, so nothing in between has to take part. A press that never
+     moves is a click, and opens the ticket's details. */
+  const [drag, setDrag] = useState<{ issue: JiraIssue; x: number; y: number } | null>(null)
+  const dropTarget = useRef<PlannerDropTarget>(null)
+  // A drag still going when the page goes away ends with it, leaving no listener behind.
+  const dragging = useRef<(() => void) | null>(null)
+  useEffect(() => () => dragging.current?.(), [])
+  const dropOn = (i: JiraIssue, cell: number | null) => {
+    const d = board.data
+    if (!d) return
+    const per = d.sessions.length
+    // On a window: placed there by hand. On the names: wherever the plan puts it, any pin gone.
+    const at = cell === null ? null : { day: Math.floor(cell / per), session: cell % per }
+    void act(PATH, 'plan', { tickets: [{ project: i.project, key: i.key }], sprint: d.sprint.id, at })
+  }
+  const pressRow = (id: string, e: ReactPointerEvent) => {
+    const issue = issues.get(id)
+    if (!issue) return
+    dragging.current?.()
+    const from = { x: e.clientX, y: e.clientY }
+    const pointer = e.pointerId
+    // Started or done in Jira: nothing to plan, so a press only ever opens it.
+    const plannable = !issue.roadmap?.task && issue.status_category !== 'done'
+    let started = false
+    let frame = 0
+    const root = document.documentElement
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointer) return
+      // The button came up where this page did not see it (another window took the release):
+      // the drag is over, and nothing is dropped.
+      if ((ev.buttons & 1) === 0) return end(null)
+      const at = { x: ev.clientX, y: ev.clientY }
+      if (!started) {
+        if (!plannable || Math.hypot(at.x - from.x, at.y - from.y) < 6) return
+        started = true
+        setShown(null)
+        root.dataset.fxDragging = ''
+      }
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => setDrag({ issue, ...at }))
+    }
+    const end = (ev: PointerEvent | null) => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', cancel)
+      window.removeEventListener('keydown', esc, true)
+      window.removeEventListener('blur', blur)
+      dragging.current = null
+      cancelAnimationFrame(frame)
+      delete root.dataset.fxDragging
+      if (!started) {
+        if (ev) setShown(id)
+        return
+      }
+      setDrag(null)
+      // Where the pointer is now, asked of the planner itself: the last frame may not be drawn yet.
+      const to = ev ? dropTarget.current?.at(ev.clientX, ev.clientY) : null
+      if (to) dropOn(issue, to.cell)
+    }
+    const up = (ev: PointerEvent) => {
+      if (ev.pointerId === pointer) end(ev)
+    }
+    const cancel = (ev: PointerEvent) => {
+      if (ev.pointerId === pointer) end(null)
+    }
+    const blur = () => end(null)
+    const esc = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || !started) return
+      ev.preventDefault()
+      end(null)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', cancel)
+    window.addEventListener('keydown', esc, true)
+    window.addEventListener('blur', blur)
+    // Ended from outside (the page going away, another press): nothing dropped, no click either.
+    dragging.current = () => end(null)
+  }
+  const incoming: PlannerIncoming | null = drag
+    ? {
+        label: drag.issue.key,
+        title: drag.issue.summary,
+        hue: hue(drag.issue.project),
+        usage: drag.issue.roadmap?.usage ?? 20,
+        x: drag.x,
+        y: drag.y,
+      }
+    : null
+  const open = !!board.data && (board.data.sprint.current || board.data.sprint.next)
+
   return (
     <Page wide>
       <PageHeader
@@ -141,6 +250,9 @@ export default function Roadmap() {
             filters={filters}
             set={set}
             act={act}
+            onRowPress={pressRow}
+            // With the details open, moving through the list (a click, the arrow keys) follows.
+            onActiveRow={(id) => setShown((s) => (s && id ? id : s))}
           />
         }
         end={
@@ -150,11 +262,15 @@ export default function Roadmap() {
                 d={d}
                 act={act}
                 pick={(id) => set('sprint', id === d.current ? '' : String(id), '')}
+                incoming={open ? incoming : null}
+                dropRef={open ? dropTarget : undefined}
               />
             )}
           </Loaded>
         }
       />
+      {incoming && <PlannerChip incoming={incoming} hint={open ? undefined : 'choose this sprint or the next to plan'} />}
+      {shownIssue && <TicketSheet issue={shownIssue} board={board.data} act={act} onClose={() => setShown(null)} />}
     </Page>
   )
 }
@@ -191,12 +307,16 @@ function Tickets({
   filters: f,
   set,
   act,
+  onRowPress,
+  onActiveRow,
 }: {
   state: ReturnType<typeof useApi<JiraPage>>
   board: RoadmapT | null
   filters: Filters
   set: (key: string, value: string, fallback: string) => void
   act: (path: string, op: string, body: unknown) => Promise<boolean>
+  onRowPress: (id: string, e: ReactPointerEvent) => void
+  onActiveRow: (id: string | null) => void
 }) {
   const d = state.data
   const [checked, setChecked] = useState<string[]>([])
@@ -352,7 +472,8 @@ function Tickets({
           </>
         ) : (
           <Text size="1" tone="muted">
-            Pick tickets to plan them into this sprint or the next: anyone&apos;s, in any Jira sprint or the backlog.
+            Click a ticket for its details, drag it onto a window of the planner to start it there, or check several to
+            plan them at once: anyone&apos;s, in any Jira sprint or the backlog.
           </Text>
         )}
       </Row>
@@ -372,6 +493,8 @@ function Tickets({
             tagTones={tones}
             editable={false}
             onSelectionChange={setChecked}
+            onActiveRowChange={onActiveRow}
+            onRowDrag={onRowPress}
           />
         )}
       </Loaded>
@@ -404,10 +527,14 @@ function PlannerPane({
   d,
   act,
   pick,
+  incoming,
+  dropRef,
 }: {
   d: RoadmapT
   act: (path: string, op: string, body: unknown) => Promise<boolean>
   pick: (id: number) => void
+  incoming: PlannerIncoming | null
+  dropRef?: RefObject<PlannerDropTarget | null>
 }) {
   const hue = useProjectColors()
   const per = d.sessions.length
@@ -465,9 +592,11 @@ function PlannerPane({
         limit={d.limit}
         now={now}
         items={items}
+        incoming={incoming}
+        dropRef={dropRef}
         empty={
           d.sprint.current || d.sprint.next
-            ? 'Nothing planned yet: pick tickets on the left and plan them here'
+            ? 'Nothing planned yet: drag tickets here from the list, or pick them there and plan them'
             : 'Nothing ran in this sprint'
         }
         // An old sprint is history: shown, never changed.
@@ -522,9 +651,157 @@ function PlannerPane({
         }
       />
       <Text size="1" tone="muted">
-        Drag a ticket along the sprint to start it in another window; it stays where you put it until you let the plan
-        place it again. A window takes two tickets, up to its usage limit; a bigger ticket runs on into the next windows.
+        Drag a ticket from the list onto a window to start it there, or along the sprint to move it; it stays where you
+        put it until you let the plan place it again. A window takes two tickets, up to its usage limit; a bigger ticket
+        runs on into the next windows.
       </Text>
+    </Stack>
+  )
+}
+
+/** What `/api/jira/issue` answers: the ticket as Jira has it now. All of it is Jira's text. */
+type LiveIssue = { description?: string | null; status?: string | null; assignee?: string | null; reporter?: string | null; due?: string | null }
+
+const dayOf = (at: string | null) => (at ? new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : null)
+
+/** A ticket's details: the copy's fields at once, its description read from Jira when it opens,
+ *  and what can be done with it here. */
+function TicketSheet({
+  issue: i,
+  board,
+  act,
+  onClose,
+}: {
+  issue: JiraIssue
+  board: RoadmapT | null
+  act: (path: string, op: string, body: unknown) => Promise<boolean>
+  onClose: () => void
+}) {
+  const r = i.roadmap
+  const fleet = fleetOf(i)
+  const current = board?.sprints.find((s) => s.id === board.current)
+  const next = board?.sprints.find((s) => s.id === board.next)
+  const plannable = !r?.task && i.status_category !== 'done'
+  const plan = (sprint: number) => act(PATH, 'plan', { tickets: [{ project: i.project, key: i.key }], sprint })
+  const s = i.sprint
+  const jiraSprint = s
+    ? `${s.name ?? s.id}${s.state === 'active' ? ' · active' : s.state === 'future' ? (dayOf(s.starts_at) ? ` · starts ${dayOf(s.starts_at)}` : ' · not started') : s.state ? ` · ${s.state}` : ''}`
+    : 'Backlog'
+  const onRoadmap = r && !['left', 'skipped', 'declined'].includes(r.state) ? board?.sprints.find((x) => x.id === r.sprint) : undefined
+
+  return (
+    <Sheet
+      label="Ticket details"
+      title={
+        <>
+          <ProjectDot slug={i.project} />
+          <a href={i.url} target="_blank" rel="noopener noreferrer" className="fx-link">
+            <Text mono weight="medium">
+              {i.key}
+            </Text>
+          </a>
+        </>
+      }
+      meta={[i.type, i.priority].filter(Boolean).join(' · ') || undefined}
+      onClose={onClose}
+      footer={
+        <>
+          {/* Planned already: only the other sprint is offered, which moves it there. */}
+          {plannable && current && !(r?.state === 'approved' && r.current) && (
+            <BulkButton primary onClick={() => plan(current.id)}>
+              Plan in this sprint
+            </BulkButton>
+          )}
+          {plannable && next && !(r?.state === 'approved' && !r.current) && (
+            <BulkButton onClick={() => plan(next.id)}>Plan in the next sprint</BulkButton>
+          )}
+          {r?.state === 'new' && !r.task && <BulkButton onClick={() => act(PATH, 'decline', { ids: [r.item] })}>Not now</BulkButton>}
+          {r?.state === 'approved' && !r.task && (
+            <BulkButton onClick={() => act(PATH, 'skip', { ids: [r.item] })}>Take off the roadmap</BulkButton>
+          )}
+          <a href={i.url} target="_blank" rel="noopener noreferrer" className="fx-link">
+            <Text size="1">Open in Jira</Text>
+          </a>
+        </>
+      }
+    >
+      <Stack gap="4">
+        <Stack gap="2">
+          <Text as="p" size="3" weight="medium" breakAll style={{ margin: 0 }}>
+            {i.summary}
+          </Text>
+          <Row gap="2">
+            <Badge tone={i.status_category === 'done' ? 'success' : i.status_category === 'indeterminate' ? 'info' : 'neutral'} dot>
+              {i.status ?? 'No status'}
+            </Badge>
+            {fleet && <Badge tone={fleet === 'Waits for you' ? 'warning' : 'neutral'}>{fleet}</Badge>}
+          </Row>
+        </Stack>
+        <Facts
+          items={[
+            ['Jira sprint', jiraSprint],
+            ['Assignee', i.me ? 'You' : (i.assignee?.name ?? 'Unassigned')],
+            ['Reporter', i.reporter ?? '—'],
+            ...(i.parent ? [['Parent', i.parent] as [ReactNode, ReactNode]] : []),
+            ...(i.labels.length ? [['Labels', i.labels.join(', ')] as [ReactNode, ReactNode]] : []),
+            ['Updated', <When at={i.updated} />],
+            [
+              'Fleet',
+              r?.task ? (
+                <span>
+                  Task <TaskLink id={r.task.id}>{r.task.key}</TaskLink>
+                  {r.task.status ? ` · ${r.task.status}` : ''}
+                </span>
+              ) : onRoadmap ? (
+                `${r?.state === 'new' ? 'Suggested for ' : ''}${r?.current ? 'this sprint' : 'the next sprint'} ${onRoadmap.name}${r?.usage != null ? ` · ${r.usage}% of a window` : ''}`.replace(/^t/, 'T')
+              ) : (
+                'Not on the roadmap'
+              ),
+            ],
+          ]}
+        />
+        {/* Its own part, one per ticket: nothing of the last ticket's read (an error) shows here. */}
+        <Description key={`${i.project}:${i.key}`} project={i.project} jiraKey={i.key} />
+      </Stack>
+    </Sheet>
+  )
+}
+
+/** A ticket's description and due date, read from Jira. Asked only once the owner stays on a
+ *  ticket for a moment: moving through the list with the keys reads Jira once, not per row. */
+function Description({ project, jiraKey }: { project: string; jiraKey: string }) {
+  const [path, setPath] = useState<string | null>(null)
+  useEffect(() => {
+    const t = window.setTimeout(
+      () => setPath(`${JIRA}/issue?project=${encodeURIComponent(project)}&key=${encodeURIComponent(jiraKey)}`),
+      250,
+    )
+    return () => window.clearTimeout(t)
+  }, [project, jiraKey])
+  const live = useApi<LiveIssue>(path)
+  const text = live.data?.description?.trim()
+  return (
+    <Stack gap="2">
+      <Text size="1" weight="medium" tone="muted">
+        Description{live.data?.due ? ` · due ${dayOf(live.data.due)}` : ''}
+      </Text>
+      {live.error ? (
+        <Text size="1" tone="danger" breakAll>
+          Could not read it from Jira: {live.error}
+        </Text>
+      ) : !live.data ? (
+        <Text size="1" tone="muted">
+          Reading it from Jira…
+        </Text>
+      ) : text ? (
+        <Text as="p" size="2" breakAll style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
+          {text}
+        </Text>
+      ) : (
+        <Text size="1" tone="muted">
+          No description.
+        </Text>
+      )}
     </Stack>
   )
 }

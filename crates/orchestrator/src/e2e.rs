@@ -2312,6 +2312,16 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .expect(1)
         .mount(&jira)
         .await;
+    // A ticket's details on the roadmap read its description from Jira.
+    Mock::given(method("GET"))
+        .and(path("/rest/api/2/issue/ROAD-7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "key": "ROAD-7",
+            "fields": {"summary": "Someone else's", "description": "Steps:\n1. Open it",
+                       "status": {"name": "To Do"}},
+        })))
+        .mount(&jira)
+        .await;
 
     // The owner already handed ROAD-5 to the fleet: the roadmap takes that task as its work.
     let by_hand = crate::tasks::create_task(
@@ -2583,6 +2593,56 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap_err();
     assert!(far.to_string().contains("next one"), "{far}");
+    // A ticket dragged from the list onto a window of the planner: planned into that sprint and
+    // placed there in the same step. Into the next sprint, which never starts during the test.
+    let road6 = || async {
+        sqlx::query_as::<_, (i64, String, Option<i32>, Option<i32>)>(
+            "select sprint_id::bigint, state, pinned_day, pinned_session from roadmap_items
+              where jira_key = 'ROAD-6'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let last_day = sprint.days() as i32 - 1;
+    let drop_at = |at: Value| {
+        json!({"op": "plan", "body": {"tickets": [{"project": "road", "key": "ROAD-6"}],
+                                      "sprint": next, "at": at}})
+    };
+    api_post(
+        o,
+        "/api/roadmap",
+        drop_at(json!({"day": last_day, "session": 0})),
+    )
+    .await;
+    assert_eq!(
+        road6().await,
+        (next, "approved".into(), Some(last_day), Some(0))
+    );
+    // A window outside the sprint is refused before anything changes.
+    let (status, _) = api_post_status(
+        o,
+        "/api/roadmap",
+        drop_at(json!({"day": 999, "session": 0})),
+    )
+    .await;
+    assert_ne!(status, 200);
+    assert_eq!(road6().await.2, Some(last_day), "the refused drop moved it");
+    // So are a window for several tickets, and a window that is not one.
+    for body in [
+        json!({"op": "plan", "body": {"tickets": [{"project": "road", "key": "ROAD-6"},
+                                                  {"project": "road", "key": "ROAD-7"}],
+                                      "sprint": next, "at": {"day": 0, "session": 0}}}),
+        drop_at(json!({"day": 4_294_967_296_i64, "session": 0})),
+    ] {
+        assert_eq!(api_post_status(o, "/api/roadmap", body).await.0, 400);
+    }
+    // Dropped on the names: wherever the plan puts it, the pin gone.
+    api_post(o, "/api/roadmap", drop_at(Value::Null)).await;
+    assert_eq!(road6().await, (next, "approved".into(), None, None));
+    // Its details: the description, read from Jira for the owner.
+    let live = api_get(o, "/api/jira/issue?project=road&key=ROAD-7").await;
+    assert_eq!(live["description"], "Steps:\n1. Open it", "{live}");
     // "Spread out" lets the plan place what the owner placed by hand.
     let road2 = sqlx::query_scalar::<_, i64>(
         "select id from roadmap_items where sprint_id = $1 and jira_key = 'ROAD-2'",

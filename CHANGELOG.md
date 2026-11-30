@@ -7,6 +7,17 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Roadmap: a ticket's details, and dragging tickets onto the planner.** A click on a ticket
+  in the list opens its details in a panel over the right edge: its Jira sprint, assignee,
+  reporter, labels, where it stands with the fleet, buttons to plan it, and its description,
+  read from Jira as the panel opens. With the panel open, the arrow keys move through the
+  list. Pressing a ticket and dragging it no longer selects cells: it carries the ticket onto
+  the planner, which shows where it would start. Dropped on a window of this sprint or the
+  next, the ticket is planned into that sprint and starts there; dropped on the names, the
+  plan places it. Escape cancels a drag.
+
+## v0.2.27 — 2026-11-30
+
 - **A real away mode.** `/away` (until `/back`), `/away 2026-12-07` or `/away 7d`, the web's
   account menu, or a card the orchestrator proposes when you tell it you are on holiday. While
   you are away your phone stays silent (everything is still posted), habits, workflow ticks and

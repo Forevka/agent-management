@@ -1,4 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from 'react'
+import { createPortal } from 'react-dom'
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from 'react'
 
 /*
  * Planner – a sprint's Claude usage windows, and the tickets that fill them.
@@ -13,7 +14,9 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSP
  * The plan itself is the orchestrator's (`roadmap.rs`): this only shows it, and says where the
  * owner wants a ticket. Dragging a bar (or the arrow keys on it) asks `onMove` to start the ticket
  * in another window; the bar stays where it was dropped until the next plan arrives. What started
- * is history and never moves, nor does anything into a window that has already passed.
+ * is history and never moves, nor does anything into a window that has already passed. A ticket
+ * dragged in from beside the planner (`incoming`) gets a dashed lane where it would start, and the
+ * dragging side asks `dropRef` where its release landed.
  *
  * Ours, to the same contract as everything in `fx/`: one file, styles injected beside it, `data-*`
  * for states, colours from `--aui-*` tokens and the project hues, dark mode by ancestor, reduced
@@ -74,7 +77,19 @@ export type PlannerProps = {
   footer?: ReactNode
   empty?: ReactNode
   className?: string
+  /** A ticket dragged in from outside (a list beside the planner), with the pointer's place on
+   *  the screen: the planner shows where it would start. Only where `dropRef` is given. */
+  incoming?: PlannerIncoming | null
+  /** What the dragging side asks on release: where a pointer at (x, y) drops onto this planner. */
+  dropRef?: Ref<PlannerDropTarget>
 }
+
+export type PlannerIncoming = { label: string; title?: string; hue?: string; usage: number; x: number; y: number }
+
+/** Where a drop lands: `cell` is the window it starts in, or null over the names, where the plan
+ *  places it. Null as a whole: not over the planner. */
+export type PlannerDrop = { cell: number | null } | null
+export type PlannerDropTarget = { at: (x: number, y: number) => PlannerDrop }
 
 /** How far above the limit the chart reaches, so an overflow has room to show. */
 const HEADROOM = 1.3
@@ -100,6 +115,8 @@ export function Planner({
   footer,
   empty,
   className,
+  incoming,
+  dropRef,
 }: PlannerProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const per = Math.max(1, sessions.length)
@@ -187,6 +204,28 @@ export function Planner({
     el.scrollLeft = Math.max(0, (from - per) * cellW)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [days.length, per])
+
+  /* ---------- A ticket dragged in from outside ---------- */
+  const root = useRef<HTMLDivElement>(null)
+  /** Read from the layout at the moment it is asked, so a release right after a move lands where
+   *  the pointer is, not where the last render thought it was. */
+  const dropAt = (x: number, y: number): PlannerDrop => {
+    // Over the sprint itself (the chart, the days, the lanes), not its head or its foot.
+    const box = scroller.current?.getBoundingClientRect()
+    const lane = track.current?.getBoundingClientRect()
+    if (!box || !lane || x < box.left || x > box.right || y < box.top || y > box.bottom) return null
+    // The names stay put over the sprint scrolled beneath them: a drop there is not on a window.
+    const names = root.current?.querySelector('.fx-planner__row--axis > .fx-planner__corner')?.getBoundingClientRect()
+    if (names && x < names.right) return { cell: null }
+    return { cell: clampCell(Math.floor((x - lane.left) / (lane.width / cells))) }
+  }
+  useImperativeHandle(dropRef, () => ({ at: dropAt }))
+  const [drop, setDrop] = useState<PlannerDrop>(null)
+  useLayoutEffect(() => {
+    setDrop(incoming && dropRef ? dropAt(incoming.x, incoming.y) : null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [incoming?.x, incoming?.y, !!dropRef, cells, from])
+  const dropSpan = incoming ? Math.max(1, Math.ceil(incoming.usage / limit)) : 1
 
   /* ---------- Dragging and keys ---------- */
   const grab = useRef<{ id: string; x: number; start: number; cell: number; moved: boolean } | null>(null)
@@ -311,7 +350,13 @@ export function Planner({
   const style = { '--fx-pl-cells': cells, '--fx-pl-min': `${cells * CELL_MIN}px` } as CSSProperties
 
   return (
-    <div className={['fx-planner', className].filter(Boolean).join(' ')} data-over={over.length ? '' : undefined} style={style}>
+    <div
+      ref={root}
+      className={['fx-planner', className].filter(Boolean).join(' ')}
+      data-over={over.length ? '' : undefined}
+      data-drop={drop ? (drop.cell === null ? 'plan' : 'cell') : incoming && dropRef ? 'near' : undefined}
+      style={style}
+    >
       <style href="fx-planner" precedence="default">
         {css}
       </style>
@@ -387,7 +432,15 @@ export function Planner({
                   <b>Now</b>
                 </span>
               )}
-              {hover !== null && (
+              {drop?.cell != null && (
+                <i
+                  className="fx-planner__drop-col"
+                  style={{ left: pct(drop.cell), width: pct(Math.min(dropSpan, cells - drop.cell)) }}
+                  data-project={incoming?.hue}
+                  aria-hidden="true"
+                />
+              )}
+              {hover !== null && !drop && (
                 <span className="fx-planner__tip" data-side={hover > cells * 0.7 ? 'left' : undefined} style={{ left: pct(hover + 0.5) }} aria-hidden="true">
                   {when(hover)} · {Math.round(load.used[hover])}%
                   {items
@@ -511,7 +564,35 @@ export function Planner({
                 </div>
               )
             })}
-            {!items.length && (
+            {/* The ticket being dragged in, as the lane it would get */}
+            {incoming && dropRef && (
+              <div className="fx-planner__row fx-planner__lane fx-planner__ghost" data-project={incoming.hue} data-on={drop ? '' : undefined} aria-hidden="true">
+                <div className="fx-planner__who">
+                  <span className="fx-planner__dot" />
+                  <span className="fx-planner__name">
+                    <b>{incoming.label}</b>
+                    {incoming.title && <span>{incoming.title}</span>}
+                  </span>
+                  <span className="fx-planner__at">
+                    <span>{drop ? (drop.cell === null ? 'Where it fits' : short(drop.cell)) : 'Drop here'}</span>
+                    <span>{incoming.usage}%</span>
+                  </span>
+                </div>
+                <div className="fx-planner__slot">
+                  {drop?.cell != null ? (
+                    <span
+                      className="fx-planner__bar fx-planner__bar--ghost"
+                      style={{ left: pct(drop.cell), width: pct(Math.min(dropSpan, cells - drop.cell)) }}
+                    />
+                  ) : (
+                    <span className="fx-planner__none">
+                      {drop ? 'The plan puts it where it fits' : 'Drop on a window to start it there'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+            {!items.length && !(incoming && dropRef) && (
               <div className="fx-planner__row fx-planner__lane fx-planner__empty">
                 <span className="fx-planner__corner" />
                 <p>{empty ?? 'Nothing planned in this sprint yet'}</p>
@@ -647,6 +728,23 @@ function Details({
         </button>
       </div>
     </div>
+  )
+}
+
+/** What follows the pointer while a ticket is dragged onto a planner from beside it. On the body,
+ *  so no scrolling or clipping ancestor holds it back. */
+export function PlannerChip({ incoming, hint }: { incoming: PlannerIncoming; hint?: string }) {
+  return createPortal(
+    <div className="fx-planner-chip" data-project={incoming.hue} style={{ left: incoming.x, top: incoming.y }} aria-hidden="true">
+      <style href="fx-planner" precedence="default">
+        {css}
+      </style>
+      <i />
+      <b>{incoming.label}</b>
+      {incoming.title && <span>{incoming.title}</span>}
+      {hint && <em>{hint}</em>}
+    </div>,
+    document.body,
   )
 }
 
@@ -804,6 +902,28 @@ const css = /* css */ `
 .fx-planner__square:hover { color: var(--fx-pl-ink); }
 .fx-planner__square > svg { width: 14px; height: 14px; }
 .fx-planner__empty { height: 64px; }
+
+/* A ticket dragged in from beside the planner: the card says it takes it, a column and a dashed
+   lane show where it would start. */
+.fx-planner { transition: box-shadow 160ms ease; }
+.fx-planner[data-drop] { box-shadow: var(--fx-pl-shadow), 0 0 0 1.5px color-mix(in srgb, var(--fx-pl-focus) 35%, transparent); }
+.fx-planner[data-drop='cell'], .fx-planner[data-drop='plan'] { box-shadow: var(--fx-pl-shadow), 0 0 0 2px var(--fx-pl-focus); }
+.fx-planner__drop-col { position: absolute; top: 0; bottom: 0; z-index: 2; border-radius: 4px; background: color-mix(in srgb, var(--fx-project, var(--fx-pl-focus)) 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fx-project, var(--fx-pl-focus)) 60%, transparent); pointer-events: none; }
+.fx-planner__ghost { animation: fx-planner-open 140ms var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1)); }
+.fx-planner__ghost .fx-planner__none { color: var(--fx-pl-muted); }
+.fx-planner__bar--ghost { cursor: inherit; background: color-mix(in srgb, var(--fx-project, var(--fx-pl-focus)) 12%, transparent); box-shadow: none; outline: 1.5px dashed var(--fx-project, var(--fx-pl-focus)); outline-offset: -1.5px; transition: left 90ms ease, width 90ms ease; }
+
+/* While a ticket is dragged in, the whole window grabs it and selects nothing (the dragging side
+   sets the attribute on the root). */
+:root[data-fx-dragging], :root[data-fx-dragging] * { cursor: grabbing !important; user-select: none !important; }
+
+/* What follows the pointer while a ticket is dragged (see PlannerChip). */
+.fx-planner-chip { position: fixed; z-index: 1000; display: flex; align-items: center; gap: 8px; max-width: 320px; padding: 6px 10px 6px 8px; border-radius: var(--aui-radius, 10px); background: var(--aui-overlay, #ffffff); box-shadow: var(--aui-shadow-popover, 0 0 0 1px rgba(0, 0, 0, 0.06), 0 18px 40px -12px rgba(0, 0, 0, 0.18)); color: var(--aui-ink, #171717); font-size: 12.5px; line-height: 18px; pointer-events: none; transform: translate(14px, 10px) rotate(-1.5deg); }
+:where(.dark, [data-theme='dark']) .fx-planner-chip { background: var(--aui-overlay, #19191b); color: var(--aui-ink, #ededed); }
+.fx-planner-chip > i { flex: none; width: 8px; height: 8px; border-radius: 999px; background: var(--fx-project, var(--aui-border-strong, #d4d4d8)); }
+.fx-planner-chip > b { flex: none; font-weight: 600; font-family: var(--aui-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); }
+.fx-planner-chip > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--aui-muted, #737373); }
+.fx-planner-chip > em { flex: none; font-style: normal; font-size: 11.5px; color: var(--aui-muted, #737373); }
 .fx-planner__empty > p { align-self: center; padding-left: 8px; font-size: 12.5px; }
 
 .fx-planner__details { margin: 4px 16px 12px; padding: 12px 14px; border-radius: var(--aui-radius-lg, 12px); background: var(--fx-pl-pop); box-shadow: var(--fx-pl-shadow-pop); display: flex; flex-direction: column; gap: 8px; color: var(--fx-pl-muted); animation: fx-planner-open 160ms var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1)); }
@@ -830,6 +950,7 @@ const css = /* css */ `
 @media (max-width: 640px) { .fx-planner { --fx-pl-who: 128px; } .fx-planner__name > span, .fx-planner__at { display: none; } }
 @media (prefers-reduced-motion: reduce) {
   .fx-planner__bar, .fx-planner__stack, .fx-planner__seg, .fx-planner__badge, .fx-planner__tools { transition: none; }
-  .fx-planner__details { animation: none; }
+  .fx-planner__details, .fx-planner__ghost { animation: none; }
+  .fx-planner, .fx-planner__bar--ghost { transition: none; }
 }
 `
