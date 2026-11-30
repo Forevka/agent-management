@@ -66,4 +66,26 @@ export const PATCHES = {
       'aria-expanded={open} aria-label={label ? `${label}: ${current?.label ?? ""}` : undefined} onClick={() => toggle()}>',
     ],
   ],
+  'data-table.tsx': [
+    // Data Table takes its rows once, as a spreadsheet's starting data. The roadmap's ticket list
+    // is the fleet's copy of Jira, read again every minute: the table follows the rows it is given
+    // (read only there, so there is no edit of its own to lose).
+    [
+      '  const [rows, setRowsState] = useState(initialRows);\n',
+      '  const [rows, setRowsState] = useState(initialRows);\n' +
+        '  // (fleet patch) Newer rows from the caller replace the shown ones\n' +
+        '  useEffect(() => setRowsState(initialRows), [initialRows]);\n',
+    ],
+    // A link cell shows its whole URL; a ticket's is shown as its key.
+    [
+      '  /** false makes the column read only – edits, pastes and clears skip it */\n  editable?: boolean;\n',
+      '  /** false makes the column read only – edits, pastes and clears skip it */\n  editable?: boolean;\n' +
+        '  /** (fleet patch) What a link cell shows for its URL – defaults to the URL */\n' +
+        '  display?: (url: string) => string;\n',
+    ],
+    [
+      '        {text(value).replace(/^https?:\\/\\//, "")}\n',
+      '        {column.display ? column.display(text(value)) : text(value).replace(/^https?:\\/\\//, "")}\n',
+    ],
+  ],
 }

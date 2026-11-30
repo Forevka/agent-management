@@ -2,9 +2,11 @@
 //!
 //! The fleet keeps sprints of its own (`S-1`, `S-2`, …), two weeks each by default, so one plan
 //! covers every project whatever their Jira sprints look like. Every `FLEET_ROADMAP_SYNC_MINUTES`
-//! it reads each project's sprint from Jira — the tickets `jira sprint` already means: the
-//! board's active sprint (or every open one), assigned to the owner's account — and keeps them as
-//! the current sprint's **items**.
+//! it reads, from the fleet's copy of Jira, the owner's tickets in each project's active and
+//! future Jira sprints, and keeps them as the current sprint's **items**. The owner also plans
+//! any ticket of the copy by hand into the current sprint or the next ([`plan_tickets`]). Which
+//! fleet sprint a ticket is in is the owner's choice and decides when it may start; its Jira
+//! sprint is only shown.
 //!
 //! Each day of a sprint is cut into Claude usage windows (`FLEET_ROADMAP_SESSIONS`, five hours
 //! each), and each item carries an estimate of how much of one window it takes. The plan is
@@ -111,20 +113,19 @@ pub struct ItemRow {
     pub jira_review_at: Option<chrono::DateTime<Utc>>,
     /// Why the last start failed, while it keeps failing (shown on the page).
     pub start_error: Option<String>,
-    /// Its Jira sprint, and when a sprint not started yet starts (it waits until then).
+    /// Its Jira sprint, shown beside it. `not_before` is when a Jira sprint not started yet
+    /// starts: still written, for a release before v0.2.27 (which made tickets wait for it) to
+    /// read after a rollback, and read by nothing now.
     pub jira_sprint_id: Option<i64>,
     pub jira_sprint_name: Option<String>,
     pub jira_sprint_state: Option<String>,
     pub not_before: Option<chrono::DateTime<Utc>>,
-    /// `owner`: added by hand on the Jira page; null: one of the owner's own tickets.
+    /// `owner`: the owner planned it by hand (the roadmap's ticket list, or the Jira page), and
+    /// it stays theirs whoever holds it in Jira; null: one of the owner's own Jira tickets.
     pub origin: Option<String>,
     /// The status of its task, when [`items`] read it (not a column of the table).
     #[sqlx(default)]
     pub task_status: Option<String>,
-    /// `not_before`'s date in the fleet's calendar, when [`items`] read it: a sprint starting at
-    /// midnight in Kyiv starts that day, not the one before.
-    #[sqlx(default)]
-    pub not_before_day: Option<NaiveDate>,
 }
 
 /// Where the clock is in a sprint: the window running now (`open`), or, between windows, the
@@ -324,6 +325,19 @@ pub async fn current_sprint(o: &Orchestrator) -> Result<SprintRow> {
     {
         return Ok(s);
     }
+    // A first sprint set to start later is the upcoming one: the earliest that has not begun,
+    // never the latest (once the next sprint exists, taking the latest would make each call
+    // skip ahead one more sprint).
+    if let Some(s) = sqlx::query_as::<_, SprintRow>(
+        "select id, starts_on, ends_on from sprints where starts_on > $1
+         order by starts_on limit 1",
+    )
+    .bind(today)
+    .fetch_optional(&o.db)
+    .await?
+    {
+        return Ok(s);
+    }
     let days = o.cfg.roadmap.sprint_days;
     let latest: Option<SprintRow> = sqlx::query_as(
         "select id, starts_on, ends_on from sprints order by starts_on desc limit 1",
@@ -331,7 +345,6 @@ pub async fn current_sprint(o: &Orchestrator) -> Result<SprintRow> {
     .fetch_optional(&o.db)
     .await?;
     let start = match latest {
-        Some(l) if l.starts_on > today => return Ok(l),
         Some(l) => {
             let behind = (today - l.ends_on).num_days().max(0);
             l.ends_on + chrono::Duration::days(behind / days * days)
@@ -360,6 +373,40 @@ pub async fn current_sprint(o: &Orchestrator) -> Result<SprintRow> {
     Ok(s)
 }
 
+/// The sprint after the current one, made when it does not exist yet: it starts the day the
+/// current one ends. The owner plans tickets into it ahead (the roadmap page), and it becomes the
+/// current sprint on its first day with those tickets in it.
+pub async fn next_sprint(o: &Orchestrator) -> Result<SprintRow> {
+    let current = current_sprint(o).await?;
+    let lock = o.task_lock("~roadmap-sprint");
+    let _held = lock.lock().await;
+    if let Some(s) = sqlx::query_as::<_, SprintRow>(
+        "select id, starts_on, ends_on from sprints where starts_on = $1",
+    )
+    .bind(current.ends_on)
+    .fetch_optional(&o.db)
+    .await?
+    {
+        return Ok(s);
+    }
+    let s: SprintRow = sqlx::query_as(
+        "insert into sprints (starts_on, ends_on) values ($1, $2)
+         on conflict (starts_on) do update set starts_on = excluded.starts_on
+         returning id, starts_on, ends_on",
+    )
+    .bind(current.ends_on)
+    .bind(current.ends_on + chrono::Duration::days(o.cfg.roadmap.sprint_days))
+    .fetch_one(&o.db)
+    .await?;
+    o.audit(
+        "orchestrator",
+        "roadmap.sprint",
+        json!({"sprint": s.name(), "starts_on": s.starts_on, "ends_on": s.ends_on}),
+    )
+    .await;
+    Ok(s)
+}
+
 /// The sprint's clock now: where today's windows stand.
 async fn sprint_clock(o: &Orchestrator, s: &SprintRow) -> Result<Clock> {
     let (today, minute) = local_now(o).await?;
@@ -372,56 +419,22 @@ async fn sprint_clock(o: &Orchestrator, s: &SprintRow) -> Result<Clock> {
 
 async fn items(o: &Orchestrator, sprint: i32) -> Result<Vec<ItemRow>> {
     Ok(sqlx::query_as(
-        "select i.*, t.status as task_status,
-                (i.not_before at time zone $2)::date as not_before_day
+        "select i.*, t.status as task_status
          from roadmap_items i
          left join tasks t on t.id = i.task_id
          where i.sprint_id = $1 order by i.position, i.jira_key",
     )
     .bind(sprint)
-    .bind(&o.cfg.secretary.timezone)
     .fetch_all(&o.db)
     .await?)
 }
 
-/// Whether an item may start yet: a ticket of a Jira sprint that has not started waits for that
-/// sprint's start date (the owner's rule), and one with no start date waits until Jira says the
-/// sprint is active.
-pub fn eligible(
-    sprint_state: Option<&str>,
-    not_before: Option<chrono::DateTime<Utc>>,
-    now: chrono::DateTime<Utc>,
-) -> bool {
-    sprint_state != Some("future") || not_before.is_some_and(|t| t <= now)
-}
-
-fn item_eligible(i: &ItemRow) -> bool {
-    eligible(i.jira_sprint_state.as_deref(), i.not_before, Utc::now())
-}
-
-/// Whether the plan takes an item: started, or approved, not done in Jira, and its sprint begun.
+/// Whether the plan takes an item: started, or approved and not done in Jira. Which fleet sprint
+/// it is in is the owner's choice, and that is all that decides when it may start: a ticket of a
+/// Jira sprint that has not begun yet starts in this sprint's windows once the owner plans it
+/// here (its Jira sprint is only shown).
 fn planned(i: &ItemRow) -> bool {
-    i.state == "started" || (i.state == "approved" && !i.jira_done && item_eligible(i))
-}
-
-/// When a waiting item may start, as the card and the page say it: "from Mon 7 Dec", or "when
-/// <sprint> starts" when Jira gave no date.
-fn waits_for(i: &ItemRow) -> Option<String> {
-    if item_eligible(i) {
-        return None;
-    }
-    Some(match i.not_before {
-        Some(t) => format!(
-            "from {}",
-            i.not_before_day
-                .unwrap_or_else(|| t.date_naive())
-                .format("%a %-d %b")
-        ),
-        None => format!(
-            "when {} starts",
-            i.jira_sprint_name.as_deref().unwrap_or("its sprint")
-        ),
-    })
+    i.state == "started" || (i.state == "approved" && !i.jira_done)
 }
 
 /// How much of the plan an item takes: its estimate, except that a ticket whose task is over
@@ -682,6 +695,10 @@ async fn sync_project(o: &Orchestrator, s: &SprintRow, project: &str) -> Result<
                     (select usage_note from prev), (select estimated_by from prev),
                     (select asked_at from prev),
                     $12, $13, $14, $15
+             -- One the owner planned into a later sprint is that sprint's: not suggested here.
+             where not exists (select 1 from roadmap_items x join sprints sx on sx.id = x.sprint_id
+                               where x.project = $2 and x.jira_key = $3
+                                 and sx.starts_on > (select starts_on from sprints where id = $1))
              on conflict (sprint_id, jira_key) do update set
                 title = excluded.title, jira_status = excluded.jira_status,
                 jira_done = excluded.jira_done, issue_type = excluded.issue_type,
@@ -731,8 +748,9 @@ async fn sync_project(o: &Orchestrator, s: &SprintRow, project: &str) -> Result<
     Ok(rows.len())
 }
 
-/// Tickets the owner added by hand follow the copy too: their title, status and sprint. One
-/// gone from the copy (closed outside a sprint, moved, deleted) leaves the plan.
+/// Tickets the owner added by hand follow the copy too, in this sprint and the ones after it
+/// (planned ahead): their title, status and sprint. One gone from the copy (closed outside a
+/// sprint, moved, deleted) leaves the plan.
 async fn refresh_owner_items(o: &Orchestrator, s: &SprintRow) -> Result<()> {
     sqlx::query(
         "update roadmap_items r set title = i.summary, jira_status = i.status,
@@ -743,7 +761,8 @@ async fn refresh_owner_items(o: &Orchestrator, s: &SprintRow) -> Result<()> {
                 last_seen = now()
          from jira_issues i
          left join jira_sprints sp on sp.site = i.site and sp.sprint_id = i.sprint_id
-         where r.sprint_id = $1 and r.origin = 'owner' and i.project = r.project
+         where r.sprint_id in (select id from sprints where starts_on >= (select starts_on from sprints where id = $1))
+           and r.origin = 'owner' and i.project = r.project
            and i.jira_key = r.jira_key",
     )
     .bind(s.id)
@@ -751,7 +770,8 @@ async fn refresh_owner_items(o: &Orchestrator, s: &SprintRow) -> Result<()> {
     .await?;
     sqlx::query(
         "update roadmap_items r set state = 'left'
-         where r.sprint_id = $1 and r.origin = 'owner' and r.state in ('new', 'approved', 'declined')
+         where r.sprint_id in (select id from sprints where starts_on >= (select starts_on from sprints where id = $1))
+           and r.origin = 'owner' and r.state in ('new', 'approved', 'declined')
            and not exists (select 1 from jira_issues i where i.project = r.project
                            and i.jira_key = r.jira_key and i.gone_at is null)",
     )
@@ -774,8 +794,14 @@ async fn carry_owner_items(o: &Orchestrator, s: &SprintRow) -> Result<()> {
                 'approved', r.approved_at, 'owner', r.jira_sprint_id, r.jira_sprint_name,
                 r.jira_sprint_state, r.not_before
          from roadmap_items r
-         where r.sprint_id = (select max(id) from sprints where id < $1)
+         where r.sprint_id = (select id from sprints
+                              where starts_on < (select starts_on from sprints where id = $1)
+                              order by starts_on desc limit 1)
            and r.origin = 'owner' and r.state = 'approved' and not r.jira_done
+           -- One the owner has since planned into this sprint or a later one is there already.
+           and not exists (select 1 from roadmap_items x join sprints sx on sx.id = x.sprint_id
+                           where x.project = r.project and x.jira_key = r.jira_key
+                             and sx.starts_on >= (select starts_on from sprints where id = $1))
          on conflict (sprint_id, jira_key) do nothing",
     )
     .bind(s.id)
@@ -784,76 +810,217 @@ async fn carry_owner_items(o: &Orchestrator, s: &SprintRow) -> Result<()> {
     Ok(())
 }
 
-/// The owner puts a ticket of any project's Jira on the roadmap by hand (the Jira page): one
-/// assigned to someone else, unassigned, or in the backlog. It is approved as it is added — the
-/// owner chose it — and waits for its Jira sprint like any other. The brain is asked to estimate
-/// it. Audited. Owner only: nothing an agent or a ticket says can put work on the roadmap.
+/// The owner plans one ticket of any project's Jira by hand (`add`, the Jira page): see
+/// [`plan_tickets`], into the current sprint.
 pub async fn add(o: &Arc<Orchestrator>, project: &str, key: &str, actor: &str) -> Result<String> {
-    let s = current_sprint(o).await?;
-    let key = key.trim().to_uppercase();
-    let rows: Vec<CopyRow> = sqlx::query_as(COPY_ROWS)
-        .bind(project)
-        .bind(false)
-        .bind(vec![key.clone()])
-        .fetch_all(&o.db)
+    plan_tickets(o, &[(project.to_owned(), key.to_owned())], None, actor).await
+}
+
+/// The owner plans tickets into a fleet sprint by hand (the roadmap page's ticket list, or the
+/// Jira page): the current sprint (`None`) or the next one. Any ticket of the fleet's copy of
+/// Jira will do: the owner's own, one assigned to someone else, unassigned, in the backlog, or in
+/// a Jira sprint that has not started — the fleet sprint the owner chose is what decides when it
+/// starts. Each is approved as it is planned (the owner chose it) and stays the owner's
+/// (`origin`), so a read of Jira never takes it off the plan; one already on the roadmap of the
+/// other open sprint moves here, with its estimate, and one that started stays where it is. The
+/// brain is asked to estimate new ones. Audited. Owner only: nothing an agent or a ticket says can
+/// put work on the roadmap.
+pub async fn plan_tickets(
+    o: &Arc<Orchestrator>,
+    tickets: &[(String, String)],
+    sprint: Option<i32>,
+    actor: &str,
+) -> Result<String> {
+    ensure!(!tickets.is_empty(), "name at least one ticket");
+    ensure!(tickets.len() <= 200, "at most 200 tickets at a time");
+    // Under the roadmap's lock, so a read of Jira never runs between finding a ticket's row and
+    // moving it (it would suggest the ticket in the sprint it is leaving).
+    let lock = o.task_lock("~roadmap");
+    let _held = lock.lock().await;
+    let current = current_sprint(o).await?;
+    let next = next_sprint(o).await?;
+    let target = match sprint {
+        None => current.clone(),
+        Some(id) if id == current.id => current.clone(),
+        Some(id) if id == next.id => next.clone(),
+        Some(_) => bail!(
+            "tickets are planned into the current sprint ({}) or the next one ({})",
+            current.name(),
+            next.name()
+        ),
+    };
+    let open = vec![current.id, next.id];
+    let mut planned_keys = Vec::new();
+    let mut notes = Vec::new();
+    let mut tx = o.db.begin().await?;
+    for (project, key) in tickets {
+        let key = key.trim().to_uppercase();
+        let rows: Vec<CopyRow> = sqlx::query_as(COPY_ROWS)
+            .bind(project)
+            .bind(false)
+            .bind(vec![key.clone()])
+            .fetch_all(&mut *tx)
+            .await?;
+        let Some(i) = rows.first() else {
+            notes.push(format!(
+                "{key} is not in the fleet's copy of {project}'s Jira"
+            ));
+            continue;
+        };
+        if i.done {
+            notes.push(format!("{key} is done in Jira"));
+            continue;
+        }
+        let have: Vec<(i64, i32, String, String)> = sqlx::query_as(
+            "select id, sprint_id, state, project from roadmap_items
+             where jira_key = $1 and sprint_id = any($2)",
+        )
+        .bind(&key)
+        .bind(&open)
+        .fetch_all(&mut *tx)
         .await?;
-    let i = rows
-        .first()
-        .with_context(|| format!("{key} is not in the fleet's copy of {project}'s Jira"))?;
-    ensure!(!i.done, "{key} is done in Jira");
-    let position: i32 = sqlx::query_scalar(
-        "select coalesce(max(position), 0) + 1 from roadmap_items where sprint_id = $1",
-    )
-    .bind(s.id)
-    .fetch_one(&o.db)
-    .await?;
-    let state: Option<String> = sqlx::query_scalar(
-        "insert into roadmap_items (sprint_id, project, jira_key, title, jira_status, jira_done,
-                                    issue_type, priority, url, usage, position, state, approved_at,
-                                    origin, jira_sprint_id, jira_sprint_name, jira_sprint_state,
-                                    not_before)
-         values ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, 'approved', now(), 'owner',
-                 $11, $12, $13, $14)
-         on conflict (sprint_id, jira_key) do update set
-            state = case when roadmap_items.state in ('started') then roadmap_items.state
-                         else 'approved' end,
-            approved_at = coalesce(roadmap_items.approved_at, now()),
-            origin = coalesce(roadmap_items.origin, 'owner'), last_seen = now()
-         where roadmap_items.project = excluded.project
-         returning state",
-    )
-    .bind(s.id)
-    .bind(project)
-    .bind(&key)
-    .bind(&i.summary)
-    .bind(&i.status)
-    .bind(&i.issue_type)
-    .bind(&i.priority)
-    .bind(&i.url)
-    .bind(default_usage(i.issue_type.as_deref()))
-    .bind(position)
-    .bind(i.sprint_id)
-    .bind(&i.sprint_name)
-    .bind(&i.sprint_state)
-    .bind(
-        i.starts_at
-            .filter(|_| i.sprint_state.as_deref() == Some("future")),
-    )
-    .fetch_optional(&o.db)
-    .await?;
-    let state = state.with_context(|| format!("{key} belongs to another project here"))?;
+        if have.iter().any(|h| &h.3 != project) {
+            notes.push(format!("{key} belongs to another project here"));
+            continue;
+        }
+        if have.iter().any(|h| h.2 == "started") {
+            notes.push(format!("{key} is already being worked on"));
+            continue;
+        }
+        let position: i32 = sqlx::query_scalar(
+            "select coalesce(max(position), 0) + 1 from roadmap_items where sprint_id = $1",
+        )
+        .bind(target.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let here = have.iter().find(|h| h.1 == target.id);
+        let there = have.iter().find(|h| h.1 != target.id);
+        let kept =
+            match (here, there) {
+                // On this sprint's roadmap already (suggested, not now, skipped, left): approved.
+                (Some(h), _) => {
+                    sqlx::query(
+                        "update roadmap_items set state = 'approved',
+                            approved_at = coalesce(approved_at, now()),
+                            origin = coalesce(origin, 'owner'), last_seen = now()
+                     where id = $1",
+                    )
+                    .bind(h.0)
+                    .execute(&mut *tx)
+                    .await?;
+                    h.0
+                }
+                // On the other open sprint's: it moves, estimate and all, to the end of this one's
+                // order, and the plan places it again.
+                (None, Some(h)) => {
+                    sqlx::query(
+                    "update roadmap_items set sprint_id = $2, position = $3, state = 'approved',
+                            approved_at = coalesce(approved_at, now()),
+                            origin = coalesce(origin, 'owner'), pinned_day = null,
+                            pinned_session = null, last_seen = now()
+                     where id = $1",
+                )
+                .bind(h.0)
+                .bind(target.id)
+                .bind(position)
+                .execute(&mut *tx)
+                .await?;
+                    h.0
+                }
+                (None, None) => sqlx::query_scalar(
+                    "insert into roadmap_items (sprint_id, project, jira_key, title, jira_status,
+                                                jira_done, issue_type, priority, url, usage,
+                                                position, state, approved_at, origin,
+                                                jira_sprint_id, jira_sprint_name,
+                                                jira_sprint_state, not_before)
+                     values ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, 'approved', now(),
+                             'owner', $11, $12, $13, $14)
+                     returning id",
+                )
+                .bind(target.id)
+                .bind(project)
+                .bind(&key)
+                .bind(&i.summary)
+                .bind(&i.status)
+                .bind(&i.issue_type)
+                .bind(&i.priority)
+                .bind(&i.url)
+                .bind(default_usage(i.issue_type.as_deref()))
+                .bind(position)
+                .bind(i.sprint_id)
+                .bind(&i.sprint_name)
+                .bind(&i.sprint_state)
+                .bind(
+                    i.starts_at
+                        .filter(|_| i.sprint_state.as_deref() == Some("future")),
+                )
+                .fetch_one(&mut *tx)
+                .await?,
+            };
+        // A ticket is on one open sprint's roadmap at a time.
+        sqlx::query(
+            "delete from roadmap_items where jira_key = $1 and sprint_id = any($2) and id <> $3
+               and state <> 'started' and project = $4",
+        )
+        .bind(&key)
+        .bind(&open)
+        .bind(kept)
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
+        planned_keys.push(key);
+    }
+    tx.commit().await?;
+    if planned_keys.is_empty() {
+        bail!("{}", notes.join("; "));
+    }
     o.audit(
         actor,
-        "roadmap.add",
-        json!({"sprint": s.name(), "project": project, "issue": key}),
+        "roadmap.plan",
+        json!({"sprint": target.name(), "issues": planned_keys}),
     )
     .await;
     tick_soon(o);
-    Ok(if state == "started" {
-        format!("{key} is already being worked on")
+    let mut said = if planned_keys.len() == 1 {
+        format!(
+            "{} is on the roadmap of sprint {}",
+            planned_keys[0],
+            target.name()
+        )
     } else {
-        format!("{key} is on the roadmap of sprint {}", s.name())
-    })
+        format!(
+            "{} tickets are on the roadmap of sprint {}",
+            planned_keys.len(),
+            target.name()
+        )
+    };
+    if !notes.is_empty() {
+        said.push_str(&format!(" ({})", notes.join("; ")));
+    }
+    Ok(said)
+}
+
+/// "Spread out": every ticket of a sprint the owner placed by hand goes back to wherever the plan
+/// puts it (what started stays where it ran). Returns how many moved.
+pub async fn spread(o: &Arc<Orchestrator>, sprint: i32) -> Result<u64> {
+    let n = sqlx::query(
+        "update roadmap_items set pinned_day = null, pinned_session = null
+         where sprint_id = $1 and state <> 'started' and pinned_day is not null",
+    )
+    .bind(sprint)
+    .execute(&o.db)
+    .await?
+    .rows_affected();
+    o.audit(
+        "owner",
+        "roadmap.spread",
+        json!({"sprint": sprint, "moved": n}),
+    )
+    .await;
+    if n > 0 {
+        tick_soon(o);
+    }
+    Ok(n)
 }
 
 /// Tickets the fleet is already working on another way (the owner said "do BIOINS-12", and the
@@ -905,8 +1072,18 @@ async fn propose(o: &Arc<Orchestrator>, s: &SprintRow, now: usize) -> Result<()>
         .filter(|i| i.state == "new" && !i.jira_done)
         .collect();
     // New tickets, and those the owner added by hand (approved as added), go to the brain once.
+    // Tickets the owner planned ahead, into a later sprint, are estimated now too, so the plan of
+    // that sprint is sized before it begins.
+    let ahead: Vec<ItemRow> = sqlx::query_as(
+        "select i.* from roadmap_items i join sprints sp on sp.id = i.sprint_id
+         where sp.starts_on > $1 and i.state = 'approved' and not i.jira_done",
+    )
+    .bind(s.starts_on)
+    .fetch_all(&o.db)
+    .await?;
     let unasked: Vec<&ItemRow> = list
         .iter()
+        .chain(ahead.iter())
         .filter(|i| matches!(i.state.as_str(), "new" | "approved") && !i.jira_done)
         .filter(|i| i.asked_at.is_none() && i.estimated_by.is_none())
         .collect();
@@ -979,21 +1156,15 @@ async fn propose(o: &Arc<Orchestrator>, s: &SprintRow, now: usize) -> Result<()>
     }
     let per_day = o.cfg.roadmap.sessions.len();
     let cells = s.days() as usize * per_day;
-    let ready: Vec<&ItemRow> = waiting
-        .iter()
-        .copied()
-        .filter(|i| item_eligible(i))
-        .collect();
-    let plan = plan_items(&list, &ready, per_day, cells, now);
+    let plan = plan_items(&list, &waiting, per_day, cells, now);
     let lines: Vec<Value> = waiting
         .iter()
         .map(|i| {
-            let at = waits_for(i).or_else(|| {
-                plan.iter()
-                    .find(|(id, _)| *id == i.id)
-                    .and_then(|(_, p)| p.first())
-                    .map(|p| when(&o.cfg.roadmap, s, p.cell))
-            });
+            let at = plan
+                .iter()
+                .find(|(id, _)| *id == i.id)
+                .and_then(|(_, p)| p.first())
+                .map(|p| when(&o.cfg.roadmap, s, p.cell));
             json!({"id": i.id, "key": i.jira_key, "project": i.project, "title": i.title,
                    "usage": i.usage, "when": at})
         })
@@ -1201,12 +1372,16 @@ pub async fn estimate(
         (5..=1000).contains(&usage),
         "an estimate is a share of one five-hour window in percent, 5 to 1000"
     );
-    // The brain names a ticket of the current sprint; the page names an item by id.
+    // The brain names a ticket of the current sprint or one planned ahead (a ticket is on one
+    // open sprint at a time); the page names an item by id.
     let s = current_sprint(o).await?;
     let by_id = key_or_id.trim().parse::<i64>().is_ok();
     let row: Option<ItemRow> = sqlx::query_as(
         "update roadmap_items set usage = $3, usage_note = $4, estimated_by = $5
-         where (($6 and id::text = $2) or (not $6 and sprint_id = $1 and jira_key = upper($2)))
+         where (($6 and id::text = $2)
+                or (not $6 and jira_key = upper($2)
+                    and sprint_id in (select id from sprints
+                                      where starts_on >= (select starts_on from sprints where id = $1))))
          returning *",
     )
     .bind(s.id)
@@ -1681,6 +1856,7 @@ pub async fn board_json(o: &Orchestrator, sprint: Option<i32>) -> Result<Value> 
         None => current_sprint(o).await?,
     };
     let current = current_sprint(o).await?;
+    let next = next_sprint(o).await?;
     let cfg = &o.cfg.roadmap;
     let per_day = cfg.sessions.len();
     let cells = s.days() as usize * per_day;
@@ -1703,7 +1879,7 @@ pub async fn board_json(o: &Orchestrator, sprint: Option<i32>) -> Result<Value> 
     let list = items(o, s.id).await?;
     let waiting: Vec<&ItemRow> = list
         .iter()
-        .filter(|i| i.state == "new" && !i.jira_done && item_eligible(i))
+        .filter(|i| i.state == "new" && !i.jira_done)
         .collect();
     let plan = plan_items(&list, &waiting, per_day, cells, now);
     let task_ids: Vec<String> = list.iter().filter_map(|i| i.task_id.clone()).collect();
@@ -1741,9 +1917,7 @@ pub async fn board_json(o: &Orchestrator, sprint: Option<i32>) -> Result<Value> 
                 "start_error": i.start_error,
                 "jira_sprint": i.jira_sprint_id.map(|id| json!({
                     "id": id, "name": i.jira_sprint_name, "state": i.jira_sprint_state,
-                    "starts_at": i.not_before,
                 })),
-                "waits": waits_for(i),
                 "origin": i.origin,
                 "at": at,
                 "planned": pieces.iter().map(|p| json!({
@@ -1767,11 +1941,13 @@ pub async fn board_json(o: &Orchestrator, sprint: Option<i32>) -> Result<Value> 
     .await?;
     let sprint_json = |x: &SprintRow| {
         json!({"id": x.id, "name": x.name(), "starts_on": x.starts_on, "ends_on": x.ends_on,
-               "span": x.span(), "current": x.id == current.id})
+               "span": x.span(), "current": x.id == current.id, "next": x.id == next.id})
     };
     Ok(json!({
         "enabled": cfg.enabled,
         "sprint": sprint_json(&s),
+        "current": current.id,
+        "next": next.id,
         "sprints": sprints.iter().map(sprint_json).collect::<Vec<_>>(),
         "days": (0..s.days()).map(|d| {
             let date = s.starts_on + chrono::Duration::days(d);
@@ -2013,26 +2189,6 @@ mod tests {
         assert_eq!(
             number_url("ssh://git@gitlab.x:2222/g/r.git", "mr", "!4").as_deref(),
             Some("https://gitlab.x/g/r/-/merge_requests/4")
-        );
-    }
-
-    #[test]
-    fn a_ticket_of_a_sprint_not_started_waits_for_it() {
-        let now = Utc::now();
-        let day = chrono::Duration::days(1);
-        assert!(eligible(Some("active"), None, now));
-        assert!(
-            eligible(None, None, now),
-            "the backlog, or a ticket added by hand"
-        );
-        assert!(!eligible(Some("future"), Some(now + day), now), "not yet");
-        assert!(
-            eligible(Some("future"), Some(now - day), now),
-            "its start date passed"
-        );
-        assert!(
-            !eligible(Some("future"), None, now),
-            "no date: until Jira starts the sprint"
         );
     }
 

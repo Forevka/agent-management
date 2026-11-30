@@ -1,6 +1,7 @@
 {
   "roots": [
     "app-shell",
+    "data-table",
     "scheduled-runs",
     "stat-card"
   ],
@@ -8,7 +9,7 @@
     "app-shell": {
       "tier": "pro",
       "files": {
-        "app-shell.tsx": "427ad6c412ff6d35f40959fd8a67e3f494f3209e167d675a7637a844f3e0bc70"
+        "app-shell.tsx": "ed624482d363025384daadeeb9fed387fd418c3df7457b4f472dccc33a3c3725"
       },
       "dependencies": [
         "@hugeicons/react",
@@ -20,6 +21,12 @@
       "tier": "pro",
       "files": {
         "command-menu-clean.tsx": "963ebdb405ca2659d6f8bb0f9c90d856bf663e48dedcb279054ffd8fab94d1fa"
+      }
+    },
+    "data-table": {
+      "tier": "pro",
+      "files": {
+        "data-table.tsx": "d34b0a334cedaa05947764d78d7d18208602a3dab43f2c5e3e23451bbb8290e3"
       }
     },
     "dropdown-menu-clean": {

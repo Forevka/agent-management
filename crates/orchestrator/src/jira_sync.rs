@@ -614,13 +614,15 @@ pub async fn accounts_json(o: &Orchestrator) -> Result<Value> {
 
 /// What the Jira page asks for. `sprint`: active, future, backlog, all, or a sprint id;
 /// `assignee`: any, me, none, or an account id; `status`: open (not done), todo, progress, done,
-/// any, or a status name. Each reaches SQL as a bind.
+/// any, or a status name; `fleet`: any, waiting (suggested, waiting for the owner), planned
+/// (approved or started in the current or next fleet sprint) or none. Each reaches SQL as a bind.
 #[derive(Debug, Clone)]
 pub struct IssueFilter {
     pub project: Option<String>,
     pub sprint: String,
     pub assignee: String,
     pub status: String,
+    pub fleet: String,
     pub q: Option<String>,
     pub limit: i64,
 }
@@ -652,20 +654,28 @@ struct IssueRow {
     task_id: Option<String>,
     task_key: Option<i64>,
     task_status: Option<String>,
+    item_usage: Option<i32>,
+    item_sprint: Option<i32>,
+    item_current: Option<bool>,
 }
 
 /// The tickets the page shows, with their sprint, their roadmap item and its task. `$1` project,
-/// `$2` sprint, `$3` assignee, `$4` status, `$5` words (escaped, see `search`).
+/// `$2` sprint, `$3` assignee, `$4` status, `$5` words (escaped, see `search`), `$7` the fleet's
+/// time zone (which sprint is the current one), `$8` the roadmap filter.
 const ISSUE_WHERE: &str = "
     from jira_issues i
     join projects p on p.slug = i.project
     left join jira_accounts a on a.folder = coalesce(nullif(p.jira_folder, ''), 'jira')
     left join jira_sprints s on s.site = i.site and s.sprint_id = i.sprint_id
     left join lateral (
-       select r.id, r.state, r.task_id from roadmap_items r
+       select r.id, r.state, r.task_id, r.usage, r.sprint_id,
+              sp.starts_on <= (now() at time zone $7)::date as in_current
+       from roadmap_items r join sprints sp on sp.id = r.sprint_id
        where r.project = i.project and r.jira_key = i.jira_key
-         -- the current fleet sprint only: an item of an old one is history
-         and r.sprint_id = (select max(id) from sprints where starts_on <= current_date)
+         -- the open fleet sprints only (the current one and the next): an old one's is history
+         and sp.ends_on > (now() at time zone $7)::date
+       order by case when r.state in ('left', 'skipped', 'declined') then 1 else 0 end,
+                sp.starts_on
        limit 1) r on true
     left join tasks t on t.id = r.task_id
     where i.gone_at is null and p.jira_key is not null
@@ -688,6 +698,12 @@ const ISSUE_WHERE: &str = "
             when 'progress' then i.status_category = 'indeterminate'
             when 'done' then i.status_category = 'done'
             else i.status = $4 end, false)
+      and coalesce(case $8::text
+            when 'any' then true
+            when 'waiting' then r.state = 'new'
+            when 'planned' then r.state in ('approved', 'started')
+            when 'none' then r.id is null or r.state in ('left', 'skipped', 'declined')
+            end, false)
       and not exists (
         select 1 from unnest($5::text[]) w
         where not coalesce((
@@ -712,7 +728,8 @@ pub async fn issues_json(o: &Orchestrator, f: &IssueFilter) -> Result<Value> {
                 s.starts_at as sprint_starts, s.ends_at as sprint_ends, i.jira_updated,
                 (i.assignee_id = a.account_id) as me,
                 r.id as item_id, r.state as item_state, r.task_id, t.key_no as task_key,
-                t.status as task_status
+                t.status as task_status, r.usage as item_usage, r.sprint_id as item_sprint,
+                r.in_current as item_current
          {ISSUE_WHERE}
          order by case s.state when 'active' then 0 when 'future' then 1 else 2 end,
                   s.starts_at nulls last, i.sprint_id nulls last, i.rank collate \"C\" nulls last, i.jira_key
@@ -724,6 +741,8 @@ pub async fn issues_json(o: &Orchestrator, f: &IssueFilter) -> Result<Value> {
     .bind(&f.status)
     .bind(&words)
     .bind(limit + 1)
+    .bind(&o.cfg.secretary.timezone)
+    .bind(&f.fleet)
     .fetch_all(&o.db)
     .await?;
     let more = rows.len() as i64 > limit;
@@ -746,7 +765,8 @@ pub async fn issues_json(o: &Orchestrator, f: &IssueFilter) -> Result<Value> {
                 })),
                 "updated": r.jira_updated,
                 "roadmap": r.item_id.map(|id| json!({
-                    "item": id, "state": r.item_state,
+                    "item": id, "state": r.item_state, "usage": r.item_usage,
+                    "sprint": r.item_sprint, "current": r.item_current.unwrap_or(false),
                     "task": r.task_id.as_ref().map(|t| json!({
                         "id": t,
                         "key": r.task_key.map_or_else(|| t.clone(), crate::model::task_key),

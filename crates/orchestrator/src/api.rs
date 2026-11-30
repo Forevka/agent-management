@@ -1880,6 +1880,7 @@ struct JiraQuery {
     sprint: Option<String>,
     assignee: Option<String>,
     status: Option<String>,
+    fleet: Option<String>,
     q: Option<String>,
     limit: Option<i64>,
 }
@@ -1892,11 +1893,20 @@ async fn jira_issues(State(o): State<O>, h: HeaderMap, Query(q): Query<JiraQuery
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default.to_owned())
     };
+    if let Some(v) = q.fleet.as_deref().map(str::trim).filter(|v| !v.is_empty())
+        && !["any", "waiting", "planned", "none"].contains(&v)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("fleet is any, waiting, planned or none, not {v:?}"),
+        ));
+    }
     let f = crate::jira_sync::IssueFilter {
         project: q.project.filter(|p| !p.trim().is_empty()),
         sprint: pick(q.sprint, "all"),
         assignee: pick(q.assignee, "any"),
         status: pick(q.status, "open"),
+        fleet: pick(q.fleet, "any"),
         q: q.q.filter(|s| !s.trim().is_empty()),
         limit: q.limit.unwrap_or(500),
     };
@@ -1960,6 +1970,30 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
         "approve" | "decline" | "skip" | "restore" => {
             let n = crate::roadmap::set_state(&o, &ids()?, &a.op, "owner").await?;
             Ok(Json(json!({"done": format!("{n} changed")})))
+        }
+        // Tickets from the fleet's copy of Jira into the current sprint or the next one.
+        "plan" => {
+            let tickets: Vec<(String, String)> = a.body["tickets"]
+                .as_array()
+                .context("tickets is required")?
+                .iter()
+                .filter_map(|t| {
+                    Some((
+                        t["project"].as_str()?.to_owned(),
+                        t["key"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect();
+            let sprint = a.body["sprint"].as_i64().map(|s| s as i32);
+            let done = crate::roadmap::plan_tickets(&o, &tickets, sprint, "owner").await?;
+            Ok(Json(json!({"done": done})))
+        }
+        "spread" => {
+            let sprint = a.body["sprint"].as_i64().context("sprint is required")?;
+            let n = crate::roadmap::spread(&o, sprint as i32).await?;
+            Ok(Json(
+                json!({"done": format!("{n} back where the plan puts them")}),
+            ))
         }
         "place" => {
             let id = a.body["id"].as_i64().context("id is required")?;

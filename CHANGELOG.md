@@ -18,6 +18,22 @@ below is one release. How to add to this file is in `CLAUDE.md`
   messages reached the secretary and no todo was written, in the Inbox and in the
   retrospective, so capture that stops is noticed the next day.
 
+- **You decide which sprint a ticket is worked in, not Jira.** A ticket you approve or plan
+  goes on this fleet sprint's plan right away, even when its Jira sprint has not started yet
+  (it used to wait for that sprint's start date). Tickets can also be planned into the **next**
+  fleet sprint, which is made when you first look at it and becomes the current one with those
+  tickets in it; a read of Jira no longer suggests in this sprint what you put in the next one.
+- **The Roadmap page is two working areas.** On the left, the tickets of every Jira you
+  connected, in a table you search and filter as on the Jira page (project, Jira sprint,
+  assignee, status, and where each stands with the fleet): pick any of them, yours or not, and
+  plan them into this sprint or the next, or say not now to the ones the fleet suggests. On the
+  right, the **planner**: the sprint's usage windows with their load against the limit, one lane
+  per ticket. **Drag a ticket's bar** (or use the arrow keys on it) to start it in another
+  window; open its details to change the estimate; **Spread out** lets the plan place every
+  ticket you placed by hand again. A ticket with no room this sprint says so, with a button to
+  move it to the next. The old approval list and "Every ticket" table are gone: the ticket
+  table says which tickets wait for you.
+
 ## v0.2.26 — 2026-11-24
 
 - **The people network learns the people on your Jira tickets.** The daily retrospective now

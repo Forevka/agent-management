@@ -2433,7 +2433,8 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     let card = &card[0];
     assert_eq!(card.state, "open");
     assert_eq!(card.payload.0["items"].as_array().unwrap().len(), 3);
-    // Next sprint's ticket says when it may start, not a window of this one.
+    // A ticket of the next Jira sprint is planned into this fleet sprint's windows like any
+    // other: which fleet sprint it is in is the owner's choice, not Jira's.
     let road6 = card.payload.0["lines"]
         .as_array()
         .unwrap()
@@ -2442,7 +2443,7 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .unwrap()
         .clone();
     assert!(
-        road6["when"].as_str().unwrap().starts_with("from "),
+        !road6["when"].as_str().unwrap().starts_with("from "),
         "{road6}"
     );
     assert!(
@@ -2479,7 +2480,7 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     crate::roadmap::tick(o).await.unwrap();
     assert_eq!(state("ROAD-2").await.0, "approved");
     assert_eq!(state("ROAD-2").await.1, None);
-    // Approved, but its Jira sprint has not started: it waits, and the page says until when.
+    // Approved, though its Jira sprint has not started: it is on the plan of this sprint.
     assert_eq!(state("ROAD-6").await.0, "approved");
     let board = api_get(o, "/api/roadmap").await;
     let road6 = board["items"]
@@ -2489,11 +2490,11 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .find(|i| i["key"] == "ROAD-6")
         .unwrap()
         .clone();
-    assert_eq!(road6["on_board"], json!(false), "{road6}");
-    assert!(
-        road6["waits"].as_str().unwrap().starts_with("from "),
-        "{road6}"
-    );
+    assert_eq!(road6["on_board"], json!(true), "{road6}");
+    assert_eq!(road6["planned"].as_array().unwrap().len(), 1, "{road6}");
+    assert!(road6["waits"].is_null(), "{road6}");
+    let next = board["next"].as_i64().unwrap();
+    assert_ne!(next, sprint.id as i64);
 
     // The owner puts someone else's backlog ticket on the roadmap from the Jira page: approved
     // as it is added, and still there after the next read (it is not the owner's in Jira).
@@ -2516,6 +2517,93 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap();
     assert_eq!(road7, ("approved".into(), Some("owner".into())));
+
+    // The owner moves ROAD-6 to the next fleet sprint from the roadmap's ticket list: it leaves
+    // this sprint with its estimate, and a read of Jira (where it is still the owner's) does not
+    // suggest it here again. A sprint further out is refused.
+    let moved = api_post(
+        o,
+        "/api/roadmap",
+        json!({"op": "plan", "body": {"tickets": [{"project": "road", "key": "ROAD-6"}],
+                                      "sprint": next}}),
+    )
+    .await;
+    assert!(
+        moved["done"].as_str().unwrap().contains("ROAD-6"),
+        "{moved}"
+    );
+    crate::roadmap::sync(o, &sprint).await.unwrap();
+    let road6: Vec<(i32, String, Option<String>, i32)> = sqlx::query_as(
+        "select sprint_id, state, origin, usage from roadmap_items where jira_key = 'ROAD-6'",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        road6,
+        vec![(next as i32, "approved".into(), Some("owner".into()), 20)]
+    );
+    // Nor does carrying the owner's tickets over from the sprint before: one the owner has since
+    // planned into the next sprint stays there.
+    let before: i32 =
+        sqlx::query_scalar("insert into sprints (starts_on, ends_on) values ($1, $2) returning id")
+            .bind(sprint.starts_on - chrono::Duration::days(sprint.days()))
+            .bind(sprint.starts_on)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    sqlx::query(
+        "insert into roadmap_items (sprint_id, project, jira_key, title, state, approved_at, origin)
+         values ($1, 'road', 'ROAD-6', 'ROAD-6', 'approved', now(), 'owner')",
+    )
+    .bind(before)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::roadmap::sync(o, &sprint).await.unwrap();
+    let here: i64 = sqlx::query_scalar(
+        "select count(*) from roadmap_items where sprint_id = $1 and jira_key = 'ROAD-6'",
+    )
+    .bind(sprint.id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(here, 0, "carried back into the sprint it was moved out of");
+    sqlx::query("delete from sprints where id = $1")
+        .bind(before)
+        .execute(db)
+        .await
+        .unwrap();
+    let far = crate::roadmap::plan_tickets(
+        o,
+        &[("road".into(), "ROAD-6".into())],
+        Some(next as i32 + 100),
+        "owner",
+    )
+    .await
+    .unwrap_err();
+    assert!(far.to_string().contains("next one"), "{far}");
+    // "Spread out" lets the plan place what the owner placed by hand.
+    let road2 = sqlx::query_scalar::<_, i64>(
+        "select id from roadmap_items where sprint_id = $1 and jira_key = 'ROAD-2'",
+    )
+    .bind(sprint.id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    crate::roadmap::place(o, road2, Some((sprint.days() as i32 - 1, 0)))
+        .await
+        .unwrap();
+    let spread = api_post(
+        o,
+        "/api/roadmap",
+        json!({"op": "spread", "body": {"sprint": sprint.id}}),
+    )
+    .await;
+    assert!(
+        spread["done"].as_str().unwrap().starts_with("1 "),
+        "{spread}"
+    );
     for key in ["ROAD-1"] {
         let id = format!("road-{key}");
         assert_eq!(state(key).await.1.as_deref(), Some(id.as_str()), "{key}");

@@ -186,14 +186,43 @@ export function Section({ title, description, action, children, className }: Sec
  * `fill`: the page is exactly as tall as the panel it sits in, so a last child that grows into the
  * room left (the board) keeps its own scrollbars at the panel's bottom edge.
  */
-export function Page({ children, className, fill }: { children?: ReactNode; className?: string; fill?: boolean }) {
+export function Page({
+  children,
+  className,
+  fill,
+  wide,
+}: {
+  children?: ReactNode
+  className?: string
+  fill?: boolean
+  /** A page of two working areas side by side (the roadmap): it takes a wide screen's width. */
+  wide?: boolean
+}) {
   return (
     <>
       <style href="fx-layout" precedence="default">
         {css}
       </style>
-      <div className={join('fx-page', className)} data-fill={fill || undefined}>
+      <div className={join('fx-page', className)} data-fill={fill || undefined} data-wide={wide || undefined}>
         {children}
+      </div>
+    </>
+  )
+}
+
+/**
+ * Two working areas side by side, `start` the narrower: on a wide screen they share the row and
+ * each keeps its own width; below that they stack, `start` first.
+ */
+export function Split({ start, end }: { start: ReactNode; end: ReactNode }) {
+  return (
+    <>
+      <style href="fx-layout" precedence="default">
+        {css}
+      </style>
+      <div className="fx-split">
+        <div className="fx-split__pane">{start}</div>
+        <div className="fx-split__pane">{end}</div>
       </div>
     </>
   )
@@ -330,6 +359,27 @@ const css = /* css */ `
   display: flex;
   flex-direction: column;
   gap: 28px;
+}
+.fx-page[data-wide] {
+  max-width: var(--fx-page-wide, 1760px);
+}
+.fx-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.fx-split__pane {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+/* The viewport, sidebar included: two areas need about 1100px of work area between them. */
+@media (min-width: 1440px) {
+  .fx-split {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  }
 }
 .fx-page[data-fill] {
   height: 100%;
