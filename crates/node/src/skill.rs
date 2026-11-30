@@ -358,8 +358,9 @@ project shared banks (`project-<slug>`).
 The owner may ask you to change the fleet's setup, as on the web UI. Reads run at once:
 
 - `fleet agent admin show <what> [target]`: `projects`, `project <slug>`, `agents [project]`,
-  `bots`, `nodes`, `node <id|name>`, `secrets`, `secret <folder>`, `status`, `items`, `habits`.
-  Secret folders show key names only, never values.
+  `bots`, `nodes`, `node <id|name>`, `secrets`, `secret <folder>`, `status`, `items`, `habits`,
+  and how the secretary's capture went: `capture [YYYY-MM-DD]`, `triage [YYYY-MM-DD]`,
+  `secretary`. Secret folders show key names only, never values.
 
 Every change is only a **proposal**: the owner gets a summary with Approve / Reject buttons, and
 nothing changes until they tap Approve. The command prints the item id (`Q-12`); the outcome
@@ -571,6 +572,12 @@ fleet agent retro person --name "Zed Example" --position "Backend lead" --langua
 - `fleet agent retro task <task-id>`: one task's own transcript, when the day's summary raises a
   question about it.
 - `fleet agent admin show status|projects|agents|nodes|habits`: the fleet's own setup.
+- When capture may have stopped, trace it before you conclude:
+  `fleet agent admin show capture [YYYY-MM-DD]` lists every message to the owner that day (people
+  and apps apart), what came of each and the secretary's decisions and reasons;
+  `fleet agent admin show triage [YYYY-MM-DD]` is its whole triage log; and
+  `fleet agent admin show secretary` shows the away setting and its changes, the active rules, the
+  notes it was told and the open todos.
 - `fleet agent feed read [--hours 24]`, `fleet agent feed search "..."`: what arrived.
 - `fleet agent memory recall "..."`, `fleet agent memory retain "..."`: what you concluded
   before, so each day builds on the last.
@@ -708,6 +715,8 @@ mod tests {
                 && !rs.contains("admin propose"),
             "the retrospective is shown nothing it cannot do"
         );
+        // It can trace a day on which capture stopped, through its read of the fleet's setup.
+        assert!(rs.contains("admin show capture") && rs.contains("admin show secretary"));
         assert_ne!(
             r, s,
             "each role gets its own plugin directory, so one cannot read another's"

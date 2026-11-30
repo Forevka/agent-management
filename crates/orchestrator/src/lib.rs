@@ -14,6 +14,7 @@ pub mod archive;
 pub mod attachments;
 pub mod auth;
 pub mod away;
+pub mod capture;
 pub mod chat;
 pub mod config;
 pub mod core;

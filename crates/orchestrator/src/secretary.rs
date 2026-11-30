@@ -321,8 +321,8 @@ async fn remember_refs(o: &Orchestrator, msg: i64, refs: &[String]) -> Result<()
 }
 
 /// Posts to the Inbox a note about source messages: `html`, then where the messages came from.
-/// Remembered, so the owner can reply to it about them.
-async fn post_about(
+/// Remembered, so the owner can reply to it about them (the capture alert uses it too).
+pub(crate) async fn post_about(
     o: &Orchestrator,
     html: String,
     refs: &[String],
@@ -730,7 +730,7 @@ pub async fn digest_at(o: &Arc<Orchestrator>, hour: i64, day: &str) -> Result<bo
     o.kv_set(DIGEST_DAY_KEY, json!(day)).await?;
     // Beside the digest, the orchestrator's own check that capture has not stopped: posted by
     // it, not left to the session whose capture is in question.
-    if let Err(e) = crate::away::warn_capture(o).await {
+    if let Err(e) = crate::capture::warn_capture(o).await {
         tracing::warn!("the capture check failed: {e:#}");
     }
     Ok(true)

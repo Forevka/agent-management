@@ -1148,6 +1148,11 @@ impl Orchestrator {
             if let Err(e) = crate::away::expire_if_due(&self).await {
                 tracing::warn!("ending an away whose time is up failed: {e:#}");
             }
+            // People writing to the owner and nothing coming of it: said the same day, not the
+            // next (see `capture`). Away or not: it is silent while they are away, like any ping.
+            if let Err(e) = crate::capture::alert_if_due(&self).await {
+                tracing::warn!("the same-day capture check failed: {e:#}");
+            }
             // While the owner is away, reminders, workflow ticks, habits, the reflection and
             // roadmap starts each stand aside on their own (see `away`); keeping the fleet in
             // order goes on as usual.

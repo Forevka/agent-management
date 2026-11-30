@@ -757,6 +757,8 @@ async fn noise_subtypes_are_skipped_and_kept_ones_are_shaped() {
     );
     assert_eq!(by_text("build green").author_id.as_deref(), Some("B1"));
     assert_eq!(by_text("build green").author_name.as_deref(), Some("CI"));
+    assert!(by_text("build green").from_bot, "a webhook is an app");
+    assert!(!by_text("fixed typo").from_bot);
     // The skipped noise still moved the cursor: nothing comes back.
     assert!(src.poll().await.unwrap().is_empty());
 }
@@ -881,6 +883,49 @@ async fn polled_messages_carry_kind_and_owner_flags() {
     assert!(!src.is_fatal(&FeedError::Api("internal_error".into())));
     assert!(!src.is_fatal(&FeedError::Api("channel_not_found".into())));
     assert!(!src.is_fatal(&FeedError::Http("timeout".into())));
+}
+
+/// A direct message from an app is a notification, not a person writing: Jira Cloud and the like
+/// post as a bot user of their own (a user id, with a bot id and the bot's profile), a webhook
+/// as a bare bot id. A person's message sent through an app keeps their user id and carries no
+/// bot profile, so it stays a person's.
+#[tokio::test]
+async fn messages_from_apps_are_told_apart_from_people() {
+    let s = Slack::start().await;
+    s.post_raw(
+        "C1",
+        json!({
+            "type": "message", "ts": s.ts(1), "user": "UJIRA", "bot_id": "BJIRA",
+            "app_id": "AJIRA", "bot_profile": {"name": "Jira Cloud"},
+            "text": "Andriy commented on DAP-395"
+        }),
+    );
+    s.post_raw(
+        "C1",
+        json!({"type": "message", "ts": s.ts(2), "bot_id": "BHOOK", "text": "deploy done"}),
+    );
+    s.post_raw(
+        "C1",
+        json!({
+            "type": "message", "ts": s.ts(3), "user": "U1", "bot_id": "BPOLL",
+            "app_id": "APOLL", "text": "sent through an app"
+        }),
+    );
+    s.post("C1", 4, "U2", "please log your hours");
+    s.post("C1", 5, "USLACKBOT", "Reminder: stand-up");
+    let mut src = s.source(&["C1"]);
+    let msgs = src.poll().await.unwrap();
+    let apps: Vec<(&str, bool)> = msgs.iter().map(|m| (m.text.as_str(), m.from_bot)).collect();
+    assert_eq!(
+        apps,
+        [
+            ("Andriy commented on DAP-395", true),
+            ("deploy done", true),
+            ("sent through an app", false),
+            ("please log your hours", false),
+            ("Reminder: stand-up", true),
+        ]
+    );
 }
 
 #[tokio::test]

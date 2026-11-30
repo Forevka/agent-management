@@ -161,7 +161,7 @@ async fn polls_only_active_spaces_from_where_it_left_off() {
     assert_eq!(src.owner().as_deref(), Some("users/111"));
 
     // Activity in AAA only.
-    let (t1, t2, t3) = (at(5), at(6), at(7));
+    let (t1, t2, t3) = (at(5), at(6), at(8));
     *g.spaces.lock().unwrap() = json!({"spaces": [
         space("spaces/AAA", "SPACE", "eng", &t3),
         space("spaces/BBB", "SPACE", "quiet", &at(-3600)),
@@ -175,13 +175,24 @@ async fn polls_only_active_spaces_from_where_it_left_off() {
          "annotations": [{"type": "USER_MENTION", "startIndex": 0, "length": 6,
                           "userMention": {"user": {"name": "users/111", "type": "HUMAN"}, "type": "MENTION"}}],
          "thread": {"name": "spaces/AAA/threads/t2"}},
+        {"name": "spaces/AAA/messages/mb", "createTime": at(7), "text": "build passed",
+         "sender": {"name": "users/444", "displayName": "CI", "type": "BOT"},
+         "thread": {"name": "spaces/AAA/threads/t3"}},
         {"name": "spaces/AAA/messages/m3", "createTime": t3, "lastUpdateTime": at(9),
          "text": "on it", "sender": {"name": "users/111", "displayName": "Owner", "type": "HUMAN"},
          "thread": {"name": "spaces/AAA/threads/t1"}}
     ]});
     let msgs = src.poll().await.unwrap();
     let texts: Vec<&str> = msgs.iter().map(|m| m.text.as_str()).collect();
-    assert_eq!(texts, ["deploy at 5?", "@Owner can you check", "on it"]);
+    assert_eq!(
+        texts,
+        [
+            "deploy at 5?",
+            "@Owner can you check",
+            "build passed",
+            "on it"
+        ]
+    );
     let first = &msgs[0];
     assert_eq!(first.source, "gchat");
     assert_eq!(first.conversation_id, "spaces/AAA");
@@ -195,10 +206,12 @@ async fn polls_only_active_spaces_from_where_it_left_off() {
         first.permalink.as_deref(),
         Some("https://chat.google.com/room/AAA")
     );
-    assert!(!first.mentions_owner && !first.from_owner && !first.edited);
+    assert!(!first.mentions_owner && !first.from_owner && !first.edited && !first.from_bot);
     assert!(msgs[1].mentions_owner);
-    assert!(msgs[2].from_owner && !msgs[2].mentions_owner);
-    assert!(msgs[2].edited);
+    // An app's message says so: Chat marks its sender a bot.
+    assert!(msgs[2].from_bot && !msgs[2].from_owner);
+    assert!(msgs[3].from_owner && !msgs[3].mentions_owner && !msgs[3].from_bot);
+    assert!(msgs[3].edited);
     assert_eq!(msgs[0].conversation_attention, None);
     // Only the active space was read, and with the filter from the start of watching.
     assert!(g.requests("/v1/spaces/BBB/messages").await.is_empty());

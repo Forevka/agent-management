@@ -130,6 +130,11 @@ pub struct FeedMessage {
     /// mentions only). `None` when the source does not know.
     #[serde(default)]
     pub conversation_attention: Option<Attention>,
+    /// Whether an app or integration wrote it rather than a person (a Slack app such as Jira
+    /// Cloud, a webhook, a Google Chat bot). A direct message from an app is a notification,
+    /// not someone writing to the owner, so the fleet counts the two apart.
+    #[serde(default)]
+    pub from_bot: bool,
 }
 
 /// How much attention the owner gives a conversation, as set in the source itself (Slack's
