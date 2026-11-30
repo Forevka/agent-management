@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { HoverCard } from '@/components/ui/hover-card'
 import { SegmentedControl } from '@/components/ui/segmented-control'
+import { Spinner } from '@/components/ui/spinner'
 
 /*
  * Estimate – a ticket's size (`estimates.rs`): complexity (how hard it is to understand, design
@@ -105,6 +106,120 @@ export function EstimateBadge({ e }: { e: EstimateData | null | undefined }) {
         </button>
       </HoverCard>
     </>
+  )
+}
+
+/** A ticket's latest ask for an estimate (`estimates::ask`). */
+export type EstimateRequestData = {
+  /** asked (being estimated), done, or failed (asked a few times, no answer) */
+  state: string
+  /** planner or brain */
+  asked_of: string
+  requested_by: string
+  attempts: number
+  asked_at: string
+  answered_at: string | null
+}
+
+/** Whether a ticket is being estimated now: asked, and no estimate since. */
+export function estimating(e: EstimateData | null | undefined, q: EstimateRequestData | null | undefined): boolean {
+  if (q?.state !== 'asked') return false
+  return !e || new Date(e.at).getTime() < new Date(q.asked_at).getTime()
+}
+
+function since(at: string, now: number): string {
+  const s = Math.max(0, Math.floor((now - new Date(at).getTime()) / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
+/** How long it has been, ticking every second while shown. */
+function Elapsed({ at }: { at: string }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(t)
+  }, [])
+  return <span className="fx-est__elapsed">{since(at, now)}</span>
+}
+
+/** A ticket's estimate in one place, in one of three states: estimated (its points, the whole
+ *  estimate on hover), being estimated (a spinner and how long since it was asked), or not
+ *  estimated ("–" and a button that asks for one; also after an ask nobody answered). A ticket
+ *  with only a share of a window guessed for it counts as not estimated. */
+export function EstimateStatus({
+  e,
+  request,
+  onRequest,
+}: {
+  e: EstimateData | null | undefined
+  request: EstimateRequestData | null | undefined
+  /** Asks for an estimate; true when the ask went out. Absent: no button. */
+  onRequest?: () => Promise<boolean>
+}) {
+  const [busy, setBusy] = useState(false)
+  // After an ask went out, the button stays off until the page shows that ask (a newer one than
+  // the ask it had), so a second click cannot send a second one.
+  const [sent, setSent] = useState<string | null>(null)
+  const lastAsk = request?.asked_at ?? ''
+  const waitingForPage = sent !== null && sent === lastAsk
+  const who = request?.asked_of === 'planner' ? 'the planner' : 'the orchestrator'
+  if (estimating(e, request) && request) {
+    return (
+      <span
+        className="fx-est__status"
+        data-state="busy"
+        title={`Asked ${who} ${since(request.asked_at, Date.now())} ago${request.attempts > 1 ? ` (ask ${request.attempts})` : ''}`}
+      >
+        <style href="fx-estimate" precedence="default">
+          {css}
+        </style>
+        <Spinner size={12} label="Being estimated" />
+        <Elapsed at={request.asked_at} />
+      </span>
+    )
+  }
+  if (e?.points != null) return <EstimateBadge e={e} />
+  const failed = request?.state === 'failed'
+  return (
+    <span className="fx-est__status" data-state="none">
+      <style href="fx-estimate" precedence="default">
+        {css}
+      </style>
+      <span
+        className="fx-est__dash"
+        title={
+          failed
+            ? `Asked ${who} ${request?.attempts ?? 0} times; no answer`
+            : e
+              ? `Sized as ${e.usage}% of a window, with no points`
+              : 'Not estimated yet'
+        }
+      >
+        –
+      </span>
+      {onRequest && (
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={busy}
+          disabled={waitingForPage}
+          onClick={async (ev) => {
+            ev.stopPropagation()
+            setBusy(true)
+            try {
+              if (await onRequest()) setSent(lastAsk)
+            } finally {
+              setBusy(false)
+            }
+          }}
+        >
+          {failed ? 'Ask again' : 'Estimate'}
+        </Button>
+      )}
+    </span>
   )
 }
 
@@ -231,6 +346,10 @@ const css = /* css */ `
 .fx-est__foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .fx-est__badge { margin: 0; padding: 0; border: 0; background: none; font: inherit; color: var(--aui-ink, #171717); font-weight: 600; font-variant-numeric: tabular-nums; cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; text-decoration-color: var(--aui-border-strong, #d4d4d8); }
 .fx-est__badge:focus-visible { outline: 2px solid var(--aui-focus, rgba(0, 96, 226, 0.7)); outline-offset: 2px; border-radius: 4px; }
+.fx-est__status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fx-est__status[data-state='busy'] { color: var(--aui-muted, #737373); }
+.fx-est__elapsed { font-variant-numeric: tabular-nums; }
+.fx-est__dash { color: var(--aui-placeholder, #b5b5b5); }
 .fx-est__card { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; line-height: 18px; color: var(--aui-muted, #737373); overflow-wrap: anywhere; }
 .fx-est__card > p { margin: 0; }
 .fx-est__card > p[data-first] { color: var(--aui-ink, #171717); font-weight: 600; }

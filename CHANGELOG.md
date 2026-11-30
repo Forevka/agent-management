@@ -7,6 +7,23 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Every ticket on the roadmap gets an estimate, and you can ask for one.** A ticket on the
+  roadmap with no estimate of its own is asked about within five minutes, including tickets
+  that only had a share of a window guessed for them before estimates were kept (so the ones
+  showing no points today are estimated after this release; one you sized yourself as a share
+  of a window keeps it, with the button to ask for points). An ask nobody answers is asked
+  again after 45 minutes (longer for a planner; not while the orchestrator is still working
+  through earlier asks), up to three asks in all, then left for you; one for a ticket that has
+  left the roadmap is dropped. The roadmap's
+  list now shows the **Size** right after the ticket, in one of three states: the story points
+  (the whole estimate on hover); a spinner with how long since it was asked, while it is being
+  estimated (the list then refreshes every ten seconds); or "–" with an **Estimate** button
+  (**Ask again** after asks with no answer). The same is in the ticket panel. The button asks
+  the project's planner where one serves it, else the orchestrator. Migration `0037` adds the
+  `estimate_requests` table.
+
+## v0.2.32 — 2026-11-30
+
 - **Planner sessions, off by default (`FLEET_PLANNER`).** When turned on, a new roadmap ticket
   of a project that a node on this release runs is estimated by that project's planner (`<slug>
   planner` on the Agents page) instead of by the orchestrator: a short read-only session per

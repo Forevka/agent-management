@@ -746,15 +746,13 @@ pub async fn issues_json(o: &Orchestrator, f: &IssueFilter) -> Result<Value> {
     .fetch_all(&o.db)
     .await?;
     let more = rows.len() as i64 > limit;
-    let estimates = crate::estimates::current_of(
-        o,
-        &rows
-            .iter()
-            .take(limit as usize)
-            .map(|r| (r.project.clone(), r.jira_key.clone()))
-            .collect::<Vec<_>>(),
-    )
-    .await?;
+    let tickets: Vec<(String, String)> = rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| (r.project.clone(), r.jira_key.clone()))
+        .collect();
+    let estimates = crate::estimates::current_of(o, &tickets).await?;
+    let asks = crate::estimates::requests_of(o, &tickets).await?;
     let issues: Vec<Value> = rows
         .iter()
         .take(limit as usize)
@@ -764,6 +762,10 @@ pub async fn issues_json(o: &Orchestrator, f: &IssueFilter) -> Result<Value> {
                 "estimate": estimates
                     .get(&(r.project.clone(), r.jira_key.clone()))
                     .map(|e| e.json()),
+                // Its latest ask for an estimate: being estimated, or asked and not answered.
+                "estimate_request": asks
+                    .get(&(r.project.clone(), r.jira_key.clone()))
+                    .map(|q| q.json()),
                 "project": r.project, "key": r.jira_key,
                 "url": format!("https://{}/browse/{}", r.site, r.jira_key),
                 "summary": r.summary, "status": r.status, "status_category": r.status_category,

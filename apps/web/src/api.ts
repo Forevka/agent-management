@@ -371,6 +371,8 @@ export type JiraIssue = {
   updated: string | null
   /** Its own estimate, on the roadmap or not. */
   estimate: Estimate | null
+  /** Its latest ask for an estimate. */
+  estimate_request: EstimateRequest | null
   /** Its roadmap item in the current fleet sprint or the next one (`current` says which). */
   roadmap: {
     item: number
@@ -414,6 +416,19 @@ export type Estimate = {
   confidence: string | null
   rationale: string | null
   at: string
+}
+
+/// A ticket's latest ask for an estimate (`estimates::ask`).
+export type EstimateRequest = {
+  /** asked (being estimated), done, or failed (asked a few times, no answer) */
+  state: string
+  /** planner or brain */
+  asked_of: string
+  /** owner, roadmap or retry */
+  requested_by: string
+  attempts: number
+  asked_at: string
+  answered_at: string | null
 }
 
 /// What a ticket's work took (`estimates::actuals`), measured by the orchestrator.
@@ -488,6 +503,8 @@ export type RoadmapItem = {
   estimated_by: string | null
   /** The ticket's own estimate now (`estimates.rs`): points from complexity and effort. */
   estimate: Estimate | null
+  /** Its latest ask for an estimate. */
+  estimate_request: EstimateRequest | null
   /** new, approved, declined, skipped, started, left */
   state: string
   approved: boolean

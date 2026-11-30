@@ -140,5 +140,43 @@ export const PATCHES = {
       '      <span className="ui-dt__text" title={minus(full.format(value))}>',
       '      <span className="ui-dt__text" title={(column.hint && text(row[column.hint])) || minus(full.format(value))}>',
     ],
+    // A cell can hold a small control of the caller's (the roadmap's size column: a spinner while
+    // a ticket is being estimated, a button to ask for one), rendered as it is. A press on a
+    // button there presses the button: it neither picks the cell nor drags the row.
+    [
+      '  /** false makes the column read only – edits, pastes and clears skip it */\n  editable?: boolean;\n',
+      '  /** false makes the column read only – edits, pastes and clears skip it */\n  editable?: boolean;\n' +
+        '  /** (fleet patch) The cell value is a React node of the caller, rendered as it is; a press on a button in it presses the button */\n' +
+        '  node?: boolean;\n' +
+        '  /** (fleet patch) The row key a column sorts and copies by – defaults to its own (a node column has no text of its own) */\n' +
+        '  sortBy?: string;\n',
+    ],
+    [
+      'function Value({ column, row, tone }: { column: DataColumn; row: DataRow; tone: Record<string, TagTone> }) {\n  const value = row[column.key];\n',
+      'function Value({ column, row, tone }: { column: DataColumn; row: DataRow; tone: Record<string, TagTone> }) {\n  const value = row[column.key];\n' +
+        '  // (fleet patch) A caller node, as it is\n' +
+        '  if (column.node) return <>{value}</>;\n',
+    ],
+    [
+      '      if ((e.target as HTMLElement).closest("a")) return;',
+      '      if ((e.target as HTMLElement).closest(columns[c]?.node ? "a, button" : "a")) return;',
+    ],
+    [
+      '      const x = a[sort.key];\n      const y = b[sort.key];',
+      '      // (fleet patch) A column may sort by another key of the row\n' +
+        '      const by = col?.sortBy ?? sort.key;\n      const x = a[by];\n      const y = b[by];',
+    ],
+    [
+      '          .map((col) => text(row[col.key]).replace(/[\\t\\n]/g, " "))',
+      '          .map((col) => text(row[col.sortBy ?? col.key]).replace(/[\\t\\n]/g, " "))',
+    ],
+    // Keys on a button in a cell are the button's (Tab moves on, Enter and Space press it), not
+    // the grid's.
+    [
+      '  const onKeyDown = (e: KeyboardEvent) => {\n    if (editing) return;',
+      '  const onKeyDown = (e: KeyboardEvent) => {\n    if (editing) return;\n' +
+        '    // (fleet patch) A button in a cell keeps its keys\n' +
+        '    if ((e.target as HTMLElement).closest?.("td button")) return;',
+    ],
   ],
 }

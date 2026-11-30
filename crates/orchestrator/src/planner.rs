@@ -770,6 +770,16 @@ async fn to_brain(o: &Orchestrator, s: &SessionRow, why: &str) -> Result<()> {
     .bind(sprint.id)
     .fetch_optional(&o.db)
     .await?;
+    // The ask is the brain's now, from now: the page says so, and the brain gets its full time
+    // before it is asked again.
+    sqlx::query(
+        "update estimate_requests set asked_of = 'brain', asked_at = now()
+          where project = $1 and jira_key = $2 and state = 'asked'",
+    )
+    .bind(&s.project)
+    .bind(&s.jira_key)
+    .execute(&o.db)
+    .await?;
     o.audit(
         "orchestrator",
         "estimate.to_brain",

@@ -2953,6 +2953,125 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .await
         .unwrap();
 
+    // Asking for estimates (see `estimates::ask`). Every ticket the roadmap asked about has its
+    // ask recorded, and answered by the estimate that followed.
+    let ask_of = |key: &'static str| async move {
+        sqlx::query_as::<_, (String, String, String, i32)>(
+            "select state, asked_of, requested_by, attempts from estimate_requests
+              where project = 'road' and jira_key = $1",
+        )
+        .bind(key)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        ask_of("ROAD-2").await,
+        Some(("done".into(), "brain".into(), "roadmap".into(), 1))
+    );
+    // A ticket on the roadmap sized only by a guess (from before estimates were kept: a share of a
+    // window, no estimate of its own) is asked about: every ticket here gets an estimate.
+    sqlx::query(
+        "insert into roadmap_items (sprint_id, project, jira_key, title, state, approved_at,
+                                    estimated_by, asked_at, usage)
+         values ($1, 'road', 'ROAD-3', 'An old guess', 'approved', now(), 'orchestrator',
+                 now() - interval '9 days', 40)",
+    )
+    .bind(next as i32)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::roadmap::tick(o).await.unwrap();
+    assert_eq!(
+        ask_of("ROAD-3").await,
+        Some(("asked".into(), "brain".into(), "roadmap".into(), 1)),
+        "the guessed ticket is asked about"
+    );
+    // The page says it is being estimated.
+    let list = api_get(
+        o,
+        "/api/jira?project=road&assignee=any&status=any&sprint=all",
+    )
+    .await;
+    let road3 = list["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["key"] == "ROAD-3")
+        .cloned()
+        .unwrap();
+    assert_eq!(road3["estimate_request"]["state"], "asked", "{road3}");
+    // Nobody answers: asked again after its time, then given up after the last ask, for the
+    // owner's button.
+    let late = || async {
+        sqlx::query(
+            "update estimate_requests set asked_at = now() - interval '2 hours'
+              where jira_key = 'ROAD-3'",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    };
+    late().await;
+    crate::estimates::sweep(o).await.unwrap();
+    assert_eq!(
+        ask_of("ROAD-3").await.unwrap().3,
+        1,
+        "not late while the brain is still giving estimates: only waiting its turn"
+    );
+    // The brain has given none for a while: the ask is late.
+    sqlx::query(
+        "update ticket_estimates set created_at = now() - interval '3 hours' where source = 'brain'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    crate::estimates::sweep(o).await.unwrap();
+    assert_eq!(ask_of("ROAD-3").await.unwrap().3, 2, "asked again");
+    late().await;
+    crate::estimates::sweep(o).await.unwrap();
+    late().await;
+    crate::estimates::sweep(o).await.unwrap();
+    assert_eq!(ask_of("ROAD-3").await.unwrap().0, "failed", "given up");
+    // The owner's button asks anew, counting from one; an estimate answers it.
+    let said = api_post(
+        o,
+        "/api/roadmap",
+        json!({"op": "estimate_request", "body": {"project": "road", "key": "ROAD-3"}}),
+    )
+    .await;
+    assert!(said["done"].as_str().unwrap().contains("ROAD-3"), "{said}");
+    assert_eq!(
+        ask_of("ROAD-3").await,
+        Some(("asked".into(), "brain".into(), "owner".into(), 1))
+    );
+    call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "roadmap_estimate",
+        json!({"issue": "ROAD-3", "project": "road", "complexity": 4, "effort": 4,
+               "note": "an epic"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ask_of("ROAD-3").await.unwrap().0, "done");
+    // A ticket the fleet does not know is refused.
+    let (status, _) = api_post_status(
+        o,
+        "/api/roadmap",
+        json!({"op": "estimate_request", "body": {"project": "road", "key": "ROAD-999"}}),
+    )
+    .await;
+    assert_ne!(status, 200);
+    for q in [
+        "delete from roadmap_items where jira_key = 'ROAD-3'",
+        "delete from estimate_requests where jira_key = 'ROAD-3'",
+        "delete from ticket_estimates where jira_key = 'ROAD-3'",
+    ] {
+        sqlx::query(q).execute(db).await.unwrap();
+    }
+
     // Done with this project: its tasks are stopped so nothing later waits on them. A stop is
     // where a task's work ends, though no run of it was going.
     for id in ["road-ROAD-1", by_hand.id.as_str()] {

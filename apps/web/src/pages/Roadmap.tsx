@@ -12,7 +12,7 @@ import { Facts } from '@/components/fx/table'
 import { JiraDoc, type DocNode } from '@/components/fx/jira-doc'
 import * as api from '../api'
 import type { JiraIssue, JiraPage, Roadmap as RoadmapT, RoadmapItem, TicketEstimates } from '../api'
-import { EstimateBadge, EstimateEditor, byWhom, estimateHint, minutesText, tokensText } from '@/components/fx/estimate'
+import { EstimateEditor, EstimateStatus, byWhom, estimateHint, estimating, minutesText, tokensText } from '@/components/fx/estimate'
 import { ActionButton, ErrorNote, Loaded, When, useApi } from '../ui'
 import { TaskLink } from '../peek'
 
@@ -101,7 +101,12 @@ export default function Roadmap() {
     if (filters.q) u.set('q', filters.q)
     return `${JIRA}?${u}`
   }, [filters.project, filters.jira, filters.assignee, filters.status, filters.fleet, filters.q])
-  const tickets = useApi<JiraPage>(jiraPath, 60_000, { keepPrevious: true })
+  // Read again every minute, or every ten seconds while a ticket is being estimated, so its
+  // estimate shows soon after it is given.
+  const [busy, setBusy] = useState(false)
+  const tickets = useApi<JiraPage>(jiraPath, busy ? 10_000 : 60_000, { keepPrevious: true })
+  const anyAsked = (tickets.data?.issues ?? []).some((i) => estimating(i.estimate, i.estimate_request))
+  useEffect(() => setBusy(anyAsked), [anyAsked])
 
   const reload = () => {
     void board.reload()
@@ -331,15 +336,19 @@ function Tickets({
   const waiting = picked.filter((i) => i.roadmap?.state === 'new' && !i.roadmap.task)
   const planned = picked.filter((i) => i.roadmap?.state === 'approved' && !i.roadmap.task)
   const plannable = picked.filter((i) => !i.roadmap?.task && i.status_category !== 'done')
+  // The rows are kept while the data stays the same; their buttons ask through the latest `act`.
+  const askRef = useRef((i: JiraIssue) => act(PATH, 'estimate_request', { project: i.project, key: i.key }))
+  askRef.current = (i: JiraIssue) => act(PATH, 'estimate_request', { project: i.project, key: i.key })
 
   const columns = useMemo<DataColumn[]>(
     () => [
       // The pane is narrow beside the planner: what decides a pick comes first, the rest scrolls.
       { key: 'summary', label: 'Ticket', type: 'title', width: '300px', editable: false },
+      // The estimate: story points with the whole of it on hover, a spinner and the time since the
+      // ask while it is being estimated, or "–" with a button that asks for one.
+      { key: 'size', label: 'Size', type: 'text', width: '124px', editable: false, node: true, sortBy: 'points' },
       { key: 'fleet', label: 'Fleet', type: 'tag', width: '128px', editable: false },
       { key: 'status', label: 'Status', type: 'tag', width: '116px', editable: false },
-      // Story points, the whole estimate behind them on hover (complexity, effort, forecast).
-      { key: 'size', label: 'Size', type: 'number', width: '72px', editable: false, hint: 'size_hint', format: (n) => `${n} pts` },
       { key: 'sprint', label: 'Jira sprint', type: 'text', width: '136px', editable: false },
       { key: 'who', label: 'Assignee', type: 'text', width: '124px', editable: false },
       { key: 'key', label: 'Jira', type: 'link', width: '72px', editable: false, display: () => 'Open' },
@@ -357,10 +366,15 @@ function Tickets({
         status: i.status ?? '',
         sprint: i.sprint ? (i.sprint.name ?? String(i.sprint.id)) : 'Backlog',
         who: i.me ? 'You' : i.assignee ? (i.assignee.name ?? 'Someone') : 'Unassigned',
-        // Points, so the column sorts by size; a ticket without them shows none here (its share of
-        // a window is in its details).
-        size: i.estimate?.points ?? '',
-        size_hint: i.estimate ? estimateHint(i.estimate) : '',
+        // What the size column sorts and copies by.
+        points: i.estimate?.points ?? '',
+        size: (
+          <EstimateStatus
+            e={i.estimate}
+            request={i.estimate_request}
+            onRequest={() => askRef.current(i)}
+          />
+        ),
       })),
     [d],
   )
@@ -784,7 +798,11 @@ function TicketSheet({
             <Text size="1" weight="medium" tone="muted">
               Estimate
             </Text>
-            <EstimateBadge e={i.estimate} />
+            <EstimateStatus
+              e={i.estimate}
+              request={i.estimate_request}
+              onRequest={() => act(PATH, 'estimate_request', { project: i.project, key: i.key })}
+            />
             {i.estimate && (
               <Text size="1" tone="muted">
                 by {byWhom(i.estimate)} · <When at={i.estimate.at} />

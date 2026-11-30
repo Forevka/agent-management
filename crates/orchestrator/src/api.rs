@@ -2101,6 +2101,28 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
             crate::roadmap::place(&o, id, at).await?;
             Ok(Json(json!({"done": "placed"})))
         }
+        // The owner asks for a ticket's estimate (the page's Estimate button): from its project's
+        // planner where one serves it, else from the brain; asked again by itself while nobody
+        // answers. By roadmap item (`id`) or by ticket (`project`, `key`).
+        "estimate_request" => {
+            use crate::estimates::Target;
+            let target = match (a.body["id"].as_i64(), a.body["key"].as_str()) {
+                (Some(id), _) => Target::Item(id),
+                (None, Some(key)) => Target::Key {
+                    project: Some(a.body["project"].as_str().context("project is required")?),
+                    key,
+                },
+                _ => {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "name the roadmap item (id) or the ticket (project, key)".into(),
+                    ));
+                }
+            };
+            let ticket = crate::estimates::ticket_of(&o, target).await?;
+            let said = crate::estimates::ask(&o, std::slice::from_ref(&ticket), "owner").await?;
+            Ok(Json(json!({"done": format!("{}: {said}", ticket.1)})))
+        }
         // The owner's estimate: by roadmap item (`id`) or by ticket (`project`, `key`), as
         // complexity and effort with a forecast, or as the share of a window alone.
         "estimate" => {
