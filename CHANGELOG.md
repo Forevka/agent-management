@@ -7,6 +7,14 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Ticket descriptions are formatted.** The roadmap's ticket panel shows a description as Jira
+  does: headings, lists, tables, code, panels, mentions and status lozenges. Links open in a
+  new tab (http and https only), and an attachment shows as its name, linking to the ticket.
+  The fleet reads it as Jira Cloud's own document format; a Jira without it (Server, Data
+  Center) still shows the plain text. What agents read is unchanged.
+
+## v0.2.28 — 2026-11-30
+
 - **Roadmap: a ticket's details, and dragging tickets onto the planner.** A click on a ticket
   in the list opens its details in a panel over the right edge: its Jira sprint, assignee,
   reporter, labels, where it stands with the fleet, buttons to plan it, and its description,

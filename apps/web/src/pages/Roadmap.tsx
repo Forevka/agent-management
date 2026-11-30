@@ -9,6 +9,7 @@ import { Planner, PlannerChip, type PlannerDropTarget, type PlannerIncoming, typ
 import { ProjectDot, useProjectColors } from '@/components/fx/project'
 import { Sheet } from '@/components/fx/sheet'
 import { Facts } from '@/components/fx/table'
+import { JiraDoc, type DocNode } from '@/components/fx/jira-doc'
 import * as api from '../api'
 import type { JiraIssue, JiraPage, Roadmap as RoadmapT, RoadmapItem } from '../api'
 import { ActionButton, ErrorNote, Loaded, When, useApi } from '../ui'
@@ -660,7 +661,15 @@ function PlannerPane({
 }
 
 /** What `/api/jira/issue` answers: the ticket as Jira has it now. All of it is Jira's text. */
-type LiveIssue = { description?: string | null; status?: string | null; assignee?: string | null; reporter?: string | null; due?: string | null }
+type LiveIssue = {
+  description?: string | null
+  /** Jira's own document, cleaned by the orchestrator (`jira::adf_doc`); null where the site has none. */
+  doc?: DocNode | null
+  status?: string | null
+  assignee?: string | null
+  reporter?: string | null
+  due?: string | null
+}
 
 const dayOf = (at: string | null) => (at ? new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : null)
 
@@ -761,7 +770,7 @@ function TicketSheet({
           ]}
         />
         {/* Its own part, one per ticket: nothing of the last ticket's read (an error) shows here. */}
-        <Description key={`${i.project}:${i.key}`} project={i.project} jiraKey={i.key} />
+        <Description key={`${i.project}:${i.key}`} project={i.project} jiraKey={i.key} issueUrl={i.url} />
       </Stack>
     </Sheet>
   )
@@ -769,7 +778,7 @@ function TicketSheet({
 
 /** A ticket's description and due date, read from Jira. Asked only once the owner stays on a
  *  ticket for a moment: moving through the list with the keys reads Jira once, not per row. */
-function Description({ project, jiraKey }: { project: string; jiraKey: string }) {
+function Description({ project, jiraKey, issueUrl }: { project: string; jiraKey: string; issueUrl: string }) {
   const [path, setPath] = useState<string | null>(null)
   useEffect(() => {
     const t = window.setTimeout(
@@ -793,6 +802,8 @@ function Description({ project, jiraKey }: { project: string; jiraKey: string })
         <Text size="1" tone="muted">
           Reading it from Jira…
         </Text>
+      ) : live.data.doc?.content?.length ? (
+        <JiraDoc doc={live.data.doc} issueUrl={issueUrl} />
       ) : text ? (
         <Text as="p" size="2" breakAll style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
           {text}

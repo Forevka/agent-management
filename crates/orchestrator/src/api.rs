@@ -1922,11 +1922,23 @@ struct JiraIssueQuery {
 
 /// One ticket as Jira has it now, for its details on the roadmap: the copy holds no
 /// descriptions, so this one read goes to Jira (the orchestrator's credential, scoped to the
-/// project's key). The text is Jira's, shown as text.
+/// project's key). The description comes as Jira's own document, cleaned into a tree the page
+/// lays out (`doc`, see `jira::adf_doc`), and as plain text; a Jira without that document format
+/// (Server, Data Center) gives the text alone. Either way it is Jira's text, shown as text.
 async fn jira_issue(State(o): State<O>, h: HeaderMap, Query(q): Query<JiraIssueQuery>) -> Api {
     guard!(o, h);
     let jira = crate::jira::for_project(&o, q.project.trim()).await?;
-    Ok(Json(jira.issue(q.key.trim()).await?))
+    let key = q.key.trim();
+    match jira.issue_doc(key).await {
+        Ok(v) => Ok(Json(v)),
+        Err(e) if !crate::jira::Jira::no_document(&e) => Err(e.into()),
+        Err(e) => {
+            tracing::debug!("reading {key} as a document failed, reading its text: {e:#}");
+            let mut v = jira.issue(key).await?;
+            v["doc"] = Value::Null;
+            Ok(Json(v))
+        }
+    }
 }
 
 /// Reading every Jira again now, in full: what the owner presses when the page looks stale.

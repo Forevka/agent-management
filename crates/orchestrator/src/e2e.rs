@@ -2312,7 +2312,24 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .expect(1)
         .mount(&jira)
         .await;
-    // A ticket's details on the roadmap read its description from Jira.
+    // A ticket's details on the roadmap read its description from Jira: as Jira's own document
+    // where the site has one (v3), else as its text (ROAD-7 has no v3 answer here).
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/ROAD-8"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "key": "ROAD-8",
+            "fields": {"summary": "Formatted", "description": {"type": "doc", "version": 1, "content": [
+                {"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Steps"}]},
+                {"type": "orderedList", "content": [{"type": "listItem", "content": [
+                    {"type": "paragraph", "content": [
+                        {"type": "text", "text": "Open ", "marks": [{"type": "link", "attrs": {"href": "javascript:x"}}]},
+                        {"type": "text", "text": "it", "marks": [{"type": "link", "attrs": {"href": "https://x.test/it"}}]},
+                    ]},
+                ]}]},
+            ]}},
+        })))
+        .mount(&jira)
+        .await;
     Mock::given(method("GET"))
         .and(path("/rest/api/2/issue/ROAD-7"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2643,6 +2660,20 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     // Its details: the description, read from Jira for the owner.
     let live = api_get(o, "/api/jira/issue?project=road&key=ROAD-7").await;
     assert_eq!(live["description"], "Steps:\n1. Open it", "{live}");
+    assert!(live["doc"].is_null(), "{live}");
+    let live = api_get(o, "/api/jira/issue?project=road&key=ROAD-8").await;
+    let doc = &live["doc"]["content"];
+    assert_eq!(doc[0]["type"], "heading", "{live}");
+    let item = &doc[1]["content"][0]["content"][0]["content"];
+    assert!(
+        item[0].get("marks").is_none(),
+        "a javascript: link is text: {live}"
+    );
+    assert_eq!(item[1]["marks"][0]["href"], "https://x.test/it", "{live}");
+    assert!(
+        live["description"].as_str().unwrap().contains("Steps"),
+        "{live}"
+    );
     // "Spread out" lets the plan place what the owner placed by hand.
     let road2 = sqlx::query_scalar::<_, i64>(
         "select id from roadmap_items where sprint_id = $1 and jira_key = 'ROAD-2'",

@@ -33,6 +33,14 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// Descriptions and comments can be enormous; an agent needs the gist, not the novel.
 const MAX_TEXT: usize = 6000;
 const MAX_RESULTS: i64 = 50;
+/// The most of one issue's answer read for its page: a description with tables runs to tens of
+/// KiB, and nothing a person would read is near this.
+const MAX_DOC_BYTES: usize = 2 * 1024 * 1024;
+/// What a cleaned document keeps at most (see [`adf_doc`]): deeper or longer is cut off, said so
+/// with a `truncated` node.
+const DOC_MAX_DEPTH: usize = 32;
+const DOC_MAX_NODES: usize = 10_000;
+const DOC_MAX_CHARS: usize = 100_000;
 
 /// One project's Jira: where it is, who we are, which Jira project the project maps to, and the
 /// board whose sprint counts as "my sprint" (when one was set).
@@ -247,6 +255,18 @@ impl Jira {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value> {
+        self.request(method, path, body, None).await
+    }
+
+    /// [`Self::call_at`], reading at most `cap` bytes of the answer: for what can be as large as
+    /// a ticket's whole document, which goes on to a page rather than into an agent's context.
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        cap: Option<usize>,
+    ) -> Result<Value> {
         let mut req = self
             .http
             .request(method, format!("{}/{path}", self.base))
@@ -255,9 +275,23 @@ impl Jira {
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let res = req.send().await.context("Jira could not be reached")?;
+        let mut res = req.send().await.context("Jira could not be reached")?;
         let status = res.status();
-        let text = res.text().await.unwrap_or_default();
+        let text = match cap {
+            None => res.text().await.unwrap_or_default(),
+            Some(max) => {
+                let mut buf = Vec::new();
+                while let Some(chunk) = res.chunk().await.context("Jira's answer broke off")? {
+                    buf.extend_from_slice(&chunk);
+                    ensure!(
+                        buf.len() <= max,
+                        "Jira's answer is larger than {} KiB",
+                        max / 1024
+                    );
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+        };
         ensure!(
             status.is_success(),
             // Jira's own words, which say what is wrong far better than a status alone. No
@@ -296,6 +330,56 @@ impl Jira {
             )
             .await?;
         Ok(brief(&v))
+    }
+
+    /// One issue for the owner's page: [`Self::issue`]'s fields, with the description as Jira's
+    /// own document (v3, Atlassian Document Format) cleaned into a small tree the page can lay
+    /// out ([`adf_doc`]), and as plain text. Agents keep [`Self::issue`], whose v2 text is what
+    /// they read and write. Cloud only: a server without v3 answers an error, and the caller
+    /// falls back to [`Self::issue`].
+    pub async fn issue_doc(&self, key: &str) -> Result<Value> {
+        self.check(key)?;
+        let v = self
+            .request(
+                reqwest::Method::GET,
+                &format!(
+                    "rest/api/3/issue/{key}?fields=summary,description,status,assignee,reporter,issuetype,priority,labels,parent,duedate"
+                ),
+                None,
+                Some(MAX_DOC_BYTES),
+            )
+            .await?;
+        let mut out = brief(&v);
+        let d = &v["fields"]["description"];
+        out["doc"] = Value::Null;
+        // A document with nothing in it (an empty paragraph, a break) is no description.
+        let text = if d.is_object() {
+            adf_plain_text(d)
+        } else {
+            String::new()
+        };
+        if !text.trim().is_empty() {
+            out["description"] = json!(clip(text.trim(), MAX_TEXT));
+            out["doc"] = adf_doc(d).unwrap_or(Value::Null);
+        }
+        Ok(out)
+    }
+
+    /// Whether an error of [`Self::issue_doc`] means this Jira has no document to give (no v3:
+    /// Server, Data Center; or an answer too large or not JSON), so the text is worth reading
+    /// instead. Not when Jira could not be reached or refused us: the text would fail the same
+    /// way, after another wait.
+    pub fn no_document(e: &anyhow::Error) -> bool {
+        let m = format!("{e:#}");
+        [
+            "Jira answered 404",
+            "Jira answered 405",
+            "Jira answered 410",
+        ]
+        .iter()
+        .any(|p| m.starts_with(p))
+            || m.contains("larger than")
+            || m.contains("not JSON")
     }
 
     /// The issues a JQL finds, scoped to this project.
@@ -821,6 +905,290 @@ fn brief(v: &Value) -> Value {
     out
 }
 
+/// A link a page may open: http or https, parsed, at most 2000 characters. Anything else
+/// (`javascript:`, `data:`, a relative path) is not a link.
+fn safe_href(s: &str) -> Option<String> {
+    let u = reqwest::Url::parse(s.trim()).ok()?;
+    let href = u.as_str();
+    (matches!(u.scheme(), "http" | "https") && href.len() <= 2000).then(|| href.to_owned())
+}
+
+/// A Jira description (Atlassian Document Format) cleaned into the small tree the roadmap page
+/// lays out: only the node types and attributes listed here survive, every link is http(s), and
+/// it is bounded ([`DOC_MAX_DEPTH`], [`DOC_MAX_NODES`], [`DOC_MAX_CHARS`]; past them a
+/// `truncated` node ends it). A node this does not know keeps its text and its children, so
+/// nothing a ticket says is lost, only its unknown dressing. The page checks the same list
+/// again and builds elements, never markup, from it: this is Jira's text, shown as text.
+pub fn adf_doc(v: &Value) -> Option<Value> {
+    if v["type"] != "doc" {
+        return None;
+    }
+    let mut c = DocCleaner::default();
+    let mut content = c.children(v, 0);
+    if c.cut {
+        content.push(json!({"type": "truncated"}));
+    }
+    Some(json!({"type": "doc", "content": content}))
+}
+
+#[derive(Default)]
+struct DocCleaner {
+    nodes: usize,
+    chars: usize,
+    cut: bool,
+}
+
+impl DocCleaner {
+    fn children(&mut self, v: &Value, depth: usize) -> Vec<Value> {
+        let mut out = Vec::new();
+        for n in v["content"].as_array().into_iter().flatten() {
+            if self.cut {
+                break;
+            }
+            out.extend(self.node(n, depth + 1));
+        }
+        out
+    }
+
+    /// `t`, counted against [`DOC_MAX_CHARS`] and cut to what is left of it. Every string the
+    /// tree carries comes through here, labels and titles as much as text.
+    fn take(&mut self, t: &str) -> String {
+        let left = DOC_MAX_CHARS.saturating_sub(self.chars);
+        let n = t.chars().count();
+        self.chars += n.min(left);
+        if n > left {
+            self.cut = true;
+            t.chars().take(left).collect()
+        } else {
+            t.to_owned()
+        }
+    }
+
+    fn text(&mut self, t: &str, marks: Vec<Value>) -> Vec<Value> {
+        let t = self.take(t);
+        if t.is_empty() {
+            return vec![];
+        }
+        let mut node = json!({"type": "text", "text": t});
+        if !marks.is_empty() {
+            node["marks"] = json!(marks);
+        }
+        vec![node]
+    }
+
+    fn link(&mut self, url: &str) -> Vec<Value> {
+        match safe_href(url) {
+            Some(href) => self.text(url, vec![json!({"type": "link", "href": href})]),
+            None => self.text(url, vec![]),
+        }
+    }
+
+    fn node(&mut self, n: &Value, depth: usize) -> Vec<Value> {
+        self.nodes += 1;
+        if self.nodes > DOC_MAX_NODES || self.chars >= DOC_MAX_CHARS {
+            self.cut = true;
+            return vec![];
+        }
+        let ty = n["type"].as_str().unwrap_or("");
+        let a = &n["attrs"];
+        // Too deep to lay out: what it says, as one run of text.
+        if depth > DOC_MAX_DEPTH {
+            let t = adf_plain_text(n);
+            return self.text(t.trim(), vec![]);
+        }
+        let block = |this: &mut Self, ty: &str, extra: Value| {
+            let content = this.children(n, depth);
+            let mut out = json!({"type": ty, "content": content});
+            if let (Some(o), Value::Object(e)) = (out.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            vec![out]
+        };
+        match ty {
+            "text" => {
+                let marks = n["marks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| match m["type"].as_str()? {
+                        k @ ("strong" | "em" | "code" | "strike" | "underline") => {
+                            Some(json!({"type": k}))
+                        }
+                        "link" => safe_href(m["attrs"]["href"].as_str()?)
+                            .map(|href| json!({"type": "link", "href": href})),
+                        _ => None,
+                    })
+                    .collect();
+                self.text(n["text"].as_str().unwrap_or(""), marks)
+            }
+            "paragraph" | "bulletList" | "listItem" | "blockquote" | "table" | "tableRow"
+            | "taskList" => block(self, ty, json!({})),
+            // A merged cell keeps its span, so the cells after it stay in their columns.
+            "tableHeader" | "tableCell" => {
+                let span = |k: &str| a[k].as_u64().unwrap_or(1).clamp(1, 100);
+                block(
+                    self,
+                    ty,
+                    json!({"colspan": span("colspan"), "rowspan": span("rowspan")}),
+                )
+            }
+            "decisionList" => block(self, "bulletList", json!({})),
+            "decisionItem" => block(self, "listItem", json!({})),
+            "heading" => {
+                let level = a["level"].as_u64().unwrap_or(3).clamp(1, 6);
+                block(self, "heading", json!({"level": level}))
+            }
+            "orderedList" => {
+                let order = a["order"].as_u64().unwrap_or(1).clamp(1, 1_000_000);
+                block(self, "orderedList", json!({"order": order}))
+            }
+            "codeBlock" => {
+                let language = a["language"]
+                    .as_str()
+                    .filter(|l| {
+                        l.len() <= 20
+                            && l.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || "+#-".contains(c))
+                    })
+                    .unwrap_or("");
+                block(self, "codeBlock", json!({"language": language}))
+            }
+            "panel" => {
+                let kind = a["panelType"]
+                    .as_str()
+                    .filter(|k| ["info", "note", "tip", "warning", "error", "success"].contains(k))
+                    .unwrap_or("info");
+                block(self, "panel", json!({"panelType": kind}))
+            }
+            "expand" | "nestedExpand" => {
+                let title = self.take(&clip(a["title"].as_str().unwrap_or(""), 200));
+                block(self, "expand", json!({"title": title}))
+            }
+            "taskItem" => block(self, "taskItem", json!({"done": a["state"] == "DONE"})),
+            "hardBreak" => vec![json!({"type": "hardBreak"})],
+            "rule" => vec![json!({"type": "rule"})],
+            "mention" => {
+                let name = a["text"].as_str().unwrap_or("").trim_start_matches('@');
+                let name = if name.is_empty() { "someone" } else { name };
+                self.text(&format!("@{name}"), vec![])
+            }
+            "emoji" => {
+                let t = a["text"].as_str().or(a["shortName"].as_str()).unwrap_or("");
+                self.text(t, vec![])
+            }
+            "inlineCard" => self.link(a["url"].as_str().unwrap_or("")),
+            "blockCard" | "embedCard" => {
+                let content = self.link(a["url"].as_str().unwrap_or(""));
+                vec![json!({"type": "paragraph", "content": content})]
+            }
+            "status" => {
+                let color = a["color"]
+                    .as_str()
+                    .filter(|c| ["neutral", "purple", "blue", "red", "yellow", "green"].contains(c))
+                    .unwrap_or("neutral");
+                let text = self.take(&clip(a["text"].as_str().unwrap_or(""), 60));
+                vec![json!({"type": "status", "text": text, "color": color})]
+            }
+            "date" => match a["timestamp"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| a["timestamp"].as_i64().map(|t| t.to_string()))
+                .filter(|t| !t.is_empty() && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_digit()))
+            {
+                Some(ts) => vec![json!({"type": "date", "timestamp": ts})],
+                None => vec![],
+            },
+            // An attachment needs Jira's login to show: a label in its place.
+            "media" | "mediaInline" => {
+                let label = self.take(&clip(
+                    a["alt"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Attachment"),
+                    200,
+                ));
+                vec![json!({"type": "media", "label": label})]
+            }
+            // Anything else (media groups, extensions, layouts, what Jira adds next): its text
+            // and its children, in its place.
+            _ => match n["text"].as_str() {
+                Some(t) => self.text(t, vec![]),
+                None => self.children(n, depth),
+            },
+        }
+    }
+}
+
+/// What a Jira document says, as plain text: one line per paragraph, heading or list item.
+pub fn adf_plain_text(v: &Value) -> String {
+    fn walk(v: &Value, out: &mut String, depth: usize) {
+        // Whatever built the value, a document deeper than any editor makes stops here rather
+        // than at the end of the stack.
+        if depth > 4 * DOC_MAX_DEPTH {
+            return;
+        }
+        let a = &v["attrs"];
+        match v["type"].as_str().unwrap_or("") {
+            "text" => out.push_str(v["text"].as_str().unwrap_or("")),
+            "hardBreak" => out.push('\n'),
+            "mention" => {
+                out.push('@');
+                out.push_str(a["text"].as_str().unwrap_or("").trim_start_matches('@'));
+            }
+            "emoji" => out.push_str(a["text"].as_str().or(a["shortName"].as_str()).unwrap_or("")),
+            "inlineCard" | "blockCard" | "embedCard" => {
+                out.push_str(a["url"].as_str().unwrap_or(""))
+            }
+            "status" => out.push_str(a["text"].as_str().unwrap_or("")),
+            "media" | "mediaInline" => out.push_str("[attachment]"),
+            // A table row on one line, its cells apart.
+            "tableRow" => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                let cells: Vec<String> = v["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        let mut cell = String::new();
+                        walk(c, &mut cell, depth + 1);
+                        cell.split_whitespace().collect::<Vec<_>>().join(" ")
+                    })
+                    .collect();
+                out.push_str(&cells.join(" | "));
+                out.push('\n');
+            }
+            ty => {
+                let block = matches!(
+                    ty,
+                    "paragraph"
+                        | "heading"
+                        | "listItem"
+                        | "taskItem"
+                        | "codeBlock"
+                        | "rule"
+                        | "blockquote"
+                        | "panel"
+                        | "decisionItem"
+                );
+                if block && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                for c in v["content"].as_array().into_iter().flatten() {
+                    walk(c, out, depth + 1);
+                }
+                if block && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(v, &mut out, 0);
+    out
+}
+
 #[cfg(test)]
 impl Jira {
     /// A client pointed at a stand-in Jira, so the request and response shapes are tested
@@ -885,6 +1253,151 @@ mod tests {
         );
         // Another project's tracker is refused before any request is made.
         assert!(j.issue("DAP-80").await.is_err());
+    }
+
+    /// A description as Jira's editor writes it, with something of every kind the page lays out
+    /// and a few things it must not.
+    fn sample_doc() -> Value {
+        json!({"type": "doc", "version": 1, "content": [
+            {"type": "heading", "attrs": {"level": 9}, "content": [{"type": "text", "text": "Context"}]},
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "See "},
+                {"type": "text", "text": "the run", "marks": [
+                    {"type": "link", "attrs": {"href": "https://ci.example.com/run/1"}},
+                    {"type": "strong"}, {"type": "textColor", "attrs": {"color": "#f00"}}]},
+                {"type": "text", "text": " and ", "marks": [{"type": "link", "attrs": {"href": "javascript:alert(1)"}}]},
+                {"type": "mention", "attrs": {"id": "u1", "text": "@Liana"}},
+                {"type": "inlineCard", "attrs": {"url": "data:text/html,boo"}},
+            ]},
+            {"type": "bulletList", "content": [
+                {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "one"}]}]},
+            ]},
+            {"type": "codeBlock", "attrs": {"language": "rust\" onload=x"}, "content": [{"type": "text", "text": "fn main() {}"}]},
+            {"type": "panel", "attrs": {"panelType": "evil"}, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "careful"}]}]},
+            {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": "m1", "type": "file", "alt": "screenshot.png"}}]},
+            {"type": "bodiedExtension", "attrs": {"extensionKey": "x"}, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "kept"}]}]},
+        ]})
+    }
+
+    #[test]
+    fn a_description_is_cleaned_into_what_the_page_lays_out() {
+        let doc = adf_doc(&sample_doc()).unwrap();
+        let s = doc.to_string();
+        let c = &doc["content"];
+        assert_eq!(c[0]["type"], "heading");
+        assert_eq!(c[0]["level"], 6, "a level is clamped");
+        let p = &c[1]["content"];
+        assert_eq!(
+            p[1]["marks"],
+            json!([{"type": "link", "href": "https://ci.example.com/run/1"}, {"type": "strong"}]),
+            "an http(s) link and known marks stay; colours go"
+        );
+        assert!(p[2].get("marks").is_none(), "a javascript: link is text");
+        assert_eq!(p[3]["text"], "@Liana");
+        assert_eq!(p[4]["text"], "data:text/html,boo");
+        assert!(p[4].get("marks").is_none(), "a data: card is text");
+        assert!(!s.contains("javascript:alert"), "{s}");
+        assert_eq!(
+            c[3]["language"], "",
+            "a language that is not one is dropped"
+        );
+        assert_eq!(c[4]["panelType"], "info");
+        assert_eq!(c[5], json!({"type": "media", "label": "screenshot.png"}));
+        assert_eq!(
+            c[6]["type"], "paragraph",
+            "an unknown node keeps its children"
+        );
+        assert_eq!(c[6]["content"][0]["text"], "kept");
+        let text = adf_plain_text(&sample_doc());
+        assert!(text.contains("Context\n"), "{text}");
+        assert!(text.contains("See the run and @Liana"), "{text}");
+        assert!(text.contains("[attachment]"), "{text}");
+        // Not a document: nothing to lay out.
+        assert!(adf_doc(&json!({"type": "paragraph"})).is_none());
+    }
+
+    #[test]
+    fn tables_keep_merged_cells_and_read_as_rows() {
+        let cell = |t: &str, span: Value| {
+            json!({"type": "tableCell", "attrs": {"colspan": span}, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": t}]}]})
+        };
+        let table = json!({"type": "doc", "content": [{"type": "table", "content": [
+            {"type": "tableRow", "content": [cell("wide", json!(2))]},
+            {"type": "tableRow", "content": [cell("a", json!(1)), cell("b", json!(9999))]},
+        ]}]});
+        let doc = adf_doc(&table).unwrap();
+        let rows = &doc["content"][0]["content"];
+        assert_eq!(rows[0]["content"][0]["colspan"], 2);
+        assert_eq!(rows[1]["content"][1]["colspan"], 100, "a span is bounded");
+        assert_eq!(adf_plain_text(&table), "wide\na | b\n");
+        // Labels count against the cap like text does.
+        let many: Vec<Value> = (0..2_000)
+            .map(|_| json!({"type": "media", "attrs": {"alt": "x".repeat(200)}}))
+            .collect();
+        let doc = adf_doc(&json!({"type": "doc", "content": many})).unwrap();
+        assert!(doc.to_string().len() < DOC_MAX_CHARS + 50_000);
+        assert_eq!(
+            doc["content"].as_array().unwrap().last().unwrap()["type"],
+            "truncated"
+        );
+    }
+
+    #[test]
+    fn only_a_missing_document_falls_back_to_text() {
+        let e = |m: &str| anyhow::anyhow!(m.to_owned());
+        assert!(Jira::no_document(&e("Jira answered 404: no such endpoint")));
+        assert!(Jira::no_document(&e(
+            "Jira's answer is larger than 2048 KiB"
+        )));
+        assert!(!Jira::no_document(&e("Jira could not be reached")));
+        assert!(!Jira::no_document(&e(
+            "Jira answered 401 (site x, as m***): no"
+        )));
+    }
+
+    #[test]
+    fn a_huge_description_is_cut_and_says_so() {
+        let many: Vec<Value> = (0..20_000)
+            .map(|i| json!({"type": "paragraph", "content": [{"type": "text", "text": format!("line {i}")}]}))
+            .collect();
+        let doc = adf_doc(&json!({"type": "doc", "content": many})).unwrap();
+        let c = doc["content"].as_array().unwrap();
+        assert!(c.len() < 10_000, "{}", c.len());
+        assert_eq!(c.last().unwrap()["type"], "truncated");
+        let mut deep = json!({"type": "text", "text": "bottom"});
+        for _ in 0..100 {
+            deep = json!({"type": "blockquote", "content": [deep]});
+        }
+        let doc = adf_doc(&json!({"type": "doc", "content": [deep]})).unwrap();
+        let s = doc.to_string();
+        assert!(s.contains("bottom"), "the text of a node too deep is kept");
+        assert!(
+            s.matches("blockquote").count() <= DOC_MAX_DEPTH,
+            "{}",
+            s.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_issue_for_its_page_reads_the_document() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/BIOINS-5702"))
+            .and(header("authorization", basic().as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": "BIOINS-5702",
+                "fields": {"summary": "Ownership", "status": {"name": "To Do"}, "description": sample_doc()},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let j = Jira::for_test(&server.uri(), "BIOINS", None);
+        let out = j.issue_doc("BIOINS-5702").await.unwrap();
+        assert_eq!(out["status"], "To Do");
+        assert_eq!(out["doc"]["content"][0]["type"], "heading");
+        assert!(out["description"].as_str().unwrap().contains("Context"));
+        assert!(j.issue_doc("DAP-80").await.is_err());
     }
 
     #[tokio::test]
