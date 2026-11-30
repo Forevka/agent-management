@@ -352,7 +352,7 @@ pub fn senders(list: &[Unanswered]) -> Vec<(String, usize)> {
         }
     }
     // Stable, so equal counts keep the order they first wrote in.
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     out
 }
 
