@@ -7,6 +7,21 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **What a ticket's work actually took, beside its estimate.** The roadmap's ticket panel now
+  holds a ticket's first estimate against what its task used: fresh tokens (cache reads
+  apart), Claude's working time (the turns' own time, less what a turn spent waiting for your
+  tap), the time spent waiting on you, start to finish, the cost at API prices, and roughly
+  how much of a five-hour window it took (only from runs that had their node to themselves).
+  Every estimate the ticket was given is listed with who gave it and why. Migration `0034`
+  adds `runs.active_ms`, the run's window readings, `tasks.finished_at` and
+  `milestones.done_at`, all nullable.
+- **Token counts are no longer inflated.** Claude reports a session's tokens as a running total
+  on each turn (`modelUsage`), and the fleet added those totals up, so a task of many turns
+  showed several times the tokens it used. A run now keeps the latest total, as it already did
+  for cost. Tasks counted before this release keep their old, too high numbers.
+
+## v0.2.30 — 2026-11-30
+
 - **Estimates in story points.** A ticket is now sized on two measures, kept apart:
   **complexity** (how hard it is to understand, design and untangle) and **effort** (how long
   an agent works on it, not a person), each 1 to 5. Together they make its story points (the

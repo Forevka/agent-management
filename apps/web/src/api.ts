@@ -416,6 +416,35 @@ export type Estimate = {
   at: string
 }
 
+/// What a ticket's work took (`estimates::actuals`), measured by the orchestrator.
+export type Actual = {
+  runs: number
+  turns: number
+  /** Fresh tokens: input, output, cache writes. */
+  tokens: number
+  cache_read: number
+  cost_usd: number
+  /** Null when a run predates the measure. */
+  active_minutes: number | null
+  owner_wait_minutes: number
+  wall_minutes: number | null
+  /** Percent of a five-hour window, from runs alone on their node; null when none could tell. */
+  window_pct: number | null
+  /** How many runs the window share is from, of `reported_runs`. */
+  window_runs: number
+  reported_runs: number
+  /** Done, stopped or failed: the numbers are final. */
+  finished: boolean
+  finished_at: string | null
+}
+
+/// `/api/roadmap/ticket`: a ticket's estimates, oldest first, its task, and what that task took.
+export type TicketEstimates = {
+  estimates: Estimate[]
+  task: { id: string; key: string; status: string } | null
+  actual: Actual | null
+}
+
 /// One ticket of a roadmap sprint. `title` and `jira_status` are Jira's text: shown, never acted on.
 export type RoadmapItem = {
   id: number

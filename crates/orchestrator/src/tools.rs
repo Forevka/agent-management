@@ -127,7 +127,7 @@ pub async fn handle(
         "milestone_done" => {
             let idx = args["index"].as_i64().context("index required")?;
             let n = sqlx::query(
-                "update milestones set done = true, skipped = false, skip_reason = null where task_id = $1 and idx = $2",
+                "update milestones set done = true, skipped = false, skip_reason = null, done_at = coalesce(done_at, now()) where task_id = $1 and idx = $2",
             )
             .bind(&task.id)
             .bind(idx as i32)
@@ -150,7 +150,7 @@ pub async fn handle(
                 .filter(|r| !r.is_empty())
                 .map(|r| clip(r, 200));
             let n = sqlx::query(
-                "update milestones set skipped = true, done = false, skip_reason = $3 where task_id = $1 and idx = $2",
+                "update milestones set skipped = true, done = false, skip_reason = $3, done_at = null where task_id = $1 and idx = $2",
             )
             .bind(&task.id)
             .bind(idx as i32)
@@ -313,7 +313,7 @@ pub async fn handle(
                 .context("summary required")?
                 .to_owned();
             let finished =
-                sqlx::query("update tasks set status = 'done', summary = $2, updated_at = now() where id = $1 and status <> 'done'")
+                sqlx::query("update tasks set status = 'done', summary = $2, updated_at = now(), finished_at = now() where id = $1 and status <> 'done'")
                     .bind(&task.id)
                     .bind(clip(&summary, 4000))
                     .execute(&o.db)
@@ -409,7 +409,7 @@ pub async fn handle(
                 workflows::validate_schedule(s)?;
             }
             let finished =
-                sqlx::query("update tasks set status = 'done', summary = $2, updated_at = now() where id = $1 and status <> 'done'")
+                sqlx::query("update tasks set status = 'done', summary = $2, updated_at = now(), finished_at = now() where id = $1 and status <> 'done'")
                     .bind(&task.id)
                     .bind(clip(&summary, 4000))
                     .execute(&o.db)

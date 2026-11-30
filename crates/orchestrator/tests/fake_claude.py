@@ -213,11 +213,30 @@ for line in sys.stdin:
     if text.startswith("# Task") and "usage-probe" in text:
         usage = {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 300,
                  "cache_creation_input_tokens": 400}
-        out({"type": "result", "subtype": "success", "total_cost_usd": 0.25, "usage": usage})
-        out({"type": "result", "subtype": "success", "total_cost_usd": 0.75, "usage": usage})
+        resets = int(time.time()) + 3600
+        # The window as the run first saw it, then two turns of a minute and a half together.
         out({"type": "rate_limit_event", "rate_limit_info": {
-            "status": "rejected", "resetsAt": int(time.time()) + 3600, "rateLimitType": "five_hour",
-            "unifiedWindows": {"five_hour": {"utilization": 1.0, "status": "rejected"},
+            "status": "allowed", "resetsAt": resets, "rateLimitType": "five_hour",
+            "unifiedWindows": {"five_hour": {"utilization": 0.2, "status": "allowed",
+                                             "resetsAt": resets},
+                               "seven_day": {"utilization": 0.3, "status": "allowed"}}}})
+        # `modelUsage` is the process's running total per model, as 2.1.268 documents it: the
+        # second turn's line carries both turns' tokens, split across two models.
+        def totals(k):
+            return {"claude-opus-5-5": {"inputTokens": 8 * k, "outputTokens": 15 * k,
+                                        "cacheReadInputTokens": 300 * k,
+                                        "cacheCreationInputTokens": 400 * k},
+                    "claude-haiku-5-5": {"inputTokens": 2 * k, "outputTokens": 5 * k,
+                                         "cacheReadInputTokens": 0,
+                                         "cacheCreationInputTokens": 0}}
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.25, "usage": usage,
+             "modelUsage": totals(1), "duration_ms": 60000})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.75, "usage": usage,
+             "modelUsage": totals(2), "duration_ms": 30000})
+        out({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": resets, "rateLimitType": "five_hour",
+            "unifiedWindows": {"five_hour": {"utilization": 1.0, "status": "rejected",
+                                             "resetsAt": resets},
                                "seven_day": {"utilization": 0.4, "status": "allowed"}}}})
         out({"type": "result", "subtype": "success", "is_error": True,
              "result": "You've hit your limit · resets 3pm", "total_cost_usd": 0.75})

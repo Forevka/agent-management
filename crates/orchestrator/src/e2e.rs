@@ -2841,6 +2841,15 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     );
     assert_eq!(est["source"], "brain");
     assert_eq!(est["tokens"], 500_000);
+    // A ticket's estimates and what its work took, for its sheet: ROAD-1's task started (it has
+    // no node to run on here, so nothing is measured yet).
+    let ticket = api_get(o, "/api/roadmap/ticket?project=road&key=road-1").await;
+    assert_eq!(ticket["task"]["id"], "road-ROAD-1", "{ticket}");
+    assert_eq!(ticket["estimates"].as_array().unwrap().len(), 1, "{ticket}");
+    assert_eq!(ticket["estimates"][0]["usage"], 40, "{ticket}");
+    assert_eq!(ticket["actual"]["runs"], 0, "{ticket}");
+    let ticket = api_get(o, "/api/roadmap/ticket?project=road&key=ROAD-2").await;
+    assert_eq!(ticket["estimates"][0]["points"], 5, "{ticket}");
     // The owner sizes it again from its sheet; a ticket the fleet does not know is refused.
     let said = api_post(
         o,
@@ -2894,6 +2903,14 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .fetch_one(db)
     .await
     .unwrap();
+    // Its checklist says when each step was ticked off, for what its work took by step.
+    let ticked: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select done_at from milestones where task_id = $1 and idx = 0")
+            .bind(&worker.id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(ticked.is_some(), "a ticked step has its time");
     let mut other = size.clone();
     other["issue"] = json!("ROAD-2");
     let e = revise(other).await.unwrap_err();
@@ -2936,11 +2953,20 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .await
         .unwrap();
 
-    // Done with this project: its tasks are stopped so nothing later waits on them.
+    // Done with this project: its tasks are stopped so nothing later waits on them. A stop is
+    // where a task's work ends, though no run of it was going.
     for id in ["road-ROAD-1", by_hand.id.as_str()] {
         let t = o.task(id).await.unwrap().unwrap();
         crate::tasks::stop(o, &t, false).await.unwrap();
     }
+    let ended: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select finished_at from tasks where id = 'road-ROAD-1'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(ended.is_some(), "a stop records when the work ended");
+    let ticket = api_get(o, "/api/roadmap/ticket?project=road&key=ROAD-1").await;
+    assert_eq!(ticket["actual"]["finished"], true, "{ticket}");
 }
 
 /// The local copy of a Jira (see `jira_sync`): one read finds the account ("me"), the site's
@@ -9145,6 +9171,61 @@ async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         "{card}"
     );
     assert_eq!(card["sessions"][0]["cost_usd"], json!(0.75), "{card}");
+    // What the work took, as an estimate is held against it (see `estimates::actuals`): the
+    // turns' own time, fresh tokens apart from cache reads, and the window as the run saw it.
+    let (active_ms, first, last): (Option<i64>, Option<f64>, Option<f64>) =
+        sqlx::query_as("select active_ms, window_first, window_last from runs where task_id = $1")
+            .bind(&id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(active_ms, Some(90_000), "the turns' duration_ms, added up");
+    assert_eq!(
+        (first, last),
+        (Some(0.2), Some(1.0)),
+        "first and last reading"
+    );
+    let actual = crate::estimates::actuals(o, &id).await.unwrap();
+    assert_eq!(
+        (
+            actual.runs,
+            actual.turns,
+            actual.tokens,
+            actual.cache_read,
+            actual.active_minutes
+        ),
+        (1, 3, 2 * (10 + 20 + 400), 600, Some(2)),
+        "{actual:?} (tokens are the running totals of `modelUsage`, not a sum of them)"
+    );
+    assert_eq!(actual.cost_usd, 0.75);
+    assert_eq!(actual.owner_wait_minutes, 0);
+    assert_eq!(actual.reported_runs, 1);
+    assert!(actual.wall_minutes.is_some());
+    assert!(!actual.finished, "cut off, it carries on later");
+    // Waiting on the owner: a permission answered after a minute held its turn open (its time
+    // is in the turn's, so it comes off the working time); an ask still open counts to now.
+    sqlx::query(
+        "insert into human_items (task_id, kind, blocking, payload, state, call_id, created_at,
+                                  answered_at)
+         values ($1, 'permission', true, '{}', 'answered', 'call-x', now() - interval '5 min',
+                 now() - interval '4 min'),
+                ($1, 'ask', true, '{}', 'open', null, now() - interval '3 min', null)",
+    )
+    .bind(&id)
+    .execute(db)
+    .await
+    .unwrap();
+    let actual = crate::estimates::actuals(o, &id).await.unwrap();
+    assert_eq!(
+        (actual.active_minutes, actual.owner_wait_minutes),
+        (Some(1), 4),
+        "{actual:?}"
+    );
+    sqlx::query("delete from human_items where task_id = $1 and kind in ('permission', 'ask')")
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
 
     // The node is out of usage until the reset Claude gave, and the owner heard it once.
     let (node_id, until): (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(

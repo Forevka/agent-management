@@ -947,13 +947,17 @@ async fn dispatch_locked(
             // try, and mark the task failed: retrying on every node event would repeat the same
             // failure. A new message to the task tries again.
             sqlx::query(
-                "update tasks set running = false, node_id = $3, status = 'failed', updated_at = now() where id = $1 and run_id = $2",
+                "update tasks set running = false, node_id = $3, status = 'failed', updated_at = now(),
+                                  finished_at = now()
+                  where id = $1 and run_id = $2",
             )
             .bind(&task.id)
             .bind(&run_id)
             .bind(&task.node_id)
             .execute(&o.db)
             .await?;
+            // The run never started: it is over, so nothing counts it as still running.
+            end_run(o, &run_id, "prepare failed").await;
             release_run_messages(o, &run_id).await?;
             tracing::warn!("preparing a run of {} failed: {e:#}", task.id);
             let reason = format!("{e:#}");
@@ -1143,6 +1147,22 @@ async fn node_load(o: &Orchestrator) -> Result<Vec<(NodeRow, i64)>> {
         out.push((n, load));
     }
     Ok(out)
+}
+
+/// Marks a run that never started (it could not be prepared, or the node could not start it)
+/// as ended, so nothing counts it as running. Best effort: a failure is logged.
+pub(crate) async fn end_run(o: &Orchestrator, run_id: &str, why: &str) {
+    if let Err(e) = sqlx::query(
+        "update runs set status = 'ended', ended_at = now(), outcome = $2
+          where run_id = $1 and ended_at is null",
+    )
+    .bind(run_id)
+    .bind(why)
+    .execute(&o.db)
+    .await
+    {
+        tracing::warn!(run = %run_id, "closing a run that never started failed: {e:#}");
+    }
 }
 
 /// Gives the messages a run took back to its task's queue: for a run that ended without ever
@@ -1793,7 +1813,8 @@ pub async fn stop(o: &Orchestrator, task: &TaskRow, graceful: bool) -> Result<()
     // Recorded before the node is told: the kill's exit event can arrive at once, and it must
     // find the task stopped, not running (which would read as a failure).
     if !graceful {
-        sqlx::query("update tasks set status = 'stopped', updated_at = now() where id = $1 and status <> 'done'").bind(&task.id).execute(&o.db).await?;
+        // Its work ends here (`finished_at`): a resting task has no run whose exit would say so.
+        sqlx::query("update tasks set status = 'stopped', updated_at = now(), finished_at = now() where id = $1 and status <> 'done'").bind(&task.id).execute(&o.db).await?;
         // A stop means stop: what the agent armed to wake itself would otherwise resume the task
         // later (an agent following its merge request always has one armed), and a stopped task
         // whose plan was approved resumes without asking.

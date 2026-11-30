@@ -11,8 +11,8 @@ import { Sheet } from '@/components/fx/sheet'
 import { Facts } from '@/components/fx/table'
 import { JiraDoc, type DocNode } from '@/components/fx/jira-doc'
 import * as api from '../api'
-import type { JiraIssue, JiraPage, Roadmap as RoadmapT, RoadmapItem } from '../api'
-import { EstimateBadge, EstimateEditor, byWhom, estimateHint } from '@/components/fx/estimate'
+import type { JiraIssue, JiraPage, Roadmap as RoadmapT, RoadmapItem, TicketEstimates } from '../api'
+import { EstimateBadge, EstimateEditor, byWhom, estimateHint, minutesText, tokensText } from '@/components/fx/estimate'
 import { ActionButton, ErrorNote, Loaded, When, useApi } from '../ui'
 import { TaskLink } from '../peek'
 
@@ -796,6 +796,8 @@ function TicketSheet({
               {i.estimate.rationale}
             </Text>
           )}
+          {/* A new estimate reads the history again (its key changes with the estimate). */}
+          <TicketHistory key={`${i.project}:${i.key}:${i.estimate?.id ?? ''}`} project={i.project} jiraKey={i.key} />
           {/* Sized before it starts; once a task works on it, its own agent revises it. */}
           {!r?.task && (
             <EstimateEditor
@@ -809,6 +811,99 @@ function TicketSheet({
         <Description key={`${i.project}:${i.key}`} project={i.project} jiraKey={i.key} issueUrl={i.url} />
       </Stack>
     </Sheet>
+  )
+}
+
+/** A ticket's estimate held against what its work took, and every estimate it was given. Read
+ *  once the owner stays on a ticket for a moment, like its description. */
+function TicketHistory({ project, jiraKey }: { project: string; jiraKey: string }) {
+  const [path, setPath] = useState<string | null>(null)
+  useEffect(() => {
+    const t = window.setTimeout(
+      () => setPath(`${PATH}/ticket?project=${encodeURIComponent(project)}&key=${encodeURIComponent(jiraKey)}`),
+      250,
+    )
+    return () => window.clearTimeout(t)
+  }, [project, jiraKey])
+  const s = useApi<TicketEstimates>(path)
+  const d = s.data
+  if (s.error) {
+    return (
+      <Text size="1" tone="danger" breakAll>
+        Could not read its estimates: {s.error}
+      </Text>
+    )
+  }
+  if (!d) return null
+  const first = d.estimates[0]
+  const a = d.actual
+  const planned = first
+    ? [
+        first.points != null ? `${first.points} pts` : null,
+        first.tokens != null ? `~${tokensText(first.tokens)} tokens` : null,
+        first.minutes != null ? `~${minutesText(first.minutes)}` : null,
+        `${first.usage}% of a window`,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : null
+  const used =
+    a && a.reported_runs > 0
+      ? [
+          `${tokensText(a.tokens)} tokens`,
+          a.active_minutes != null ? `${minutesText(a.active_minutes)} working` : null,
+          a.wall_minutes != null ? `${minutesText(a.wall_minutes)} start to finish` : null,
+          a.owner_wait_minutes > 0 ? `${minutesText(a.owner_wait_minutes)} waiting on you` : null,
+          `$${a.cost_usd.toFixed(2)}`,
+          // Only runs alone on their node can tell; say how many did when not all of them.
+          a.window_pct != null
+            ? `~${Math.round(a.window_pct)}% of a window${a.window_runs < a.reported_runs ? ` (from ${a.window_runs} of ${a.reported_runs} runs)` : ''}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : null
+  return (
+    <Stack gap="2">
+      {used && (
+        <Stack gap="1">
+          {planned && (
+            <Text size="1">
+              <Text size="1" weight="medium">
+                Planned
+              </Text>{' '}
+              {planned}
+            </Text>
+          )}
+          <Text size="1">
+            <Text size="1" weight="medium">
+              {a?.finished ? 'Used' : 'Used so far'}
+            </Text>{' '}
+            {used}
+            {d.task && (
+              <>
+                {' '}
+                · <TaskLink id={d.task.id}>{d.task.key}</TaskLink>
+              </>
+            )}
+          </Text>
+        </Stack>
+      )}
+      {d.estimates.length > 1 && (
+        <Stack gap="1">
+          <Text size="1" tone="muted" weight="medium">
+            Every estimate
+          </Text>
+          {[...d.estimates].reverse().map((e) => (
+            <Text key={e.id} size="1" tone="muted" breakAll>
+              {e.points != null ? `${e.points} pts (complexity ${e.complexity}, effort ${e.effort})` : `${e.usage}%`} by {byWhom(e)},{' '}
+              <When at={e.at} />
+              {e.rationale ? ` — ${e.rationale.split('\n')[0]}` : ''}
+            </Text>
+          ))}
+        </Stack>
+      )}
+    </Stack>
   )
 }
 

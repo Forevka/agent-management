@@ -60,7 +60,12 @@ pub fn json(n: &NodeRow) -> Value {
 /// `rejected` holds the node (unless Claude is drawing on extra usage, so work still runs); an
 /// all-clear lifts a hold early (extra usage bought, the node's login changed). Resuming a task is
 /// left to the turn's own end ([`turn_ended`]): only a turn that actually failed was cut off.
-pub async fn event(o: &Arc<Orchestrator>, peer: EndpointId, line: &Value) -> Result<()> {
+pub async fn event(
+    o: &Arc<Orchestrator>,
+    peer: EndpointId,
+    run_id: &str,
+    line: &Value,
+) -> Result<()> {
     let info = &line["rate_limit_info"];
     if !info.is_object() {
         return Ok(());
@@ -71,6 +76,33 @@ pub async fn event(o: &Arc<Orchestrator>, peer: EndpointId, line: &Value) -> Res
         .bind(sqlx::types::Json(info))
         .execute(&o.db)
         .await?;
+    // The run's view of the five-hour window: the first reading it saw, and the latest. When the
+    // window resets while it runs (another reset time), what it used of the old one (first to
+    // last reading) is kept in `window_prior` and the readings start over in the new one.
+    let five = &info["unifiedWindows"]["five_hour"];
+    if let Some(used) = five["utilization"].as_f64() {
+        let resets = five["resetsAt"]
+            .as_i64()
+            .and_then(|s| DateTime::from_timestamp(s, 0));
+        sqlx::query(
+            "update runs set
+                window_prior = case when window_first is not null
+                                     and window_resets_at is distinct from $3
+                                    then coalesce(window_prior, 0)
+                                         + greatest(window_last - window_first, 0)
+                                    else window_prior end,
+                window_first = case when window_first is null
+                                      or window_resets_at is distinct from $3
+                                    then $2 else window_first end,
+                window_last = $2, window_resets_at = $3
+             where run_id = $1",
+        )
+        .bind(run_id)
+        .bind(used)
+        .bind(resets)
+        .execute(&o.db)
+        .await?;
+    }
     let overage = info["isUsingOverage"] == json!(true);
     match info["status"].as_str() {
         Some("rejected") if !overage => {
@@ -342,28 +374,64 @@ async fn resume_later(o: &Orchestrator, task: &TaskRow, until: DateTime<Utc>) ->
 /// a new process (verified with 2.1.331: 0.0067, then 0.0113 after a second turn, then 0.0118 on
 /// the first turn after `--resume`). So a run keeps the largest total it has seen, which is its
 /// session's total so far, and a task's cost counts each session once ([`cost_of_tasks`]).
-/// `usage` is the turn's own tokens, so those are added. A line without a cost changes no cost.
+/// Tokens come from `modelUsage`, the process's running total per model, kept the same way; only
+/// a CLI without it falls back to adding each turn's `usage`. A line without a cost changes no
+/// cost.
 /// The cost is at API prices, which on a subscription is a measure of use rather than a bill.
 pub async fn record_turn(o: &Orchestrator, run_id: &str, line: &Value) -> Result<()> {
+    // Tokens: `modelUsage` is the process's running total per model (2.1.268 documents it as
+    // "cumulative across turns ... read the latest result rather than summing across results";
+    // a resumed session starts it fresh), so a run keeps the largest total it has seen, like its
+    // cost. A CLI that sends no `modelUsage` gives the turn's `usage`, added up as before.
+    let totals = line["modelUsage"]
+        .as_object()
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            let sum = |k: &str| m.values().map(|v| v[k].as_i64().unwrap_or(0)).sum::<i64>();
+            [
+                sum("inputTokens"),
+                sum("outputTokens"),
+                sum("cacheReadInputTokens"),
+                sum("cacheCreationInputTokens"),
+            ]
+        });
     let u = &line["usage"];
     let n = |k: &str| u[k].as_i64().unwrap_or(0);
+    let turn = [
+        n("input_tokens"),
+        n("output_tokens"),
+        n("cache_read_input_tokens"),
+        n("cache_creation_input_tokens"),
+    ];
+    let (running, t) = match totals {
+        Some(t) => (true, t),
+        None => (false, turn),
+    };
     sqlx::query(
         "update runs set
             cost_usd = case when $2::float8 is null then cost_usd
                             else greatest(coalesce(cost_usd, 0), $2) end,
-            input_tokens = coalesce(input_tokens, 0) + $3,
-            output_tokens = coalesce(output_tokens, 0) + $4,
-            cache_read_tokens = coalesce(cache_read_tokens, 0) + $5,
-            cache_write_tokens = coalesce(cache_write_tokens, 0) + $6,
-            turns = coalesce(turns, 0) + 1
+            input_tokens = case when $8 then greatest(coalesce(input_tokens, 0), $3)
+                                else coalesce(input_tokens, 0) + $3 end,
+            output_tokens = case when $8 then greatest(coalesce(output_tokens, 0), $4)
+                                 else coalesce(output_tokens, 0) + $4 end,
+            cache_read_tokens = case when $8 then greatest(coalesce(cache_read_tokens, 0), $5)
+                                     else coalesce(cache_read_tokens, 0) + $5 end,
+            cache_write_tokens = case when $8 then greatest(coalesce(cache_write_tokens, 0), $6)
+                                      else coalesce(cache_write_tokens, 0) + $6 end,
+            turns = coalesce(turns, 0) + 1,
+            active_ms = coalesce(active_ms, 0) + $7
          where run_id = $1",
     )
     .bind(run_id)
     .bind(line["total_cost_usd"].as_f64())
-    .bind(n("input_tokens"))
-    .bind(n("output_tokens"))
-    .bind(n("cache_read_input_tokens"))
-    .bind(n("cache_creation_input_tokens"))
+    .bind(t[0])
+    .bind(t[1])
+    .bind(t[2])
+    .bind(t[3])
+    // The turn's own working time (`duration_ms`), so a run's active time is the sum of its turns.
+    .bind(line["duration_ms"].as_i64().unwrap_or(0).max(0))
+    .bind(running)
     .execute(&o.db)
     .await?;
     Ok(())

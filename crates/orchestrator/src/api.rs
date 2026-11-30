@@ -64,6 +64,7 @@ pub fn router() -> Router<O> {
         .route("/api/habits", get(habits).post(habits_act))
         .route("/api/retro", get(retro).post(retro_act))
         .route("/api/roadmap", get(roadmap).post(roadmap_act))
+        .route("/api/roadmap/ticket", get(roadmap_ticket))
         .route("/api/jira", get(jira_issues).post(jira_act))
         .route("/api/jira/issue", get(jira_issue))
         .route(
@@ -1975,6 +1976,40 @@ async fn jira_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
 #[derive(Deserialize)]
 struct RoadmapQuery {
     sprint: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct TicketQuery {
+    project: String,
+    key: String,
+}
+
+/// One ticket's estimates and what its work took: every estimate it was given, oldest first, the
+/// task the roadmap started (or adopted) for it, and that task's measured actuals.
+async fn roadmap_ticket(State(o): State<O>, h: HeaderMap, Query(q): Query<TicketQuery>) -> Api {
+    guard!(o, h);
+    let (project, key) = (q.project.trim(), q.key.trim().to_uppercase());
+    let estimates = crate::estimates::history(&o, project, &key).await?;
+    let task: Option<(String, Option<i64>, String)> = sqlx::query_as(
+        "select t.id, t.key_no, t.status from roadmap_items r join tasks t on t.id = r.task_id
+          where r.project = $1 and r.jira_key = $2 order by r.id desc limit 1",
+    )
+    .bind(project)
+    .bind(&key)
+    .fetch_optional(&o.db)
+    .await?;
+    let actual = match &task {
+        Some((id, ..)) => Some(crate::estimates::actuals(&o, id).await?.json()),
+        None => None,
+    };
+    Ok(Json(json!({
+        "estimates": estimates.iter().map(|e| e.json()).collect::<Vec<_>>(),
+        "task": task.map(|(id, key_no, status)| json!({
+            "id": id, "key": key_no.map_or_else(|| id.clone(), crate::model::task_key),
+            "status": status,
+        })),
+        "actual": actual,
+    })))
 }
 
 async fn roadmap(State(o): State<O>, h: HeaderMap, Query(q): Query<RoadmapQuery>) -> Api {

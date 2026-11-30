@@ -539,7 +539,9 @@ impl Orchestrator {
                             }
                             crate::usage::turn_ended(self, peer, current_task, v).await
                         }
-                        Some("rate_limit_event") => crate::usage::event(self, peer, v).await,
+                        Some("rate_limit_event") => {
+                            crate::usage::event(self, peer, &run_id, v).await
+                        }
                         _ => Ok(()),
                     };
                     if let Err(e) = done {
@@ -636,8 +638,11 @@ impl Orchestrator {
                     } else {
                         status::FAILED
                     };
+                    // A task that ends here ended now (`finished_at`, what its work took is
+                    // measured to it); one that is followed up later finishes again then.
                     let ours = sqlx::query(
-                        "update tasks set status = $2 where id = $1 and run_id = $3 and not running",
+                        "update tasks set status = $2, finished_at = now()
+                          where id = $1 and run_id = $3 and not running",
                     )
                     .bind(&task.id)
                     .bind(new_status)
@@ -731,6 +736,9 @@ impl Orchestrator {
                     crate::secretary::run_ended(self, &run_id);
                 }
                 crate::tasks::release_run_messages(self, &run_id).await?;
+                // No `Exited` follows a run that never started: it ends here, or it would count
+                // as running for good (and every later run on the node as sharing it).
+                crate::tasks::end_run(self, &run_id, "spawn failed").await;
                 let Some(task) = task.filter(|_| current) else {
                     return Ok(());
                 };
@@ -744,7 +752,8 @@ impl Orchestrator {
                             .into()
                     });
                 let ours = sqlx::query(
-                    "update tasks set running = false, status = case when status = 'done' then status else 'failed' end, updated_at = now()
+                    "update tasks set running = false, status = case when status = 'done' then status else 'failed' end, updated_at = now(),
+                                      finished_at = case when status = 'done' then finished_at else now() end
                      where id = $1 and run_id = $2",
                 )
                 .bind(&task_id)

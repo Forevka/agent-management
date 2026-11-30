@@ -418,6 +418,151 @@ pub async fn ticket_of_task(o: &Orchestrator, task_id: &str) -> Result<Option<(S
     .await?)
 }
 
+/// What a task's work actually took, measured by the orchestrator, never said by an agent: what
+/// an estimate is held against.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Actual {
+    pub runs: i64,
+    pub turns: i64,
+    /// Fresh tokens: input, output and cache writes (what an estimate forecasts).
+    pub tokens: i64,
+    /// Cache reads, apart: they dwarf the rest and cost little.
+    pub cache_read: i64,
+    /// At API prices: on a subscription, a measure of use rather than a bill.
+    pub cost_usd: f64,
+    /// Claude working: its turns' time, less what it spent blocked on the owner inside a turn (a
+    /// plan or a permission waiting for a tap, once answered). None when a run predates the
+    /// measure (it would read as no time at all).
+    pub active_minutes: Option<i64>,
+    /// Waiting on the owner: every blocking question, plan or permission, asked to answered (or
+    /// to the task's end, for one never answered).
+    pub owner_wait_minutes: i64,
+    /// From the first run's start to the task's end (or now, while it is not finished):
+    /// calendar time.
+    pub wall_minutes: Option<i64>,
+    /// The share of the five-hour window used, in percent, from the readings of runs that were
+    /// alone on their node; None when no run could tell.
+    pub window_pct: Option<f64>,
+    /// How many runs that share is from, of `reported_runs`.
+    pub window_runs: i64,
+    /// Runs that reported at least one turn (one that never started reports none).
+    pub reported_runs: i64,
+    /// The task is finished (done, stopped or failed): these numbers are final.
+    pub finished: bool,
+    /// When it finished, as far as is known.
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl Actual {
+    pub fn json(&self) -> Value {
+        json!({
+            "runs": self.runs, "turns": self.turns, "tokens": self.tokens,
+            "cache_read": self.cache_read, "cost_usd": self.cost_usd,
+            "active_minutes": self.active_minutes, "owner_wait_minutes": self.owner_wait_minutes,
+            "wall_minutes": self.wall_minutes, "window_pct": self.window_pct,
+            "window_runs": self.window_runs, "reported_runs": self.reported_runs,
+            "finished": self.finished, "finished_at": self.finished_at,
+        })
+    }
+}
+
+/// What `task_id`'s work took, from its runs, its owner items and its finish (see [`Actual`]).
+pub async fn actuals(o: &Orchestrator, task_id: &str) -> Result<Actual> {
+    // Where the work ends: a finished task at its finish (or, for one finished before that was
+    // recorded, its last run's end, else its last change); a task still going (one worked on
+    // again after it finished, too) now.
+    let (finished, end): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select t.status in ('done', 'stopped', 'failed'),
+                case when t.status in ('done', 'stopped', 'failed')
+                     then coalesce(t.finished_at,
+                                   (select max(r.ended_at) from runs r where r.task_id = t.id),
+                                   t.updated_at)
+                end
+           from tasks t where t.id = $1",
+    )
+    .bind(task_id)
+    .fetch_optional(&o.db)
+    .await?
+    .unwrap_or((false, None));
+    #[allow(clippy::type_complexity)]
+    let (runs, turns, tokens, cache_read, cost_usd, active_ms, active_known, reported, first_start): (
+        i64,
+        i64,
+        i64,
+        i64,
+        f64,
+        i64,
+        bool,
+        i64,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(&format!(
+        "select count(*), coalesce(sum(r.turns), 0)::bigint,
+                coalesce(sum(coalesce(r.input_tokens, 0) + coalesce(r.output_tokens, 0)
+                             + coalesce(r.cache_write_tokens, 0)), 0)::bigint,
+                coalesce(sum(r.cache_read_tokens), 0)::bigint,
+                coalesce(sum(case when r.turns is null then 0 else {} end), 0)::float8,
+                coalesce(sum(r.active_ms), 0)::bigint,
+                coalesce(bool_and(r.active_ms is not null) filter (where r.turns is not null), true),
+                count(*) filter (where r.turns is not null),
+                min(r.started_at) filter (where r.turns is not null)
+         from runs r where r.task_id = $1",
+        crate::usage::RUN_COST_SQL
+    ))
+    .bind(task_id)
+    .fetch_one(&o.db)
+    .await?;
+    // Waits on the owner, in seconds, each to its answer (or the task's end): all of them, and the
+    // answered ones inside a turn (a permission prompt holds the turn open, so its time is in the
+    // turn's duration once that turn ends; `fleet agent ask` ends the turn, so its time is not).
+    let (wait_all, wait_in_turn): (i64, i64) = sqlx::query_as(
+        "select coalesce(sum(greatest(extract(epoch from
+                     least(coalesce(answered_at, now()), coalesce($2, now())) - created_at), 0)), 0)::bigint,
+                coalesce(sum(extract(epoch from answered_at - created_at))
+                         filter (where call_id is not null and answered_at is not null), 0)::bigint
+         from human_items
+         where task_id = $1 and blocking and kind in ('question', 'plan', 'permission', 'ask')
+           and state <> 'cancelled'",
+    )
+    .bind(task_id)
+    .bind(end)
+    .fetch_one(&o.db)
+    .await?;
+    // The window share: only runs that had their node to themselves say what they used (a run
+    // that never reported anything shared nothing, so it does not count against the others). What
+    // a run used of a window that reset while it ran is in `window_prior`.
+    let (window, window_runs): (Option<f64>, i64) = sqlx::query_as(
+        "select sum(coalesce(r.window_prior, 0) + greatest(r.window_last - r.window_first, 0)) * 100,
+                count(*)
+         from runs r
+         where r.task_id = $1 and r.window_first is not null and r.window_last is not null
+           and not exists (
+             select 1 from runs x
+             where x.node_id = r.node_id and x.run_id <> r.run_id
+               and (x.turns is not null or x.session_id is not null)
+               and x.started_at < coalesce(r.ended_at, now())
+               and coalesce(x.ended_at, now()) > r.started_at)",
+    )
+    .bind(task_id)
+    .fetch_one(&o.db)
+    .await?;
+    let until = end.unwrap_or_else(Utc::now);
+    Ok(Actual {
+        runs,
+        turns,
+        tokens,
+        cache_read,
+        cost_usd,
+        active_minutes: active_known.then(|| ((active_ms / 1000 - wait_in_turn).max(0) + 30) / 60),
+        owner_wait_minutes: (wait_all + 30) / 60,
+        wall_minutes: first_start.map(|s| ((until - s).num_seconds().max(0) + 30) / 60),
+        window_pct: window.filter(|_| window_runs > 0),
+        window_runs,
+        reported_runs: reported,
+        finished,
+        finished_at: end,
+    })
+}
+
 /// A line an agent reads back: what the estimate is now.
 pub fn said(row: &EstimateRow) -> String {
     match (row.points, row.complexity, row.effort) {
