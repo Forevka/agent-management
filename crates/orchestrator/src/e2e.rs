@@ -2429,17 +2429,24 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("unknown tool"), "{e}");
-    for (key, usage) in [("ROAD-1", 40), ("ROAD-2", 50), ("ROAD-6", 20)] {
-        call_as(
-            o,
-            "orchestrator",
-            "brain",
-            "roadmap_estimate",
-            json!({"issue": key, "usage": usage, "note": "read it"}),
-        )
-        .await
-        .unwrap();
+    // A share of a window alone still works; ROAD-2 is sized on both measures, and its share
+    // follows from the minutes (150 of a five-hour window is half of it).
+    for (key, args) in [
+        ("ROAD-1", json!({"usage": 40})),
+        (
+            "ROAD-2",
+            json!({"complexity": 3, "effort": 3, "tokens": 500_000, "minutes": 150}),
+        ),
+        ("ROAD-6", json!({"usage": 20})),
+    ] {
+        let mut args = args;
+        args["issue"] = json!(key);
+        args["note"] = json!("read it");
+        call_as(o, "orchestrator", "brain", "roadmap_estimate", args)
+            .await
+            .unwrap();
     }
+    assert_eq!(state("ROAD-2").await.3, 50, "the share follows the minutes");
     let shown = call_as(o, "orchestrator", "brain", "roadmap", json!({}))
         .await
         .unwrap()
@@ -2523,6 +2530,17 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     let next = board["next"].as_i64().unwrap();
     assert_ne!(next, sprint.id as i64);
 
+    // A ticket on no roadmap yet can be sized from its sheet: kept with the ticket, and the
+    // roadmap item it gets later starts at that size (the share is the one the plan already
+    // had in mind for it, so nothing else here moves).
+    api_post(
+        o,
+        "/api/roadmap",
+        json!({"op": "estimate", "body": {"project": "road", "key": "ROAD-7", "complexity": 2,
+                                          "effort": 2, "usage": 40,
+                                          "note": "sized before planning\nmore detail"}}),
+    )
+    .await;
     // The owner puts someone else's backlog ticket on the roadmap from the Jira page: approved
     // as it is added, and still there after the next read (it is not the owner's in Jira).
     let added = api_post(
@@ -2544,6 +2562,23 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap();
     assert_eq!(road7, ("approved".into(), Some("owner".into())));
+    let sized: (i32, Option<String>, Option<String>) = sqlx::query_as(
+        "select usage, estimated_by, usage_note from roadmap_items
+          where sprint_id = $1 and jira_key = 'ROAD-7'",
+    )
+    .bind(sprint.id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        sized,
+        (
+            40,
+            Some("owner".into()),
+            Some("sized before planning".into())
+        ),
+        "it starts at its own size, and nobody is asked for it again"
+    );
 
     // The owner moves ROAD-6 to the next fleet sprint from the roadmap's ticket list: it leaves
     // this sprint with its estimate, and a read of Jira (where it is still the owner's) does not
@@ -2781,6 +2816,125 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         moved[0].contains("\"21\"") && moved[1].contains("\"31\""),
         "{moved:?}"
     );
+
+    // Estimates (see `estimates`). The ticket list carries each ticket's own: ROAD-2's, by the
+    // brain, in points.
+    let list = api_get(o, "/api/jira?project=road&assignee=any&status=any").await;
+    let issue = |key: &str| {
+        list["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == key)
+            .cloned()
+            .unwrap()
+    };
+    let est = issue("ROAD-2")["estimate"].clone();
+    assert_eq!(
+        (
+            est["complexity"].clone(),
+            est["effort"].clone(),
+            est["points"].clone()
+        ),
+        (json!(3), json!(3), json!(5)),
+        "{est}"
+    );
+    assert_eq!(est["source"], "brain");
+    assert_eq!(est["tokens"], 500_000);
+    // The owner sizes it again from its sheet; a ticket the fleet does not know is refused.
+    let said = api_post(
+        o,
+        "/api/roadmap",
+        json!({"op": "estimate", "body": {"project": "road", "key": "ROAD-7", "complexity": 2,
+                                          "effort": 1, "note": "a one-liner"}}),
+    )
+    .await;
+    assert!(said["done"].as_str().unwrap().contains("1 point"), "{said}");
+    let owner: (String, i32, Option<i16>) = sqlx::query_as(
+        "select source, usage, points from ticket_estimates where jira_key = 'ROAD-7'
+          order by id desc limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(owner, ("owner".into(), 15, Some(1)));
+    let (status, _) = api_post_status(
+        o,
+        "/api/roadmap",
+        json!({"op": "estimate", "body": {"project": "road", "key": "ROAD-7", "complexity": 2}}),
+    )
+    .await;
+    assert_eq!(status, 400, "complexity without effort");
+    let (status, _) = api_post_status(
+        o,
+        "/api/roadmap",
+        json!({"op": "estimate", "body": {"project": "ROAD", "key": "ROAD-7", "complexity": 2,
+                                          "effort": 1}}),
+    )
+    .await;
+    assert_ne!(status, 200, "a project that is not one");
+    // The agent on a roadmap ticket revises its own ticket's estimate, and only that one. A
+    // link it added itself (demo-BS-1 linked ROAD-2 above) is not a ticket of its own.
+    let worker = o.task("demo-BS-1").await.unwrap().unwrap();
+    let wagent = worker.agent_id.clone().unwrap();
+    let revise = |args: Value| {
+        let (agent, id) = (wagent.clone(), worker.id.clone());
+        async move { call_as(o, &agent, &id, "estimate_revise", args).await }
+    };
+    let size = json!({"complexity": 2, "effort": 4, "note": "six call sites, not two"});
+    let e = revise(size.clone()).await.unwrap_err();
+    assert!(e.to_string().contains("no roadmap ticket"), "{e}");
+    let s = crate::roadmap::current_sprint(o).await.unwrap();
+    let item: i64 = sqlx::query_scalar(
+        "insert into roadmap_items (sprint_id, project, jira_key, title, state, task_id)
+         values ($1, 'demo', 'BS-9', 'Demo ticket', 'started', $2) returning id",
+    )
+    .bind(s.id)
+    .bind(&worker.id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let mut other = size.clone();
+    other["issue"] = json!("ROAD-2");
+    let e = revise(other).await.unwrap_err();
+    assert!(e.to_string().contains("only its estimate"), "{e}");
+    let e = revise(json!({"complexity": 2, "effort": 4}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("say why"), "{e}");
+    let done = revise(size.clone()).await.unwrap().unwrap().result;
+    assert!(done.contains("BS-9 is now 5 points"), "{done}");
+    let by: (String, String, Option<String>, i32) = sqlx::query_as(
+        "select e.source, e.actor, e.task_id, r.usage from ticket_estimates e
+           join roadmap_items r on r.project = e.project and r.jira_key = e.jira_key
+          where e.jira_key = 'BS-9' order by e.id desc limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        by,
+        (
+            "worker".into(),
+            wagent.clone(),
+            Some(worker.id.clone()),
+            120
+        )
+    );
+    for _ in 0..2 {
+        revise(size.clone()).await.unwrap();
+    }
+    let e = revise(size.clone()).await.unwrap_err();
+    assert!(e.to_string().contains("the most it may"), "{e}");
+    sqlx::query("delete from roadmap_items where id = $1")
+        .bind(item)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("delete from ticket_estimates where jira_key = 'BS-9'")
+        .execute(db)
+        .await
+        .unwrap();
 
     // Done with this project: its tasks are stopped so nothing later waits on them.
     for id in ["road-ROAD-1", by_hand.id.as_str()] {

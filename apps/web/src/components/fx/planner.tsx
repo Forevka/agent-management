@@ -45,6 +45,10 @@ export type PlannerItem = {
   status?: string
   /** Its page outside the fleet (the Jira ticket). */
   href?: string
+  /** Its size in a few characters ("5 pts"), shown in place of its share of a window. */
+  size?: string
+  /** What its size is made of, on hover. */
+  sizeHint?: string
 }
 
 export type PlannerProps = {
@@ -498,7 +502,7 @@ export function Planner({
                     </span>
                     <span className="fx-planner__at">
                       <span>{i.locked ? (i.status ?? 'Started') : first === undefined ? 'No room' : short(first)}</span>
-                      <span>{i.usage}%</span>
+                      <span title={i.sizeHint ?? `${i.usage}% of a window`}>{i.size ? `${i.size} · ${i.usage}%` : `${i.usage}%`}</span>
                     </span>
                   </div>
                   <div className="fx-planner__slot">

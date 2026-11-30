@@ -747,6 +747,45 @@ pub async fn handle(
                 tasks::untrusted(&serde_json::to_string(&out)?, 12_000)
             ))
         }
+        // The agent working on a roadmap ticket says its size was wrong, once its plan shows it:
+        // its own ticket only (the one the roadmap started or adopted this task for, never a
+        // link it added itself), with the reason, a few times per task at most. The planner's
+        // estimate stays in the history, to be compared with what the work took.
+        "estimate_revise" if !crate::model::is_builtin_task(&task.id) => {
+            use crate::estimates::{NewEstimate, Source, Target};
+            let (project, key) = crate::estimates::ticket_of_task(o, &task.id)
+                .await?
+                .context("this task works on no roadmap ticket, so it has no estimate to revise")?;
+            if let Some(named) = args["issue"].as_str()
+                && !named.trim().eq_ignore_ascii_case(&key)
+            {
+                bail!("this task works on {key}: only its estimate is yours to revise");
+            }
+            let e = NewEstimate::from_json(&args)?;
+            ensure!(
+                e.complexity.is_some() && e.effort.is_some(),
+                "a revision names complexity and effort (1 to 5)"
+            );
+            ensure!(
+                e.rationale.as_deref().is_some_and(|r| r.trim().len() >= 10),
+                "say why the size changed (--note), in a sentence"
+            );
+            let row = crate::estimates::record(
+                o,
+                Target::Key {
+                    project: Some(&project),
+                    key: &key,
+                },
+                e,
+                Source::Worker,
+                &agent.id,
+                Some(&task.id),
+                Some(3),
+            )
+            .await?;
+            crate::roadmap::tick_soon(o);
+            ok(crate::estimates::said(&row))
+        }
         _ if !is_brain => bail!("unknown tool {}", call.tool),
         "list_projects" => ok(serde_json::to_string_pretty(
             &admin::projects_json(o).await?,
@@ -765,21 +804,25 @@ pub async fn handle(
         // The roadmap (see `roadmap`): reading it and estimating are the brain's; approving what
         // starts is the owner's alone, so there is no tool for it.
         "roadmap" => ok(crate::roadmap::describe(o).await?),
+        // Any ticket of the roadmap or the fleet's copy of Jira; complexity and effort make its
+        // points, a bare share of a window still works.
         "roadmap_estimate" => {
-            let row = crate::roadmap::estimate(
+            let issue = args["issue"].as_str().context("issue required")?;
+            let row = crate::estimates::record(
                 o,
-                args["issue"].as_str().context("issue required")?,
-                args["usage"]
-                    .as_i64()
-                    .context("usage required: percent of one window")?,
-                args["note"].as_str(),
+                crate::estimates::Target::Key {
+                    project: args["project"].as_str().filter(|p| !p.trim().is_empty()),
+                    key: issue,
+                },
+                crate::estimates::NewEstimate::from_json(&args)?,
+                crate::estimates::Source::Brain,
                 "orchestrator",
+                None,
+                None,
             )
             .await?;
-            ok(format!(
-                "{} is now estimated at {}% of one window.",
-                row.jira_key, row.usage
-            ))
+            crate::roadmap::tick_soon(o);
+            ok(crate::estimates::said(&row))
         }
         "roadmap_sync" => {
             // What changed in Jira, not a full read: the brain's call must answer in time.

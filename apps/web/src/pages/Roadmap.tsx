@@ -12,6 +12,7 @@ import { Facts } from '@/components/fx/table'
 import { JiraDoc, type DocNode } from '@/components/fx/jira-doc'
 import * as api from '../api'
 import type { JiraIssue, JiraPage, Roadmap as RoadmapT, RoadmapItem } from '../api'
+import { EstimateBadge, EstimateEditor, byWhom, estimateHint } from '@/components/fx/estimate'
 import { ActionButton, ErrorNote, Loaded, When, useApi } from '../ui'
 import { TaskLink } from '../peek'
 
@@ -218,7 +219,7 @@ export default function Roadmap() {
         label: drag.issue.key,
         title: drag.issue.summary,
         hue: hue(drag.issue.project),
-        usage: drag.issue.roadmap?.usage ?? 20,
+        usage: drag.issue.estimate?.usage ?? drag.issue.roadmap?.usage ?? 20,
         x: drag.x,
         y: drag.y,
       }
@@ -337,7 +338,8 @@ function Tickets({
       { key: 'summary', label: 'Ticket', type: 'title', width: '300px', editable: false },
       { key: 'fleet', label: 'Fleet', type: 'tag', width: '128px', editable: false },
       { key: 'status', label: 'Status', type: 'tag', width: '116px', editable: false },
-      { key: 'est', label: 'Est.', type: 'number', width: '64px', editable: false, format: (n) => `${n}%` },
+      // Story points, the whole estimate behind them on hover (complexity, effort, forecast).
+      { key: 'size', label: 'Size', type: 'number', width: '72px', editable: false, hint: 'size_hint', format: (n) => `${n} pts` },
       { key: 'sprint', label: 'Jira sprint', type: 'text', width: '136px', editable: false },
       { key: 'who', label: 'Assignee', type: 'text', width: '124px', editable: false },
       { key: 'key', label: 'Jira', type: 'link', width: '72px', editable: false, display: () => 'Open' },
@@ -355,7 +357,10 @@ function Tickets({
         status: i.status ?? '',
         sprint: i.sprint ? (i.sprint.name ?? String(i.sprint.id)) : 'Backlog',
         who: i.me ? 'You' : i.assignee ? (i.assignee.name ?? 'Someone') : 'Unassigned',
-        est: i.roadmap?.usage ?? '',
+        // Points, so the column sorts by size; a ticket without them shows none here (its share of
+        // a window is in its details).
+        size: i.estimate?.points ?? '',
+        size_hint: i.estimate ? estimateHint(i.estimate) : '',
       })),
     [d],
   )
@@ -542,7 +547,7 @@ function PlannerPane({
   const cells = d.days.length * per
   const onBoard = d.items.filter((i) => i.on_board)
   const sig = JSON.stringify(
-    onBoard.map((i) => [i.id, i.planned, i.state, i.task?.status, i.usage, i.pinned, i.title, i.start_error, i.origin, i.url, hue(i.project)]),
+    onBoard.map((i) => [i.id, i.planned, i.state, i.task?.status, i.usage, i.pinned, i.title, i.start_error, i.origin, i.url, hue(i.project), i.estimate?.id]),
   )
   const items = useMemo<PlannerItem[]>(
     () =>
@@ -557,6 +562,8 @@ function PlannerPane({
         pinned: i.pinned && i.state !== 'started',
         status: statusOf(i),
         href: i.url ?? undefined,
+        size: i.estimate?.points != null ? `${i.estimate.points} pts` : undefined,
+        sizeHint: i.estimate ? estimateHint(i.estimate) : undefined,
       })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [sig, per],
@@ -604,13 +611,16 @@ function PlannerPane({
         onMove={open ? (id, cell) => act(PATH, 'place', { id: Number(id), day: Math.floor(cell / per), session: cell % per }) : undefined}
         onAuto={open ? (id) => void act(PATH, 'place', { id: Number(id) }) : undefined}
         onRemove={open ? (id) => void act(PATH, 'skip', { ids: [Number(id)] }) : undefined}
-        onEstimate={open ? (id, usage) => void act(PATH, 'estimate', { id: Number(id), usage }) : undefined}
         onSpread={open ? () => void act(PATH, 'spread', { sprint: d.sprint.id }) : undefined}
         details={(it) => {
           const i = byId.get(it.id)
           if (!i) return null
           return (
-            <Stack gap="1">
+            <Stack gap="2">
+              {/* Its size, as one more estimate in the ticket's history (not once it started). */}
+              {open && i.state !== 'started' && (
+                <EstimateEditor key={i.id} current={i.estimate} onSave={(body) => act(PATH, 'estimate', { id: i.id, ...body })} />
+              )}
               {i.task && (
                 <Text size="1">
                   Task <TaskLink id={i.task.id}>{i.task.key}</TaskLink> · {i.task.status}
@@ -622,10 +632,10 @@ function PlannerPane({
                   {i.jira_status ? ` · ${i.jira_status}` : ''}
                 </Text>
               )}
-              {i.usage_note && (
+              {(i.estimate?.rationale ?? i.usage_note) && (
                 <Text size="1" tone="muted" breakAll>
-                  {i.estimated_by ? `${i.estimated_by}: ` : ''}
-                  {i.usage_note}
+                  {i.estimate ? `By ${byWhom(i.estimate)}: ` : i.estimated_by ? `${i.estimated_by}: ` : ''}
+                  {i.estimate?.rationale ?? i.usage_note}
                 </Text>
               )}
               {i.start_error && (
@@ -769,6 +779,32 @@ function TicketSheet({
             ],
           ]}
         />
+        <Stack gap="2">
+          <Row gap="2">
+            <Text size="1" weight="medium" tone="muted">
+              Estimate
+            </Text>
+            <EstimateBadge e={i.estimate} />
+            {i.estimate && (
+              <Text size="1" tone="muted">
+                by {byWhom(i.estimate)} · <When at={i.estimate.at} />
+              </Text>
+            )}
+          </Row>
+          {i.estimate?.rationale && (
+            <Text size="1" tone="muted" breakAll>
+              {i.estimate.rationale}
+            </Text>
+          )}
+          {/* Sized before it starts; once a task works on it, its own agent revises it. */}
+          {!r?.task && (
+            <EstimateEditor
+              key={`${i.project}:${i.key}`}
+              current={i.estimate}
+              onSave={(body) => act(PATH, 'estimate', { project: i.project, key: i.key, ...body })}
+            />
+          )}
+        </Stack>
         {/* Its own part, one per ticket: nothing of the last ticket's read (an error) shows here. */}
         <Description key={`${i.project}:${i.key}`} project={i.project} jiraKey={i.key} issueUrl={i.url} />
       </Stack>

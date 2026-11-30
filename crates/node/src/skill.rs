@@ -82,6 +82,12 @@ want to find again: a claude.ai artifact, a doc, a generated asset, a migration 
 
 - `fleet agent milestones "Investigate" "Implement" "Test" "Open PR"`: once, after the plan is
   approved; 3-8 short items.
+- On a roadmap ticket, once your plan is approved: if the plan shows the ticket is a different
+  size than it was estimated, say so, `fleet agent estimate revise --complexity 2 --effort 4
+  --tokens 600k --minutes 240 --note "six call sites, not two"`. Complexity is how hard it is to
+  understand and design (1-5), effort how long you will work on it (1 up to 30 min .. 5 more
+  than a day). Only your own ticket, with the reason; the first estimate is kept and later held
+  against what the work took, so revise when you know, not to match what happened.
 - `fleet agent done 0`: tick off milestone 0, 1, ... as you finish them.
 - `fleet agent skip 0 --reason "already set up"`: a step the work turned out not to need. It
   shows struck through, with the reason.

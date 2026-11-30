@@ -18,6 +18,7 @@ pub mod chat;
 pub mod config;
 pub mod core;
 pub mod disk;
+pub mod estimates;
 pub mod feeds;
 pub mod habits;
 pub mod human;

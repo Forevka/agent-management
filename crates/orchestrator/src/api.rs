@@ -2051,14 +2051,29 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
             crate::roadmap::place(&o, id, at).await?;
             Ok(Json(json!({"done": "placed"})))
         }
+        // The owner's estimate: by roadmap item (`id`) or by ticket (`project`, `key`), as
+        // complexity and effort with a forecast, or as the share of a window alone.
         "estimate" => {
-            let id = a.body["id"].as_i64().context("id is required")?;
-            let usage = a.body["usage"].as_i64().context("usage is required")?;
-            let row = crate::roadmap::estimate(&o, &id.to_string(), usage, None, "owner").await?;
+            use crate::estimates::{NewEstimate, Source, Target};
+            let target = match (a.body["id"].as_i64(), a.body["key"].as_str()) {
+                (Some(id), _) => Target::Item(id),
+                (None, Some(key)) => Target::Key {
+                    project: Some(a.body["project"].as_str().context("project is required")?),
+                    key,
+                },
+                _ => {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "name the roadmap item (id) or the ticket (project, key)".into(),
+                    ));
+                }
+            };
+            let e = NewEstimate::from_json(&a.body)
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            let row =
+                crate::estimates::record(&o, target, e, Source::Owner, "owner", None, None).await?;
             crate::roadmap::tick_soon(&o);
-            Ok(Json(
-                json!({"done": format!("{} is {}%", row.jira_key, row.usage)}),
-            ))
+            Ok(Json(json!({"done": crate::estimates::said(&row)})))
         }
         // Jira first, so the roadmap reads what Jira says now; both in the background.
         "sync" => {

@@ -369,6 +369,8 @@ export type JiraIssue = {
   reporter: string | null
   sprint: JiraSprint | null
   updated: string | null
+  /** Its own estimate, on the roadmap or not. */
+  estimate: Estimate | null
   /** Its roadmap item in the current fleet sprint or the next one (`current` says which). */
   roadmap: {
     item: number
@@ -395,6 +397,25 @@ export type JiraPage = {
   >
 }
 
+/// A ticket's estimate (`estimates.rs`): complexity and effort (1 to 5 each) make its story
+/// points; a forecast of fresh tokens and agent minutes; the share of a five-hour window the plan
+/// pours. The rationale is the estimator's words.
+export type Estimate = {
+  id: number
+  /** planner, brain, owner or worker */
+  source: string
+  actor: string
+  complexity: number | null
+  effort: number | null
+  points: number | null
+  tokens: number | null
+  minutes: number | null
+  usage: number
+  confidence: string | null
+  rationale: string | null
+  at: string
+}
+
 /// One ticket of a roadmap sprint. `title` and `jira_status` are Jira's text: shown, never acted on.
 export type RoadmapItem = {
   id: number
@@ -410,6 +431,8 @@ export type RoadmapItem = {
   usage: number
   usage_note: string | null
   estimated_by: string | null
+  /** The ticket's own estimate now (`estimates.rs`): points from complexity and effort. */
+  estimate: Estimate | null
   /** new, approved, declined, skipped, started, left */
   state: string
   approved: boolean

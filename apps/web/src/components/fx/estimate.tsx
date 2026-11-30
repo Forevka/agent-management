@@ -1,0 +1,237 @@
+import { useEffect, useState, type ReactNode } from 'react'
+import { Button } from '@/components/ui/button'
+import { HoverCard } from '@/components/ui/hover-card'
+import { SegmentedControl } from '@/components/ui/segmented-control'
+
+/*
+ * Estimate – a ticket's size (`estimates.rs`): complexity (how hard it is to understand, design
+ * and untangle) and effort (how long an agent works on it), each 1 to 5, make its story points;
+ * with them a forecast of fresh tokens and agent working minutes, and the share of a five-hour
+ * window the roadmap's plan pours. `EstimateBadge` shows the points with the whole estimate a
+ * hover away; `EstimateEditor` is the owner's own estimate, saved as one more in the ticket's
+ * history. Ours, to the `fx/` contract: styles beside it, `--aui-*` tokens, dark mode by ancestor.
+ */
+
+export type EstimateData = {
+  id: number
+  /** planner, brain, owner or worker */
+  source: string
+  actor: string
+  complexity: number | null
+  effort: number | null
+  points: number | null
+  tokens: number | null
+  minutes: number | null
+  usage: number
+  confidence: string | null
+  rationale: string | null
+  at: string
+}
+
+export const COMPLEXITY = ['', 'mechanical', 'straightforward', 'needs design thought', 'hard or ambiguous', 'unknowns, research']
+export const EFFORT = ['', 'up to 30 min', 'up to an hour', 'up to 3 hours', 'up to a day', 'more than a day: split it']
+
+/** The same table as `estimates::points`: the Fibonacci number of complexity + effort. */
+export function points(complexity: number, effort: number): number {
+  const FIB = [1, 1, 2, 3, 5, 8, 13, 21, 21]
+  const c = Math.min(5, Math.max(1, complexity))
+  const e = Math.min(5, Math.max(1, effort))
+  return FIB[c + e - 2]
+}
+
+export function tokensText(n: number | null | undefined): string {
+  if (n == null) return '—'
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`
+  return String(n)
+}
+
+export function minutesText(m: number | null | undefined): string {
+  if (m == null) return '—'
+  if (m < 60) return `${m} min`
+  const h = Math.floor(m / 60)
+  const r = m % 60
+  return r ? `${h} h ${r}` : `${h} h`
+}
+
+const BY: Record<string, string> = { planner: 'the planner', brain: 'the orchestrator', owner: 'you', worker: 'the agent on it' }
+
+/** Who gave an estimate, in words. */
+export const byWhom = (e: EstimateData) => BY[e.source] ?? e.actor
+
+/** The estimate in a few lines: what a hover over its points says. */
+export function estimateHint(e: EstimateData | null | undefined): string {
+  if (!e) return 'Not estimated yet'
+  const lines: string[] = []
+  if (e.points != null && e.complexity != null && e.effort != null) {
+    lines.push(`${e.points} point${e.points === 1 ? '' : 's'}`)
+    lines.push(`Complexity ${e.complexity} · ${COMPLEXITY[e.complexity]}`)
+    lines.push(`Effort ${e.effort} · ${EFFORT[e.effort]}`)
+  }
+  const forecast = [e.tokens != null ? `~${tokensText(e.tokens)} tokens` : null, e.minutes != null ? `~${minutesText(e.minutes)} of agent time` : null]
+    .filter(Boolean)
+    .join(' · ')
+  if (forecast) lines.push(forecast)
+  lines.push(`${e.usage}% of a five-hour window`)
+  lines.push(`By ${byWhom(e)}${e.confidence ? `, ${e.confidence} confidence` : ''}`)
+  if (e.rationale) lines.push(e.rationale.split('\n')[0])
+  return lines.join('\n')
+}
+
+/** The points, with the whole estimate on hover. */
+export function EstimateBadge({ e }: { e: EstimateData | null | undefined }) {
+  const label = e?.points != null ? `${e.points} pts` : e ? `${e.usage}%` : '—'
+  return (
+    <>
+      <style href="fx-estimate" precedence="default">
+        {css}
+      </style>
+      <HoverCard
+        width={300}
+        content={
+          <div className="fx-est__card">
+            {estimateHint(e)
+              .split('\n')
+              .map((l, i) => (
+                <p key={i} data-first={i === 0 ? '' : undefined}>
+                  {l}
+                </p>
+              ))}
+          </div>
+        }
+      >
+        <button type="button" className="fx-est__badge">
+          {label}
+        </button>
+      </HoverCard>
+    </>
+  )
+}
+
+const LEVELS = ['1', '2', '3', '4', '5']
+
+/** A number typed into a field, or null when it is empty or not within [min, max]. */
+function within(raw: string, min: number, max: number): number | null | 'bad' {
+  if (!raw.trim()) return null
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= min && n <= max ? n : 'bad'
+}
+
+/** The owner's estimate: complexity and effort, the forecast, and a note. Saves as one more
+ *  estimate; the points follow from the two measures. Fields are checked against what the
+ *  orchestrator takes before anything is sent. */
+export function EstimateEditor({
+  current,
+  onSave,
+  footer,
+}: {
+  current: EstimateData | null | undefined
+  onSave: (body: Record<string, unknown>) => Promise<boolean>
+  footer?: ReactNode
+}) {
+  const [c, setC] = useState(String(current?.complexity ?? ''))
+  const [e, setE] = useState(String(current?.effort ?? ''))
+  const [tokens, setTokens] = useState(current?.tokens != null ? String(Math.round(current.tokens / 1000)) : '')
+  const [minutes, setMinutes] = useState(current?.minutes != null ? String(current.minutes) : '')
+  const [usage, setUsage] = useState('')
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  // A newer estimate (another hand, a reload) shows as it is.
+  useEffect(() => {
+    setC(String(current?.complexity ?? ''))
+    setE(String(current?.effort ?? ''))
+    setTokens(current?.tokens != null ? String(Math.round(current.tokens / 1000)) : '')
+    setMinutes(current?.minutes != null ? String(current.minutes) : '')
+  }, [current?.id, current?.complexity, current?.effort, current?.tokens, current?.minutes])
+  // The orchestrator's ranges (`NewEstimate::check`): tokens 1000 to 50 million (typed in
+  // thousands), minutes 1 to 10000, a window share 5 to 1000.
+  const t = within(tokens, 1, 50_000)
+  const m = within(minutes, 1, 10_000)
+  const u = within(usage, 5, 1000)
+  const bad = t === 'bad' || m === 'bad' || u === 'bad'
+  const ready = !!c && !!e && !bad
+  const save = async () => {
+    if (!ready) return
+    setBusy(true)
+    const body: Record<string, unknown> = { complexity: Number(c), effort: Number(e) }
+    if (typeof t === 'number') body.tokens = Math.round(t * 1000)
+    if (typeof m === 'number') body.minutes = Math.max(1, Math.round(m))
+    if (typeof u === 'number') body.usage = Math.round(u)
+    if (note.trim()) body.note = note.trim()
+    try {
+      if (await onSave(body)) {
+        setNote('')
+        setUsage('')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="fx-est">
+      <style href="fx-estimate" precedence="default">
+        {css}
+      </style>
+      <div className="fx-est__row">
+        <span className="fx-est__label">Complexity{c ? ` · ${COMPLEXITY[Number(c)]}` : ''}</span>
+        <SegmentedControl<string> size="sm" aria-label="Complexity" value={c} onChange={setC} options={LEVELS.map((v) => ({ value: v, label: v }))} />
+      </div>
+      <div className="fx-est__row">
+        <span className="fx-est__label">Effort{e ? ` · ${EFFORT[Number(e)]}` : ''}</span>
+        <SegmentedControl<string> size="sm" aria-label="Effort" value={e} onChange={setE} options={LEVELS.map((v) => ({ value: v, label: v }))} />
+      </div>
+      <div className="fx-est__fields">
+        <label className="fx-est__field" data-bad={t === 'bad' || undefined}>
+          <span className="fx-est__label">Tokens (thousands)</span>
+          <input type="number" min={1} max={50000} step={50} value={tokens} onChange={(ev) => setTokens(ev.target.value)} />
+        </label>
+        <label className="fx-est__field" data-bad={m === 'bad' || undefined}>
+          <span className="fx-est__label">Agent minutes</span>
+          <input type="number" min={1} max={10000} step={15} value={minutes} onChange={(ev) => setMinutes(ev.target.value)} />
+        </label>
+        <label
+          className="fx-est__field"
+          data-bad={u === 'bad' || undefined}
+          title="The share of a five-hour window the plan gives it, 5 to 1000; left empty, it follows the minutes or the effort"
+        >
+          <span className="fx-est__label">Window %</span>
+          <input
+            type="number"
+            min={5}
+            max={1000}
+            step={5}
+            placeholder={current ? String(current.usage) : 'auto'}
+            value={usage}
+            onChange={(ev) => setUsage(ev.target.value)}
+          />
+        </label>
+      </div>
+      <input className="fx-est__note" placeholder="Why (optional)" value={note} maxLength={500} onChange={(ev) => setNote(ev.target.value)} />
+      <div className="fx-est__foot">
+        <Button size="sm" variant="primary" disabled={!ready} loading={busy} onClick={() => void save()}>
+          {bad ? 'Check the numbers' : c && e ? `Save · ${points(Number(c), Number(e))} points` : 'Pick complexity and effort'}
+        </Button>
+        {footer}
+      </div>
+    </div>
+  )
+}
+
+const css = /* css */ `
+.fx-est { display: flex; flex-direction: column; gap: 10px; min-width: 0; font-size: 12.5px; }
+.fx-est__row { display: flex; flex-direction: column; gap: 4px; }
+.fx-est__label { font-size: 12px; color: var(--aui-muted, #737373); }
+.fx-est__fields { display: flex; flex-wrap: wrap; gap: 8px; }
+.fx-est__field { display: flex; flex-direction: column; gap: 4px; }
+.fx-est input { box-sizing: border-box; height: 28px; padding: 0 8px; border: 0; border-radius: 8px; box-shadow: inset 0 0 0 1px var(--aui-border-strong, #d4d4d8); background: var(--aui-surface, #ffffff); color: var(--aui-ink, #171717); font: inherit; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.fx-est__field input { width: 104px; }
+.fx-est__field[data-bad] input { box-shadow: inset 0 0 0 1.5px var(--aui-danger, #c4320a); }
+.fx-est input:focus-visible { outline: 2px solid var(--aui-focus, rgba(0, 96, 226, 0.7)); outline-offset: 1px; }
+.fx-est__note { width: 100%; }
+.fx-est__foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.fx-est__badge { margin: 0; padding: 0; border: 0; background: none; font: inherit; color: var(--aui-ink, #171717); font-weight: 600; font-variant-numeric: tabular-nums; cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; text-decoration-color: var(--aui-border-strong, #d4d4d8); }
+.fx-est__badge:focus-visible { outline: 2px solid var(--aui-focus, rgba(0, 96, 226, 0.7)); outline-offset: 2px; border-radius: 4px; }
+.fx-est__card { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; line-height: 18px; color: var(--aui-muted, #737373); overflow-wrap: anywhere; }
+.fx-est__card > p { margin: 0; }
+.fx-est__card > p[data-first] { color: var(--aui-ink, #171717); font-weight: 600; }
+`

@@ -197,6 +197,9 @@ pub enum AgentCmd {
     /// The roadmap: the fleet's sprint of Jira tickets, what is planned when, and estimates.
     #[command(subcommand)]
     Roadmap(RoadmapCmd),
+    /// Your roadmap ticket's estimate: revise it when your plan shows a different size.
+    #[command(subcommand)]
+    Estimate(EstimateCmd),
     // Secretary only.
     /// The owner's todo list.
     #[command(subcommand)]
@@ -598,20 +601,89 @@ pub enum HabitCmd {
 pub enum RoadmapCmd {
     /// The current sprint: every ticket, its state, its estimate and the window it is planned in.
     Show,
-    /// How much of one Claude usage window (five hours) a ticket will take, in percent: 30 for a
-    /// small fix, 100 for a full window, 250 for one that spans several windows.
+    /// Estimate a ticket: complexity and effort (1 to 5 each, they make its story points), what
+    /// it will use, and why. --usage alone (percent of one five-hour window) still works.
     Estimate {
         /// The ticket: BIOINS-5702.
         issue: String,
-        /// Percent of one window.
+        /// The project, when two projects share the ticket's Jira (the fleet says so).
         #[arg(long)]
-        usage: i64,
-        /// Why, in a few words (shown to the owner beside the estimate).
+        project: Option<String>,
+        #[command(flatten)]
+        size: EstimateArgs,
+        /// Percent of one five-hour window the plan pours; derived from --minutes or --effort
+        /// when left out.
         #[arg(long)]
-        note: Option<String>,
+        usage: Option<i64>,
     },
     /// Read every project's sprint from Jira now instead of at the next sync.
     Sync,
+}
+
+/// The two measures of a ticket's size, and the forecast that goes with them.
+#[derive(Debug, Args)]
+pub struct EstimateArgs {
+    /// How hard it is to understand, design and untangle: 1 mechanical, 2 straightforward,
+    /// 3 needs design thought, 4 hard or ambiguous, 5 unknowns that need research.
+    #[arg(long)]
+    pub complexity: Option<i64>,
+    /// How long an agent works on it: 1 up to 30 min, 2 up to an hour, 3 up to 3 hours, 4 up to a
+    /// day, 5 more than a day (split it).
+    #[arg(long)]
+    pub effort: Option<i64>,
+    /// Fresh tokens it will use (input, output, cache writes): 400000, 400k or 1.2M.
+    #[arg(long, value_parser = parse_tokens)]
+    pub tokens: Option<i64>,
+    /// Agent working minutes.
+    #[arg(long)]
+    pub minutes: Option<i64>,
+    /// low, medium or high.
+    #[arg(long)]
+    pub confidence: Option<String>,
+    /// Why, in a sentence or two (shown to the owner with the estimate).
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+impl EstimateArgs {
+    fn json(&self) -> Value {
+        json!({
+            "complexity": self.complexity, "effort": self.effort, "tokens": self.tokens,
+            "minutes": self.minutes, "confidence": self.confidence, "note": self.note,
+        })
+    }
+}
+
+/// 400000, 400k, 1.2M. Not 1,2M: a comma could be a decimal point or a thousands separator, and
+/// a guess either way would be off by a thousand.
+fn parse_tokens(s: &str) -> std::result::Result<i64, String> {
+    if s.contains(',') {
+        return Err(format!(
+            "{s}: write tokens without commas (400000, 400k, 1.2M)"
+        ));
+    }
+    let s = s.trim().replace('_', "");
+    let (num, mul) = match s.chars().last() {
+        Some('k' | 'K') => (&s[..s.len() - 1], 1_000.0),
+        Some('m' | 'M') => (&s[..s.len() - 1], 1_000_000.0),
+        _ => (s.as_str(), 1.0),
+    };
+    let n: f64 = num
+        .parse()
+        .map_err(|_| format!("{s} is not a number of tokens (400000, 400k, 1.2M)"))?;
+    Ok((n * mul).round() as i64)
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EstimateCmd {
+    /// Your ticket's size was wrong, now that your plan shows it: complexity and effort, the
+    /// forecast, and why (--note). Only the ticket your task works on.
+    Revise {
+        /// The ticket, to be sure it is yours (optional).
+        issue: Option<String>,
+        #[command(flatten)]
+        size: EstimateArgs,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1032,10 +1104,23 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             }),
         ),
         AgentCmd::Roadmap(RoadmapCmd::Show) => ("roadmap", json!({})),
-        AgentCmd::Roadmap(RoadmapCmd::Estimate { issue, usage, note }) => (
-            "roadmap_estimate",
-            json!({"issue": issue, "usage": usage, "note": note}),
-        ),
+        AgentCmd::Roadmap(RoadmapCmd::Estimate {
+            issue,
+            project,
+            size,
+            usage,
+        }) => {
+            let mut args = size.json();
+            args["issue"] = json!(issue);
+            args["project"] = json!(project);
+            args["usage"] = json!(usage);
+            ("roadmap_estimate", args)
+        }
+        AgentCmd::Estimate(EstimateCmd::Revise { issue, size }) => {
+            let mut args = size.json();
+            args["issue"] = json!(issue);
+            ("estimate_revise", args)
+        }
         AgentCmd::Roadmap(RoadmapCmd::Sync) => ("roadmap_sync", json!({})),
         AgentCmd::Todo(TodoCmd::Add {
             title,
@@ -1756,6 +1841,54 @@ mod tests {
         let (tool, args) = call(&["roadmap", "estimate", "BIOINS-7", "--usage", "60"]);
         assert_eq!(tool, "roadmap_estimate");
         assert_eq!(args["usage"], json!(60));
+        let (tool, args) = call(&[
+            "roadmap",
+            "estimate",
+            "BIOINS-7",
+            "--complexity",
+            "3",
+            "--effort",
+            "2",
+            "--tokens",
+            "1.2M",
+            "--minutes",
+            "90",
+            "--note",
+            "two endpoints",
+        ]);
+        assert_eq!(tool, "roadmap_estimate");
+        assert_eq!(args["complexity"], json!(3));
+        assert_eq!(args["tokens"], json!(1_200_000));
+        assert_eq!(args["usage"], Value::Null);
+        let (tool, args) = call(&[
+            "estimate",
+            "revise",
+            "--complexity",
+            "2",
+            "--effort",
+            "4",
+            "--tokens",
+            "400k",
+            "--note",
+            "the plan has six call sites",
+        ]);
+        assert_eq!(tool, "estimate_revise");
+        assert_eq!(args["effort"], json!(4));
+        assert_eq!(args["tokens"], json!(400_000));
+        assert_eq!(args["issue"], Value::Null);
+        let (_, args) = call(&[
+            "roadmap",
+            "estimate",
+            "DAP-1",
+            "--project",
+            "dap",
+            "--usage",
+            "40",
+        ]);
+        assert_eq!(args["project"], json!("dap"));
+        // A comma could be a decimal point or a thousands separator: refused, not guessed.
+        assert!(parse_tokens("1,2M").is_err());
+        assert_eq!(parse_tokens("1_200_000"), Ok(1_200_000));
         // Creating and editing go through the owner's approval, not straight to Jira.
         let (tool, args) = call(&["jira", "create", "--summary", "Fix it", "--type", "Bug"]);
         assert_eq!(tool, "admin_propose");

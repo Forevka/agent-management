@@ -7,6 +7,21 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Estimates in story points.** A ticket is now sized on two measures, kept apart:
+  **complexity** (how hard it is to understand, design and untangle) and **effort** (how long
+  an agent works on it, not a person), each 1 to 5. Together they make its story points (the
+  Fibonacci number of their sum; 21 means split it), with a forecast of tokens and agent
+  minutes. The roadmap's list has a **Size** column whose hover shows both measures and the
+  forecast; the ticket panel and the planner's details have an editor for your own estimate.
+  Every estimate is kept with its ticket (the first stays, to be compared with what the work
+  took) and follows it from sprint to sprint. The orchestrator estimates in the new form, and
+  the agent working on a roadmap ticket can revise its own ticket's size once its plan shows
+  it was wrong (`fleet agent estimate revise`, with the reason, three times at most). The
+  share of a window the plan pours follows from the minutes unless one is given. Migration
+  `0033` adds the `ticket_estimates` table. Nodes need this release for the new commands.
+
+## v0.2.29 — 2026-11-30
+
 - **Ticket descriptions are formatted.** The roadmap's ticket panel shows a description as Jira
   does: headings, lists, tables, code, panels, mentions and status lozenges. Links open in a
   new tab (http and https only), and an attachment shows as its name, linking to the ticket.

@@ -124,5 +124,21 @@ export const PATCHES = {
       '.ui-dt__table td[data-cell] { cursor: cell; }',
       '.ui-dt__table td[data-cell] { cursor: cell; }\n.ui-dt__scroll[data-row-drag] td[data-cell] { cursor: grab; }',
     ],
+    // A text or number cell's hover title can say more than the cell shows: the roadmap's size column
+    // shows "5 pts", and its hover gives complexity, effort and the forecast behind them.
+    [
+      '  /** Shows the values of a number column, e.g. (n) => `$${n}` – defaults to grouped digits */',
+      '  /** (fleet patch) The row key holding a text or number cell hover title, in place of the cell text */\n' +
+        '  hint?: string;\n' +
+        '  /** Shows the values of a number column, e.g. (n) => `$${n}` – defaults to grouped digits */',
+    ],
+    [
+      '    <span className="ui-dt__text" dir="auto" title={text(value) || undefined}>',
+      '    <span className="ui-dt__text" dir="auto" title={(column.hint && text(row[column.hint])) || text(value) || undefined}>',
+    ],
+    [
+      '      <span className="ui-dt__text" title={minus(full.format(value))}>',
+      '      <span className="ui-dt__text" title={(column.hint && text(row[column.hint])) || minus(full.format(value))}>',
+    ],
   ],
 }
