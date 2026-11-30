@@ -17,6 +17,9 @@ below is one release. How to add to this file is in `CLAUDE.md`
   urgent was passed on, and what waits for you. A daily check also flags a day on which many
   messages reached the secretary and no todo was written, in the Inbox and in the
   retrospective, so capture that stops is noticed the next day.
+
+## v0.2.26 — 2026-11-24
+
 - **The people network learns the people on your Jira tickets.** The daily retrospective now
   also reads who holds, filed or commented on your projects' tickets lately (from the fleet's
   copy of Jira), with their time zone and projects, and keeps their records as it does for
