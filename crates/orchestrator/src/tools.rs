@@ -79,6 +79,20 @@ pub async fn handle(
             call.tool
         );
     }
+    // A planner reads a ticket and the code, and submits words: its own two tools, reading its
+    // project's Jira, recalling what estimating it taught, and the permission hook (which refuses
+    // everything). By the task and by the agent alike, as its spawn is sealed (fail closed).
+    let is_planner = task.is_estimate() || agent.role == crate::model::PLANNER_ROLE;
+    if is_planner
+        && !crate::planner::TOOLS.contains(&call.tool.as_str())
+        && !crate::planner::READS.contains(&call.tool.as_str())
+    {
+        bail!(
+            "{} is not available to a planner: it reads the ticket and the code, and submits an \
+             estimate",
+            call.tool
+        );
+    }
     // Everything an agent sends on (questions, posts, milestones, summaries, messages to other
     // agents, memories, proposals) loses the values of its project's secrets first, whichever
     // tool carries it. Not permission prompts: their input goes back to Claude as the call it
@@ -98,14 +112,28 @@ pub async fn handle(
     // with nothing to read, so a turn that only did those owes them an answer (see `working`,
     // and `core`'s handling of a turn's `result`). A question, a plan or a permission counts
     // too, through `human::create`.
+    // A planner's two tools end its session: nobody waits for anything more from it.
     if matches!(
         call.tool.as_str(),
-        "post" | "complete" | "workflow_finish" | "reply_owner"
+        "post"
+            | "complete"
+            | "workflow_finish"
+            | "reply_owner"
+            | "estimate_submit"
+            | "estimate_review"
     ) {
         o.working.answered(&task.id);
     }
     match call.tool.as_str() {
         "permission" => Ok(permission(o, node, &call, &task, &agent, &args).await?),
+        // Its own estimates bank, or its project's with `--shared`; never written, never another.
+        "memory_recall" if is_planner => ok(crate::planner::recall(o, &task, &args).await?),
+        name if crate::planner::TOOLS.contains(&name) => {
+            if !is_planner {
+                bail!("{name} is only available to a planner's estimate session");
+            }
+            ok(crate::planner::tool(o, &task, &agent, name, &args).await?)
+        }
         "milestones_set" => {
             let items: Vec<String> = serde_json::from_value(args["items"].clone())
                 .context("items must be a list of strings")?;
@@ -226,6 +254,13 @@ pub async fn handle(
                 || (!is_brain && target.project != agent.project)
             {
                 bail!("{} is not an agent of your project", target.name);
+            }
+            // A planner's sessions are sealed and take nobody's words but the orchestrator's.
+            if target.role == crate::model::PLANNER_ROLE {
+                bail!(
+                    "{} is the project's planner: it only estimates tickets",
+                    target.name
+                );
             }
             let recent: i64 = sqlx::query_scalar(
                 "select count(*) from messages where from_agent = $1 and to_agent = $2 and created_at > now() - interval '10 minutes'",
@@ -863,6 +898,7 @@ pub async fn handle(
                     agent: None,
                     q: text("search"),
                     builtin: false,
+                    estimates: false,
                     archived: args["archived"].as_bool().unwrap_or(false),
                     limit: args["limit"].as_i64().unwrap_or(20).clamp(1, 100),
                     offset: 0,
@@ -977,6 +1013,11 @@ pub async fn handle(
                 "{id} is not a task; use secretary-note for the secretary"
             );
             let t = o.task(id).await?.with_context(|| format!("no task {id}"))?;
+            // A planner's session is the orchestrator's to drive (see `planner`).
+            ensure!(
+                !t.is_estimate(),
+                "{id} is a planner's estimate session, not a task to direct"
+            );
             tasks::deliver(o, &t, format!("[Follow-up from the orchestrator] {text}")).await?;
             // Named back by key and id, since the brain may have been handed either.
             ok(format!("Sent to {} ({}).", t.key(), t.id))
@@ -1078,6 +1119,15 @@ async fn permission(
             call_id: call.call_id.clone(),
             ok: true,
             result: secretary::permission_denial().to_string(),
+        }));
+    }
+    // Likewise a planner: it needs no permission for anything it may do, and nothing it reads may
+    // put a card in front of the owner.
+    if task.is_estimate() || agent.role == crate::model::PLANNER_ROLE {
+        return Ok(Some(ToolResult {
+            call_id: call.call_id.clone(),
+            ok: true,
+            result: crate::planner::permission_denial().to_string(),
         }));
     }
     match existing {

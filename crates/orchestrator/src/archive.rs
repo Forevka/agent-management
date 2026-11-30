@@ -108,11 +108,13 @@ pub async fn run_at(
     }
     // `updated_at` is the last thing that happened to the task, its finish at the earliest: a
     // task touched since is kept for a later evening rather than put away under the owner's eyes.
+    // A planner's estimate session is no work of the board's, so there is nothing to put away.
     let archived: Vec<String> = sqlx::query_scalar(
         "update tasks set archived_at = $1
          where status = 'done' and not running and archived_at is null
            and updated_at <= $1 - make_interval(mins => $3::int)
            and id <> all($2)
+           and kind is distinct from 'estimate'
            and not exists (select 1 from workflows w where w.task_id = tasks.id)
          returning id",
     )

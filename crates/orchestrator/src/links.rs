@@ -84,6 +84,13 @@ pub fn classify(raw: &str) -> Result<(String, String)> {
 pub async fn add(o: &Orchestrator, task_id: &str, raw: &str, added_by: &str) -> Result<LinkRow> {
     let (kind, reference) = classify(raw)?;
     let task = o.task(task_id).await?.with_context_task(task_id)?;
+    // A planner's estimate session is about its ticket, never the work on it: a link would make
+    // it look like that work (`roadmap::adopt`, the board), whoever added it.
+    anyhow::ensure!(
+        !task.is_estimate(),
+        "{} is a planner's estimate session: it takes no links",
+        task.id
+    );
     let url = resolve_url(o, &task.project, &kind, &reference).await;
     sqlx::query(
         "insert into task_links (task_id, kind, ref, url, added_by) values ($1, $2, $3, $4, $5)

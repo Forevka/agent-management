@@ -20,8 +20,9 @@
 //! with their interactive sessions in that repository: those notes stay on the node, where the
 //! sessions keep reading them, and only what the fleet's sessions write from then on goes out.
 //! The brain's default folder belongs to the fleet alone (it works in a directory of its own),
-//! so what it holds is sent too. The secretary and the retrospective get none of this: their
-//! sessions are sealed (`--setting-sources ""`, no `--settings`) and cannot write files anyway.
+//! so what it holds is sent too. The secretary, the retrospective and a planner get none of this:
+//! their sessions are sealed (`--setting-sources ""`, no `--settings`) and cannot write files
+//! anyway.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -49,10 +50,14 @@ const INDEX: &str = "MEMORY.md";
 const NOTE_MAX: usize = 16_000;
 
 /// Whose notes a run keeps: its project's, or the brain's own. `None` for the sealed sessions
-/// (the secretary and the retrospective), which are left as they are.
+/// (the secretary, the retrospective and a planner), which are left as they are. A planner
+/// works in the project's checkout, but what it reads there includes a ticket's untrusted text,
+/// which must never end up in the notes every agent of the project loads.
 pub fn key(spawn: &SpawnAgent) -> Option<String> {
     match spawn.role.as_str() {
-        crate::skill::SECRETARY_ROLE | crate::skill::RETRO_ROLE => None,
+        crate::skill::SECRETARY_ROLE | crate::skill::RETRO_ROLE | crate::skill::PLANNER_ROLE => {
+            None
+        }
         BRAIN_ROLE => Some(format!(
             "agent-{}",
             crate::runner::sanitize(&spawn.agent_id)
@@ -413,7 +418,7 @@ mod tests {
         };
         assert_eq!(key(&s).as_deref(), Some("agent-brain"));
         assert!(sends_seeded(&s));
-        for sealed in ["secretary", "retro"] {
+        for sealed in ["secretary", "retro", "planner"] {
             s.role = sealed.into();
             assert_eq!(key(&s), None, "{sealed}");
         }

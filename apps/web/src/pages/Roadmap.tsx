@@ -814,8 +814,35 @@ function TicketSheet({
   )
 }
 
-/** A ticket's estimate held against what its work took, and every estimate it was given. Read
- *  once the owner stays on a ticket for a moment, like its description. */
+/** Where a ticket's planner session stands, in words (`estimate_sessions.state`). */
+const PLANNER_SESSION: Record<string, string> = {
+  pending: 'waits for a node to read the code on',
+  running: 'is reading the ticket and the code',
+  failed: 'ended without an estimate, and is asked once more',
+  brain: 'could not estimate it; the orchestrator did',
+}
+
+/** The planner's review, mechanically: what the work used against what it forecast. */
+const VERDICT: Record<string, string> = {
+  on: 'on the mark',
+  under: 'the work took more than planned',
+  over: 'the work took less than planned',
+  mixed: 'tokens and time went different ways',
+}
+
+const CAUSE: Record<string, string> = {
+  scope: 'scope',
+  codebase: 'the codebase',
+  tooling: 'tooling',
+  unclear_ticket: 'an unclear ticket',
+  owner_waits: 'waits on you',
+  estimate_off: 'the estimate itself',
+  other: 'other',
+}
+
+/** A ticket's estimate held against what its work took, and every estimate it was given; with a
+ *  planner, where its session stands and its own review of the estimate. Read once the owner
+ *  stays on a ticket for a moment, like its description. */
 function TicketHistory({ project, jiraKey }: { project: string; jiraKey: string }) {
   const [path, setPath] = useState<string | null>(null)
   useEffect(() => {
@@ -863,8 +890,22 @@ function TicketHistory({ project, jiraKey }: { project: string; jiraKey: string 
           .filter(Boolean)
           .join(' · ')
       : null
+  const review = d.review
+  const session = d.estimate_session
   return (
     <Stack gap="2">
+      {/* While the planner (a read-only session in the project's checkout) has the ticket. */}
+      {session && session.state !== 'done' && (
+        <Text size="1" tone="muted">
+          The planner {PLANNER_SESSION[session.state] ?? session.state}
+          {session.task && (
+            <>
+              {' '}
+              · <TaskLink id={session.task}>its session</TaskLink>
+            </>
+          )}
+        </Text>
+      )}
       {used && (
         <Stack gap="1">
           {planned && (
@@ -887,6 +928,45 @@ function TicketHistory({ project, jiraKey }: { project: string; jiraKey: string 
               </>
             )}
           </Text>
+        </Stack>
+      )}
+      {/* The planner's own account of its estimate, once the work was over: its words, shown as
+          text; the numbers above are the orchestrator's. */}
+      {review && (
+        <Stack gap="1">
+          <Text size="1">
+            <Text size="1" weight="medium">
+              Planner
+            </Text>{' '}
+            {review.state === 'done'
+              ? [review.verdict ? (VERDICT[review.verdict] ?? review.verdict) : null, review.cause ? `cause: ${CAUSE[review.cause] ?? review.cause}` : null]
+                  .filter(Boolean)
+                  .join(' · ') || 'reviewed its estimate'
+              : review.state === 'failed'
+                ? 'did not review its estimate'
+                : 'is reviewing its estimate'}
+            {review.planner_task && (
+              <>
+                {' '}
+                · <TaskLink id={review.planner_task}>its session</TaskLink>
+              </>
+            )}
+          </Text>
+          {review.reason && (
+            <Text size="1" tone="muted" breakAll>
+              {review.reason}
+            </Text>
+          )}
+          {review.lesson && (
+            <Text size="1" tone="muted" breakAll>
+              Lesson: {review.lesson}
+            </Text>
+          )}
+          {(review.complexity != null || review.effort != null) && (
+            <Text size="1" tone="muted">
+              In hindsight: {[review.complexity != null ? `complexity ${review.complexity}` : null, review.effort != null ? `effort ${review.effort}` : null].filter(Boolean).join(', ')}
+            </Text>
+          )}
         </Stack>
       )}
       {d.estimates.length > 1 && (

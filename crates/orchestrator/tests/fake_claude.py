@@ -144,6 +144,11 @@ def tool(name, args):
     return resp
 
 
+# A session that no longer exists (its file was removed, or it lived on another machine): the CLI
+# refuses to resume it and exits with an error before it says anything.
+if (arg("--resume") or "").startswith("gone-"):
+    sys.stderr.write("No conversation found with session ID: %s\n" % arg("--resume"))
+    sys.exit(1)
 session = arg("--resume") or "sess-" + uuid.uuid4().hex[:8]
 out({"type": "system", "subtype": "init", "session_id": session, "model": arg("--model"),
      "permission_mode": arg("--permission-mode"), "role_prompt": bool(arg("--append-system-prompt")),
@@ -177,6 +182,54 @@ for line in sys.stdin:
         continue
     text = msg["message"]["content"]
     out({"type": "assistant", "message": {"content": [{"type": "text", "text": "got: " + text[:400]}]}})
+    # A planner reviewing its own estimate: words only, and the numbers it tries to give anyway
+    # must be left out. Before the estimate request: a fresh review session gets the digest alone.
+    if "[Estimate review " in text:
+        key = text.split("[Estimate review ", 1)[1].split("]", 1)[0]
+        out({"type": "review_seen", "key": key, "fresh": not bool(arg("--resume")),
+             "measured": "measured by the orchestrator" in text,
+             "plan": "Read the export module" in text})
+        tool("estimate_review", {"issue": key, "cause": "codebase",
+                                 "reason": "The export module had no tests, so half the time went to writing them.",
+                                 "lesson": "Count the tests a change needs before sizing it.",
+                                 "complexity": 4, "effort": 3, "tokens": 1, "minutes": 1})
+        out({"type": "result", "subtype": "success", "duration_ms": 20000, "total_cost_usd": 0.01})
+        continue
+    # A planner estimating a ticket: it reads the ticket, is refused everything it may not do, and
+    # submits once. The brief comes as a task's (`# Task ...`), so this goes before those.
+    if "[Estimate request " in text:
+        key = text.split("[Estimate request ", 1)[1].split("]", 1)[0]
+        # A planner that never gets there: it ends its session without an estimate, every time.
+        if key == "BIOINS-9200":
+            out({"type": "result", "subtype": "success", "duration_ms": 1000, "total_cost_usd": 0.0})
+            sys.exit(0)
+        # One that is still reading when the owner stops it.
+        if key == "BIOINS-9300":
+            out({"type": "result", "subtype": "success", "duration_ms": 1000, "total_cost_usd": 0.0})
+            continue
+        tool("jira_issue", {"issue": key})
+        # Another ticket's key: only the session's own may be estimated.
+        tool("estimate_submit", {"issue": "BIOINS-1", "complexity": 1, "effort": 1,
+                                 "note": "Sizing some other ticket while I am here."})
+        for name, a in [("ask_human", {"question": "How big is it?"}),
+                        ("post", {"text": "estimating"}),
+                        ("link_add", {"ref": "!1"}),
+                        ("memory_retain", {"content": "x", "shared": True}),
+                        ("milestones_set", {"items": ["a"]}),
+                        ("complete", {"summary": "x"}),
+                        ("estimate_revise", {"complexity": 1, "effort": 1, "note": "smaller after all"})]:
+            tool(name, a)
+        r = tool("permission", {"tool_name": "AskUserQuestion",
+                                "input": {"questions": [{"question": "Which size?", "header": "Size",
+                                                         "multiSelect": False, "options": []}]}})
+        out({"type": "permission_decision", "decision": json.loads(r["result"])})
+        tool("estimate_submit", {"issue": key, "complexity": 3, "effort": 2, "tokens": 300000,
+                                 "minutes": 90, "confidence": "medium",
+                                 "note": "Two endpoints and a CSV writer in the export module; the XLSX writer shows the pattern."})
+        out({"type": "result", "subtype": "success", "duration_ms": 45000, "total_cost_usd": 0.05,
+             "usage": {"input_tokens": 1000, "output_tokens": 2000, "cache_read_input_tokens": 0,
+                       "cache_creation_input_tokens": 0}})
+        continue
     # Token-by-token output, as the real CLI writes it with --include-partial-messages (2.1.268):
     # deltas, then the whole block as an assistant line, then the block's stop. Slow enough that a
     # page watching the session sees it being written.

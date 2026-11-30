@@ -23,6 +23,7 @@ use crate::{
 pub(crate) const REDELIVERED_TO_RUN: &str = "delivered to a resumed or running session";
 pub(crate) const REDELIVERED_QUEUED: &str = "queued for the session's next run";
 pub(crate) const REDELIVERED_KEPT: &str = "kept in the task's queue for its next run";
+pub(crate) const REDELIVERED_PLANNER: &str = "left to the planner, which sends it again";
 
 pub struct Orchestrator {
     pub db: PgPool,
@@ -590,6 +591,27 @@ impl Orchestrator {
                 let Some(task) = task.filter(|_| current) else {
                     return Ok(());
                 };
+                // A planner's session tells nobody: its outcome is the estimate it recorded, and
+                // without one the planner's next tick nudges it or hands the ticket to the brain.
+                // Its run's end, its final status (stopped unless it is done or failed: a planner
+                // that rests without an estimate has ended) and its agent let go, all in one
+                // statement, so the planner's tick never sees it not running with a status that
+                // still says it is (see `planner`).
+                if task.is_estimate() {
+                    let ours = sqlx::query(crate::planner::END_RUN_SQL)
+                        .bind(&task_id)
+                        .bind(&run_id)
+                        .bind(code == Some(0))
+                        .execute(&self.db)
+                        .await?
+                        .rows_affected()
+                        == 1;
+                    if ours {
+                        crate::planner::run_ended(self, &task_id, &run_id).await;
+                        crate::tasks::dispatch_queued(self).await;
+                    }
+                    return Ok(());
+                }
                 // Only while this is still the task's running run: a dispatch since the read
                 // above has made a newer run current, or the run was already ended (lost,
                 // revoked, handed back) and maybe re-queued; either way this exit must not
@@ -765,6 +787,12 @@ impl Orchestrator {
                 if !ours {
                     return Ok(());
                 }
+                // A planner's session that could not start is the planner's tick to retry or
+                // hand to the brain; nobody is told (see `planner`).
+                if task.is_estimate() {
+                    crate::planner::settle(self, &task_id, &run_id).await;
+                    return Ok(());
+                }
                 // For the fleet's own sessions, retried by themselves, once per episode and
                 // reason (see `tasks::notice`); for a task, every time (the owner asked for it).
                 crate::tasks::notice(
@@ -810,6 +838,14 @@ impl Orchestrator {
                         .bind(&run_id)
                         .execute(&self.db)
                         .await?;
+                    }
+                    // A planner's text is rebuilt and sent again by its tick, which checks what
+                    // resuming here would not: a node level with this release, its planner free.
+                    if task.is_estimate() {
+                        crate::planner::settle(self, &task.id, &run_id).await;
+                        self.record(&task.id, "redelivered", REDELIVERED_PLANNER)
+                            .await?;
+                        return Ok(());
                     }
                     let redelivered = if task.id == crate::model::BRAIN_TASK {
                         // The brain's own messages go through its queue, in order with the
@@ -916,6 +952,14 @@ impl Orchestrator {
 
     /// [`Self::post_task`], saying whether the post went out.
     pub async fn post_task_ok(&self, task: &TaskRow, html: &str, notify: Notify) -> bool {
+        // A planner's estimate has no topic, and a post without one lands in General: what
+        // would have been said stays in its transcript instead, where the web shows it.
+        if task.is_estimate() {
+            if let Err(e) = self.record(&task.id, "notice", html).await {
+                tracing::warn!("keeping a notice of {}: {e:#}", task.id);
+            }
+            return true;
+        }
         let from = self.task_sender(task).await;
         match self
             .chat
@@ -964,6 +1008,14 @@ impl Orchestrator {
             self.builtin_runs.lock().unwrap().remove(run);
             self.working.run_ended(&task.id, run);
             crate::secretary::run_ended(self, run);
+            // A planner's session is over, not queued again: its tick decides what comes next.
+            if task.is_estimate() {
+                if let Err(e) = crate::tasks::release_run_messages(self, run).await {
+                    tracing::warn!("giving back {}'s messages failed: {e:#}", task.id);
+                }
+                crate::planner::settle(self, &task.id, run).await;
+                continue;
+            }
             match crate::tasks::release_run_messages(self, run).await {
                 Ok(0) => {}
                 Ok(_) => {
@@ -1121,6 +1173,10 @@ impl Orchestrator {
             if let Err(e) = crate::roadmap::tick(&self).await {
                 tracing::warn!("the roadmap failed: {e:#}");
             }
+            // Planner sessions: estimates waiting for a node, sessions that ended without one,
+            // and reviews of finished work (see `planner`). In the background, as it reads Jira
+            // and the fleet's memory, and skipped while the last one still runs.
+            crate::planner::tick_in_background(&self);
             // A run that has gone silent in the middle of a turn (see `stuck`).
             if let Err(e) = crate::stuck::check(&self).await {
                 tracing::warn!("looking for stuck runs failed: {e:#}");
@@ -1215,7 +1271,7 @@ impl Orchestrator {
 /// What an assistant line says in words, if it says anything: a stream-json `assistant` message
 /// carries thinking, tool calls and text in one `content` array, and only the text was meant
 /// for a reader.
-fn assistant_text(line: &str) -> Option<String> {
+pub(crate) fn assistant_text(line: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if v["type"] != "assistant" {
         return None;

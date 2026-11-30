@@ -1524,7 +1524,8 @@ pub async fn adopt_managed_bot(o: &Orchestrator, bot_user_id: i64, token: &str) 
     // The agent the ask was raised for comes first: the owner tapped a button that named it, so
     // handing the bot to a different one would not match what they were told. Failing that, the
     // oldest agent still speaking as the orchestrator. Builtin agents are skipped — the brain,
-    // the secretary and the retrospective are the fleet's own voice and have no separate face.
+    // the secretary and the retrospective are the fleet's own voice and have no separate face —
+    // and so are planners, which never speak to anyone.
     let asked_for: Option<String> = sqlx::query_scalar("select value->>0 from kv where key = $1")
         .bind(crate::tasks::ASKED_FOR)
         .fetch_optional(&o.db)
@@ -1532,11 +1533,12 @@ pub async fn adopt_managed_bot(o: &Orchestrator, bot_user_id: i64, token: &str) 
         .flatten();
     let agent: Option<(String, String, String, Option<String>)> = sqlx::query_as(
         "select id, name, role, project from agents
-         where bot_id is null and id <> all($1)
+         where bot_id is null and id <> all($1) and role <> $3
          order by (id = $2) desc, created_at limit 1",
     )
     .bind(crate::model::BUILTIN_AGENTS)
     .bind(asked_for.unwrap_or_default())
+    .bind(crate::model::PLANNER_ROLE)
     .fetch_optional(&o.db)
     .await?;
     let Some((id, name, role, project)) = agent else {
@@ -3207,15 +3209,19 @@ pub async fn agents_json(o: &Orchestrator, project: Option<&str>) -> Result<Valu
                 (select count(*) from tasks t where t.agent_id = a.id and t.running) as running,
                 a.model, a.effort
          from agents a left join bots b on b.id = a.bot_id
-         where a.id <> all($2) and ($1::text is null or a.project = $1) order by a.project, a.name",
+         where a.id <> all($2) and ($1::text is null or a.project = $1) and a.role <> $3
+         order by a.project, a.name",
     )
     .bind(project)
     .bind([BRAIN_AGENT, crate::model::SECRETARY_AGENT])
+    // A project's planner is the orchestrator's to drive (see `planner`): no agent to give work
+    // or message, so the brain is not shown one.
+    .bind(crate::model::PLANNER_ROLE)
     .fetch_all(&o.db)
     .await?;
     let mut out = Vec::new();
     for (id, name, role, project, bot, running, model, effort) in rows {
-        let recent: Vec<String> = sqlx::query_scalar("select id || ': ' || title || ' [' || status || ']' from tasks where agent_id = $1 order by updated_at desc limit 5")
+        let recent: Vec<String> = sqlx::query_scalar("select id || ': ' || title || ' [' || status || ']' from tasks where agent_id = $1 and kind is distinct from 'estimate' order by updated_at desc limit 5")
             .bind(&id)
             .fetch_all(&o.db)
             .await?;
@@ -3288,7 +3294,7 @@ async fn status_json(o: &Orchestrator) -> Result<Value> {
         .fetch_all(&o.db)
         .await?;
     let (active, queued): (i64, i64) = sqlx::query_as(
-        "select count(*) filter (where status in ('planning','running','waiting')), count(*) filter (where status = 'queued') from tasks where id not in ('brain', 'secretary')",
+        "select count(*) filter (where status in ('planning','running','waiting')), count(*) filter (where status = 'queued') from tasks where id not in ('brain', 'secretary') and kind is distinct from 'estimate'",
     )
     .fetch_one(&o.db)
     .await?;

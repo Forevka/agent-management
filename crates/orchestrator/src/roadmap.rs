@@ -1117,6 +1117,8 @@ async fn adopt(o: &Orchestrator, s: &SprintRow, now: usize) -> Result<()> {
          where i.sprint_id = $1 and i.task_id is null and i.state not in ('skipped', 'left')
            and l.kind = 'jira' and l.ref = i.jira_key and t.project = i.project
            and l.added_by in ('orchestrator', 'owner')
+           -- A planner's estimate session is about the ticket, never its work.
+           and t.kind is distinct from 'estimate'
          returning i.jira_key, l.task_id",
     )
     .bind(s.id)
@@ -1144,8 +1146,9 @@ fn when(cfg: &RoadmapConfig, s: &SprintRow, cell: usize) -> String {
 
 /// Keeps one card in front of the owner for the tickets waiting on them: none when nothing
 /// waits, and a fresh one (the old one withdrawn) when what waits has changed. New tickets go to
-/// the brain for estimates first, and the card waits for those (or [`ASK_WAIT_MINUTES`]), so the
-/// plan the owner approves is sized by someone who read the tickets.
+/// their project's planner (a session that reads the code, see `planner`) where one serves it, and
+/// to the brain otherwise, and the card waits for those estimates (or [`ASK_WAIT_MINUTES`], longer
+/// for a planner), so the plan the owner approves is sized by someone who read the tickets.
 async fn propose(o: &Arc<Orchestrator>, s: &SprintRow, now: usize) -> Result<()> {
     let list = items(o, s.id).await?;
     let waiting: Vec<&ItemRow> = list
@@ -1174,6 +1177,27 @@ async fn propose(o: &Arc<Orchestrator>, s: &SprintRow, now: usize) -> Result<()>
             .bind(&ids)
             .execute(&o.db)
             .await?;
+        // A project a planner serves has its tickets estimated by a session that reads the code
+        // (see `planner`); the brain estimates the rest from their text, as always.
+        let tickets: Vec<(String, String)> = unasked
+            .iter()
+            .map(|i| (i.project.clone(), i.jira_key.clone()))
+            .collect();
+        // A planner that cannot be asked (the database, say) leaves them all to the brain, rather
+        // than marked asked of nobody.
+        let planned = crate::planner::request(o, &tickets)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("asking the planners for estimates failed: {e:#}");
+                Default::default()
+            });
+        let unasked: Vec<&&ItemRow> = unasked
+            .iter()
+            .filter(|i| !planned.contains(&(i.project.clone(), i.jira_key.clone())))
+            .collect();
+        if unasked.is_empty() {
+            return Ok(());
+        }
         let lines: Vec<String> = unasked
             .iter()
             .map(|i| {
@@ -1202,10 +1226,26 @@ async fn propose(o: &Arc<Orchestrator>, s: &SprintRow, now: usize) -> Result<()>
         ));
         return Ok(());
     }
+    // A planner's session takes longer than the brain's look at a ticket's text, so a ticket one
+    // has in hand is waited for longer (`FLEET_PLANNER_WAIT_MINUTES`).
+    let with_planner = crate::planner::in_hand(
+        o,
+        &waiting
+            .iter()
+            .filter(|i| i.estimated_by.is_none())
+            .map(|i| (i.project.clone(), i.jira_key.clone()))
+            .collect::<Vec<_>>(),
+    )
+    .await?;
     let pending_estimate = waiting.iter().any(|i| {
+        let wait = if with_planner.contains(&(i.project.clone(), i.jira_key.clone())) {
+            o.cfg.planner.wait_minutes.max(ASK_WAIT_MINUTES)
+        } else {
+            ASK_WAIT_MINUTES
+        };
         i.estimated_by.is_none()
             && i.asked_at
-                .is_some_and(|a| Utc::now() - a < chrono::Duration::minutes(ASK_WAIT_MINUTES))
+                .is_some_and(|a| Utc::now() - a < chrono::Duration::minutes(wait))
     });
     if pending_estimate {
         return Ok(());

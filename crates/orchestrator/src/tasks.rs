@@ -176,8 +176,9 @@ async fn agent_for(
         return Ok(Some(assigned));
     }
     // The fleet's own standing sessions are one of a kind, and a task that has already run is
-    // bound to the agent that opened its session: in both cases the only answer is to wait.
-    if resume.is_some() || crate::model::is_builtin_task(&task.id) {
+    // bound to the agent that opened its session: in both cases the only answer is to wait. So is
+    // a planner's estimate: one planner per project takes its tickets one at a time.
+    if resume.is_some() || crate::model::is_builtin_task(&task.id) || task.is_estimate() {
         return Ok(None);
     }
     let siblings: Vec<AgentRow> = sqlx::query_as(
@@ -282,7 +283,7 @@ async fn free_agent_name(o: &Orchestrator, like: &str) -> Result<Option<String>>
 }
 
 /// Whether `agent` has no live run other than `except_task`'s.
-async fn is_free(o: &Orchestrator, agent: &str, except_task: &str) -> Result<bool> {
+pub(crate) async fn is_free(o: &Orchestrator, agent: &str, except_task: &str) -> Result<bool> {
     Ok(!sqlx::query_scalar::<_, bool>(
         "select exists(select 1 from tasks where agent_id = $1 and running and id <> $2)",
     )
@@ -295,7 +296,7 @@ async fn is_free(o: &Orchestrator, agent: &str, except_task: &str) -> Result<boo
 /// Whether this task's project may still be given another agent, so that a dispatch attempt is
 /// worth making even though every agent it has is busy.
 async fn can_grow(o: &Orchestrator, task: &TaskRow) -> bool {
-    if task.session_id.is_some() || crate::model::is_builtin_task(&task.id) {
+    if task.session_id.is_some() || crate::model::is_builtin_task(&task.id) || task.is_estimate() {
         return false;
     }
     // Counted per role, exactly as `agent_for` does it: the cap is on how many of a kind work
@@ -461,6 +462,13 @@ pub async fn create_task(o: &Arc<Orchestrator>, req: CreateTask) -> Result<TaskR
                     proj.slug
                 );
             }
+            // A planner only estimates roadmap tickets: its sessions are sealed read-only whatever
+            // the task (see `build_spawn`), so a task given to it could never be worked.
+            ensure!(
+                agent.role != crate::model::PLANNER_ROLE,
+                "{} is the project's planner: it only estimates tickets and takes no tasks",
+                agent.name
+            );
             agent
         }
         (None, Some(new)) => create_agent(o, &proj.slug, new).await?,
@@ -638,10 +646,15 @@ async fn dispatch_locked(
         .await;
     }
     let nodes = node_load(o).await?;
-    // Nodes with the project mapped, and nodes that would clone it first.
+    // Nodes with the project mapped, and nodes that would clone it first. A planner's session
+    // only on a node level with this build: an older one would give it the worker's skill and
+    // write into the project's shared memory, the seal it does not know of.
     let candidates: Vec<&(NodeRow, i64)> = nodes
         .iter()
-        .filter(|(n, _)| n.can_run(&task.project))
+        .filter(|(n, _)| {
+            n.can_run(&task.project)
+                && (!task.is_estimate() || fleet_proto::node_is_current(&n.app_version))
+        })
         .collect();
     if candidates.is_empty() {
         // The task waits (with the message kept) until a node with the project connects; the
@@ -1010,9 +1023,11 @@ async fn dispatch_locked(
 /// New work starts in plan mode so the human approves the plan; follow-ups to a running or
 /// approved task continue in auto mode. A task whose plan was never approved resumes in plan
 /// mode too: a run lost to a node restart (or an idle close) while it planned must not come
-/// back in auto and skip the approval. The fleet's own sessions never plan.
+/// back in auto and skip the approval. The fleet's own sessions never plan, and neither does a
+/// planner's estimate: it changes nothing, so there is nothing to approve.
 fn plan_first(task: &TaskRow, resume: Option<&str>) -> bool {
     !crate::model::is_builtin_task(&task.id)
+        && !task.is_estimate()
         && (resume.is_none() || task.status == status::DONE || !task.plan_approved)
 }
 
@@ -1128,7 +1143,7 @@ pub(crate) fn stable_reason(reason: &str) -> String {
 /// Every node with the number of agent runs it is assigned (from our own bookkeeping, which is
 /// current even before the node reports back), and the projects it would clone for a task
 /// (`NodeRow::clonable`), which is what lets placement ask `NodeRow::can_run`.
-async fn node_load(o: &Orchestrator) -> Result<Vec<(NodeRow, i64)>> {
+pub(crate) async fn node_load(o: &Orchestrator) -> Result<Vec<(NodeRow, i64)>> {
     let nodes: Vec<NodeRow> = sqlx::query_as("select * from nodes")
         .fetch_all(&o.db)
         .await?;
@@ -1188,7 +1203,10 @@ pub(crate) async fn run_started(o: &Orchestrator, run_id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn build_spawn(
+/// What a node is told to start for a run of `task` by `agent`: the session's arguments, prompt,
+/// secrets and kit. `pub(crate)` so the end-to-end test can show the seals hold for any pairing
+/// of task and agent, not only the ones the fleet makes.
+pub(crate) async fn build_spawn(
     o: &Orchestrator,
     task: &TaskRow,
     agent: &AgentRow,
@@ -1203,9 +1221,25 @@ async fn build_spawn(
     let is_secretary = agent.id == SECRETARY_AGENT;
     let is_retro = agent.id == RETRO_AGENT;
     let is_reader = is_secretary || is_retro;
+    // A planner reads a ticket (third-party text) and the project's code, and only estimates.
+    // Sealed by the task and by the agent alike, so neither a planner given some other task nor
+    // an estimate task given some other agent ever runs unsealed (fail closed).
+    let is_planner = task.is_estimate() || agent.role == crate::model::PLANNER_ROLE;
+    let sealed = is_reader || is_planner;
+    if is_planner {
+        // An older node knows nothing of the seal: it would give the session the worker's skill
+        // and write its auto memory into the project's shared folder. Placement keeps planners
+        // off such nodes; this holds even if something else did not.
+        ensure!(
+            fleet_proto::node_is_current(&node.app_version),
+            "a planner's session needs a node on this release; {} runs {}",
+            node.name,
+            node.app_version
+        );
+    }
     // They read third parties' messages all day: no secrets at all, so a message that talks one
     // of them into something has nothing to leak.
-    let secret_files = if is_reader {
+    let secret_files = if sealed {
         vec![]
     } else {
         secret_files(o, &task.project).await?
@@ -1220,6 +1254,8 @@ async fn build_spawn(
         prompts::secretary_system_prompt(o.memory.is_some())
     } else if is_retro {
         prompts::retro_system_prompt(o.memory.is_some())
+    } else if is_planner {
+        prompts::planner_system_prompt(o.memory.is_some())
     } else {
         prompts::agent_system_prompt(agent, task, &names, o.memory.is_some())
     };
@@ -1235,8 +1271,15 @@ async fn build_spawn(
     // beyond its system prompt. A resumed session already has it; it only gets the brief when
     // there is nothing else to say (a queued task starting). The secretary has no brief at all.
     let fresh = resume.is_none() && !is_brain;
+    // A planner's brief asks for an estimate; a review of that estimate arriving in a fresh
+    // session (the old one was gone) is whole in itself, and must not come under a brief that
+    // asks for something else.
+    let review = is_planner
+        && texts
+            .iter()
+            .any(|t| t.starts_with(crate::planner::REVIEW_PREFIX));
     let mut parts = Vec::new();
-    if (fresh || texts.is_empty()) && !is_reader {
+    if (fresh || texts.is_empty()) && !is_reader && !review {
         parts.push(prompts::task_prompt(task));
     }
     // The secretary's queued texts (batches, notes) could pile up while it cannot run: its first
@@ -1251,11 +1294,12 @@ async fn build_spawn(
     // The owner's kit: its enabled MCP servers, and with the node's `--strict-mcp-config` nothing
     // else, are what a worker's session gets. Not the brain: its tools are the fleet's own, and
     // an MCP server that can write (Jira, Slack) would go around the approvals its changes wait
-    // for. Not the secretary or the retrospective: they read other people's words all day and
-    // stay as narrow as they are. And only to a node level with this build, which writes the
-    // config as a per-run secret and removes it when the run ends; an older node would keep it.
+    // for. Not the secretary, the retrospective or a planner: they read other people's words
+    // all day and stay as narrow as they are. And only to a node level with this build, which
+    // writes the config as a per-run secret and removes it when the run ends; an older node
+    // would keep it.
     let extra_mcp_servers =
-        if is_reader || is_brain || !fleet_proto::node_is_current(&node.app_version) {
+        if sealed || is_brain || !fleet_proto::node_is_current(&node.app_version) {
             None
         } else {
             crate::kit::agent_servers(o).await
@@ -1266,17 +1310,33 @@ async fn build_spawn(
     // `fleet agent` pre-approved: anything else is refused without asking anyone, so
     // third-party text can never get it to run other commands (checked against the real CLI;
     // see `docs/plan.md`). It runs in an empty directory of its own (the node sees its role).
-    let (permission_mode, model, extra_args) = if is_reader {
+    //
+    // A planner is held the same way, with Read, Grep and Glob besides, in the project's
+    // checkout: reading needs no permission there, and anything else is refused. Nothing that
+    // reads is pre-approved by name (a bare `Read` rule reaches `~/.ssh`), and no git command is
+    // either: `git log --output` writes a file and `git grep -O` runs one.
+    let (permission_mode, model, extra_args) = if sealed {
         refuse_widening(&node.claude_command.0)?;
+        let (model, tools, effort) = if is_planner {
+            (
+                &o.cfg.planner.model,
+                "Read,Grep,Glob,Bash,Skill",
+                o.cfg.planner.effort.clone(),
+            )
+        } else if is_retro {
+            (
+                &o.cfg.retro.model,
+                "Bash,Skill",
+                Some(o.cfg.retro.effort.clone()),
+            )
+        } else {
+            (&o.cfg.secretary.model, "Bash,Skill", None)
+        };
         let mut args = [
             "--model",
-            if is_retro {
-                &o.cfg.retro.model
-            } else {
-                &o.cfg.secretary.model
-            },
+            model,
             "--tools",
-            "Bash,Skill",
+            tools,
             "--allowedTools",
             "Bash(fleet agent:*)",
             "--strict-mcp-config",
@@ -1285,9 +1345,11 @@ async fn build_spawn(
         ]
         .map(str::to_owned)
         .to_vec();
-        // The retrospective is one careful run a day, so it is worth the effort the owner set.
-        if is_retro {
-            args.extend(["--effort".to_owned(), o.cfg.retro.effort.clone()]);
+        // The retrospective is one careful run a day, so it is worth the effort the owner set;
+        // a planner's is its own setting. Left out when the node's command sets `--effort`
+        // (which of two Claude takes cannot be relied on), as for a worker.
+        if let Some(e) = effort.filter(|_| !sets_flag(&node.claude_command.0, "--effort")) {
+            args.extend(["--effort".to_owned(), e]);
         }
         ("dontAsk".to_owned(), None, args)
     } else {
@@ -1309,8 +1371,12 @@ async fn build_spawn(
         agent_id: agent.id.clone(),
         task_id: task.id.clone(),
         project: task.project.clone(),
+        // A planner's role whatever its agent's, so the node gives it the planner's skill and
+        // keeps it out of the project's shared auto memory.
         role: if is_brain {
             "orchestrator".into()
+        } else if is_planner {
+            crate::model::PLANNER_ROLE.into()
         } else {
             agent.role.clone()
         },
@@ -1318,7 +1384,12 @@ async fn build_spawn(
         append_system_prompt: Some(system),
         resume_session_id: resume,
         permission_mode,
-        after_plan_mode: Some("auto".into()),
+        // A planner never plans, so nothing ever switches its mode.
+        after_plan_mode: if is_planner {
+            None
+        } else {
+            Some("auto".into())
+        },
         model,
         extra_args,
         extra_mcp_servers,
@@ -1392,8 +1463,9 @@ fn newest_within(texts: Vec<String>, max: usize) -> Vec<String> {
     }
     out
 }
-/// Flags in a node's Claude command that would widen what the secretary may do. Its session is
-/// refused on such a node rather than run with them (the owner set them for their own agents).
+/// Flags in a node's Claude command that would widen what a sealed session (the secretary, the
+/// retrospective, a planner) may do. Such a session is refused on that node rather than run with
+/// them (the owner set them for their own agents).
 const WIDENING_FLAGS: [&str; 12] = [
     "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions",
@@ -1409,12 +1481,12 @@ const WIDENING_FLAGS: [&str; 12] = [
     "--agents",
 ];
 
-fn refuse_widening(command: &[String]) -> Result<()> {
+pub(crate) fn refuse_widening(command: &[String]) -> Result<()> {
     for arg in command.iter().skip(1) {
         let flag = arg.split('=').next().unwrap_or(arg);
         if WIDENING_FLAGS.contains(&flag) {
             bail!(
-                "the node's Claude command has {flag}, which would widen what the secretary may do; run the secretary on a node without it"
+                "the node's Claude command has {flag}, which would widen what a sealed session (the secretary, the retrospective, a planner) may do; run it on a node without it"
             );
         }
     }
@@ -1752,11 +1824,14 @@ async fn deliver_locked(
             }
             // Its topic was deleted once the task went quiet (`prune_topics`), so the follow-up
             // gets a new one rather than landing in General. Not for the fleet's own sessions:
-            // the brain has no topic of its own and talks in General on purpose.
-            None if !crate::model::is_builtin_task(&task.id) => match new_topic(o, &task).await {
-                Ok(topic) => task.topic_id = Some(topic),
-                Err(e) => tracing::warn!("a new topic for {} failed: {e:#}", task.id),
-            },
+            // the brain has no topic of its own and talks in General on purpose. Nor for a
+            // planner's estimate, which never has one: nobody follows it in Telegram.
+            None if !crate::model::is_builtin_task(&task.id) && !task.is_estimate() => {
+                match new_topic(o, &task).await {
+                    Ok(topic) => task.topic_id = Some(topic),
+                    Err(e) => tracing::warn!("a new topic for {} failed: {e:#}", task.id),
+                }
+            }
             None => {}
         }
     }
@@ -1825,7 +1900,14 @@ pub async fn stop(o: &Orchestrator, task: &TaskRow, graceful: bool) -> Result<()
         .execute(&o.db)
         .await?;
     }
-    stop_run(o, &task, graceful)
+    stop_run(o, &task, graceful)?;
+    // A stop means stop for a planner's session too: its ticket goes to the brain and its
+    // reviews are dropped, or the planner's next tick would resume it (see `planner`). A
+    // graceful stop is the planner's own ending its session, not this.
+    if !graceful && task.is_estimate() {
+        crate::planner::stopped(o, &task.id).await;
+    }
+    Ok(())
 }
 
 /// What the owner changes about a task on the web. `None` leaves a field as it is; an empty model
@@ -1849,6 +1931,13 @@ pub struct Edited {
     /// Why the agent could not be told of the new brief, though the edit was saved.
     pub brief_error: Option<String>,
 }
+
+/// Why the owner cannot edit or write to a planner's estimate session from the web: it is driven
+/// by the orchestrator alone (see `planner`), and can answer nobody (it has no tool to post with).
+/// Stopping one is still the owner's, and ends it for good.
+const PLANNER_SESSION_IS_NOT_WORK: &str = "this is a planner's estimate session: the \
+     orchestrator drives it, and it cannot answer. Stop ends it for good: the orchestrator then \
+     estimates the ticket itself, and the planner does not review it";
 
 /// The one task the owner names from the web: any of the fleet's work, never one of its own
 /// standing sessions (the brain, the secretary, the retrospective), which have their own resets.
@@ -1879,7 +1968,9 @@ pub async fn owner_edit(o: &Arc<Orchestrator>, id: &str, edit: TaskEdit) -> Resu
     // brain's and this is the owner's own hand.
     let (model, effort) =
         crate::admin::agent_settings_values(edit.model.as_deref(), edit.effort.as_deref())?;
-    let id = owner_task(o, id).await?.id;
+    let named = owner_task(o, id).await?;
+    ensure!(!named.is_estimate(), "{}", PLANNER_SESSION_IS_NOT_WORK);
+    let id = named.id;
     let (before, task, brief_sent, brief_error) = {
         // Under the task's lock and on a fresh copy, like every other change to a task: a run
         // being claimed meanwhile must see either the old fields or the new, never half. The new
@@ -2032,6 +2123,10 @@ pub(crate) fn is_finished(task: &TaskRow) -> bool {
 pub async fn owner_stop(o: &Orchestrator, id: &str) -> Result<(TaskRow, bool)> {
     let task = owner_task(o, id).await?;
     if is_finished(&task) && !task.running {
+        // A planner's session at rest is ended for good too: no nudge, no review of it later.
+        if task.is_estimate() {
+            crate::planner::stopped(o, &task.id).await;
+        }
         // Nothing runs, but what it left armed would reopen it: the owner's Stop ends that too.
         sqlx::query(
             "update wakeups set state = 'cancelled' where task_id = $1 and state in ('armed', 'drafting')",
@@ -2058,6 +2153,7 @@ pub async fn owner_send(o: &Arc<Orchestrator>, id: &str, text: &str) -> Result<D
     let text = text.trim();
     ensure!(!text.is_empty(), "write something to send");
     let task = owner_task(o, id).await?;
+    ensure!(!task.is_estimate(), "{}", PLANNER_SESSION_IS_NOT_WORK);
     let echo = |topic: Option<i64>| async move {
         o.chat
             .send(
@@ -2193,6 +2289,7 @@ pub async fn dispatch_queued(o: &Arc<Orchestrator>) {
             && nodes.iter().any(|(n, load)| {
                 n.online
                     && n.can_run(&task.project)
+                    && (!task.is_estimate() || fleet_proto::node_is_current(&n.app_version))
                     && *load < i64::from(n.max_agents.max(1))
                     && session_node.is_none_or(|id| id == n.id)
                     && (crate::model::is_builtin_task(&task.id)
@@ -2357,9 +2454,10 @@ pub fn untrusted(text: &str, max: usize) -> String {
 /// Tells the brain that something happened to `task` (it ended, could not start). Queued and
 /// delivered in the background, in order (see [`Orchestrator::tell_brain`]): the caller's own
 /// work is done and must not wait for the brain. Never for the brain's own task, which would
-/// make it talk to itself.
+/// make it talk to itself, nor for a planner's estimate, whose outcome is the estimate itself
+/// (and, when it fails, the ticket handed to the brain by `planner`).
 pub fn notify_brain(o: &Orchestrator, task: &TaskRow, text: String) {
-    if !crate::model::is_builtin_task(&task.id) {
+    if !crate::model::is_builtin_task(&task.id) && !task.is_estimate() {
         o.tell_brain(text);
     }
 }
@@ -2459,6 +2557,7 @@ mod tests {
             plan_approved,
             key_no: Some(1),
             archived_at: None,
+            kind: None,
         };
         // New work plans; so does a follow-up to finished work.
         assert!(plan_first(&task("p-1", "queued", true), None));
@@ -2479,8 +2578,14 @@ mod tests {
                 "{status}"
             );
         }
-        // The fleet's own sessions never plan.
+        // The fleet's own sessions never plan, and neither does a planner's estimate.
         assert!(!plan_first(&task(BRAIN_TASK, "queued", false), None));
+        let estimate = TaskRow {
+            kind: Some(crate::model::ESTIMATE_KIND.into()),
+            ..task("p-BS-1.estimate", "stopped", false)
+        };
+        assert!(!plan_first(&estimate, None));
+        assert!(!plan_first(&estimate, Some("s")));
     }
 
     #[test]

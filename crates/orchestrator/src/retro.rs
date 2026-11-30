@@ -536,6 +536,7 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
                             from runs r where r.task_id = t.id), 0)
            from tasks t
           where t.updated_at > now() - make_interval(days => $2::int) and t.id not in ('brain', 'secretary', 'retro')
+            and t.kind is distinct from 'estimate'
           order by t.updated_at desc
           limit $1",
     )
@@ -554,6 +555,15 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
                 secs / 60
             ));
         }
+    }
+    // Planners' estimate sessions are not work, and one per ticket would crowd the list out: a
+    // count says they ran.
+    let (estimates, reviews, handed) = crate::planner::counts(o, days).await?;
+    if estimates > 0 || reviews > 0 || handed > 0 {
+        s.push_str(&format!(
+            "Estimates: {estimates} planner session(s), {reviews} review(s) of an estimate, \
+             {handed} ticket(s) a planner could not estimate (the orchestrator did).\n"
+        ));
     }
 
     // What the owner spent their attention on. Their decisions are the strongest signal there
@@ -597,11 +607,14 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
         }
     }
 
-    // What went wrong. Deliberately generous: this is the section worth the money.
+    // What went wrong. Deliberately generous: this is the section worth the money. Planners'
+    // estimate sessions are left out of it, as out of the tasks above: they read tickets'
+    // untrusted text, and how they fared is the "Estimates" line's.
     let trouble: Vec<(String, String, String)> = sqlx::query_as(
         "select task_id, kind, data from task_events
           where at > now() - make_interval(days => $2::int)
             and kind in ('err', 'spawn_failed')
+            and task_id not in (select id from tasks where kind = 'estimate')
           order by at desc limit $1",
     )
     .bind(SECTION_ROWS * 2)
@@ -623,6 +636,7 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
                                                     and n.id > u.id and n.id < r.id)
                                order by r.id limit 1) r on true
           where u.at > now() - make_interval(days => $2::int) and u.kind = 'undelivered'
+            and u.task_id not in (select id from tasks where kind = 'estimate')
           order by u.at desc limit $1",
     )
     .bind(SECTION_ROWS)
@@ -633,6 +647,7 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
         "select task_id, outcome, node_id from runs
           where started_at > now() - make_interval(days => $2::int) and outcome is not null
             and outcome not like 'exit Some(0)%'
+            and task_id not in (select id from tasks where kind = 'estimate')
           order by started_at desc limit $1",
     )
     .bind(SECTION_ROWS)

@@ -123,6 +123,11 @@ pub struct TaskRow {
     /// When the nightly archive put this done task out of the board's way (see `archive`). The
     /// task stays `done`; working on it again clears this.
     pub archived_at: Option<DateTime<Utc>>,
+    /// What kind of work it is: `None` for the fleet's ordinary work, [`ESTIMATE_KIND`] for a
+    /// planner's read-only session that sizes one roadmap ticket (see `planner`). Defaulted, so
+    /// a query that names its columns without it still reads.
+    #[sqlx(default)]
+    pub kind: Option<String>,
 }
 
 impl TaskRow {
@@ -130,7 +135,18 @@ impl TaskRow {
     pub fn key(&self) -> String {
         self.key_no.map_or_else(|| self.id.clone(), task_key)
     }
+
+    /// A planner's estimate session: sealed when it runs, and never shown or reported as work.
+    pub fn is_estimate(&self) -> bool {
+        self.kind.as_deref() == Some(ESTIMATE_KIND)
+    }
 }
+
+/// `tasks.kind` of a planner's estimate session.
+pub const ESTIMATE_KIND: &str = "estimate";
+/// The role of a project's planner agent. Not one of the fleet's own sessions: a planner is held
+/// for usage and disk like any worker, and takes a node slot.
+pub const PLANNER_ROLE: &str = "planner";
 
 /// The fleet's own task keys: `F-41`.
 ///
@@ -403,6 +419,7 @@ mod tests {
             plan_approved: true,
             key_no: Some(1),
             archived_at: None,
+            kind: None,
         }
     }
 

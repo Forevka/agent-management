@@ -13,6 +13,8 @@
 //! way). A word that matches nothing (a null anywhere included) excludes the task:
 //! the whole test is wrapped in `coalesce(.., false)` so that an unkeyed task's null key cannot
 //! make `not (..)` null and let everything through.
+//! A planner's estimate session (see `planner`) is never listed unless asked for: it is not work,
+//! and its id carries the ticket's key, so a search for the ticket would find it beside the work.
 //! The words reach SQL as a bound array and are matched with `ilike`
 //! after escaping its wildcards: user text is never formatted into the query.
 
@@ -29,6 +31,8 @@ pub struct Filter {
     pub q: Option<String>,
     /// Include the fleet's own standing sessions.
     pub builtin: bool,
+    /// Include planners' estimate sessions (see `planner`), which are not work.
+    pub estimates: bool,
     /// Include archived tasks even without a query.
     pub archived: bool,
     pub limit: i64,
@@ -54,13 +58,14 @@ pub fn words(q: &str) -> Vec<String> {
 }
 
 /// `$1` project, `$2` status, `$3` agent, `$4` words, `$5` builtin, `$6` archived, `$7` the
-/// builtin task ids, `$8` the task-key prefix.
+/// builtin task ids, `$8` the task-key prefix, `$9` estimates.
 const WHERE: &str = "where ($1::text is null or tasks.project = $1)
    and ($2::text is null
         or ($2 = 'archived' and tasks.status = 'done' and tasks.archived_at is not null)
         or tasks.status = $2)
    and ($3::text is null or tasks.agent_id = $3)
    and ($5 or tasks.id <> all($7))
+   and ($9 or tasks.kind is distinct from 'estimate')
    and (tasks.archived_at is null or tasks.status <> 'done'
         or $6 or $2::text = 'archived' or cardinality($4::text[]) > 0)
    and not exists (
@@ -87,7 +92,7 @@ const WHERE: &str = "where ($1::text is null or tasks.project = $1)
 pub async fn tasks(o: &Orchestrator, f: &Filter) -> Result<(Vec<TaskRow>, i64)> {
     let words = f.q.as_deref().map(words).unwrap_or_default();
     let rows: Vec<TaskRow> = sqlx::query_as(&format!(
-        "select * from tasks {WHERE} order by updated_at desc limit $9 offset $10"
+        "select * from tasks {WHERE} order by updated_at desc limit $10 offset $11"
     ))
     .bind(&f.project)
     .bind(&f.status)
@@ -97,6 +102,7 @@ pub async fn tasks(o: &Orchestrator, f: &Filter) -> Result<(Vec<TaskRow>, i64)> 
     .bind(f.archived)
     .bind(crate::model::BUILTIN_TASKS)
     .bind(crate::model::TASK_KEY_PREFIX)
+    .bind(f.estimates)
     .bind(f.limit)
     .bind(f.offset)
     .fetch_all(&o.db)
@@ -110,6 +116,7 @@ pub async fn tasks(o: &Orchestrator, f: &Filter) -> Result<(Vec<TaskRow>, i64)> 
         .bind(f.archived)
         .bind(crate::model::BUILTIN_TASKS)
         .bind(crate::model::TASK_KEY_PREFIX)
+        .bind(f.estimates)
         .fetch_one(&o.db)
         .await?;
     Ok((rows, total))

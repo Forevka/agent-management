@@ -58,6 +58,79 @@ pub struct Config {
     pub roadmap: RoadmapConfig,
     /// The local copy of every connected Jira (see `jira_sync`).
     pub jira: JiraConfig,
+    /// Planner sessions: a read-only session per roadmap ticket that estimates it, and later
+    /// reviews its own estimate (see `planner`).
+    pub planner: PlannerConfig,
+}
+
+/// Planner sessions (see `planner`). Off by default: until they are turned on (once checked
+/// against the real CLI), the brain estimates every ticket from its text, as before.
+#[derive(Debug, Clone)]
+pub struct PlannerConfig {
+    pub enabled: bool,
+    /// Its Claude model: the fleet's own unless set. Estimating reads code, and a wrong size
+    /// costs more than the session does; `sonnet` is the cheaper choice.
+    pub model: String,
+    /// Its effort (`None`: Claude's own default).
+    pub effort: Option<String>,
+    /// At most this many tickets go to planner sessions in a day; the rest go to the brain.
+    pub daily_cap: i64,
+    /// How long a ticket waits for its planner (a free node, the session itself) before the
+    /// brain estimates it instead, and how long the owner's sprint card waits for it.
+    pub wait_minutes: i64,
+    /// How long after the ticket's work is over its planner is asked to review its estimate.
+    pub review_grace_minutes: i64,
+    /// How long a review waits for the node that holds the planner's session before it starts
+    /// a fresh session elsewhere.
+    pub review_pin_hours: i64,
+}
+
+impl PlannerConfig {
+    fn from_env(fleet_model: &str) -> Result<Self> {
+        let text = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let model = text("FLEET_PLANNER_MODEL").unwrap_or_else(|| fleet_model.to_owned());
+        crate::model::check_model_value("FLEET_PLANNER_MODEL", &model)?;
+        // Unset is medium; set to empty (or `default`) leaves it to Claude.
+        let effort = match std::env::var("FLEET_PLANNER_EFFORT") {
+            Err(_) => Some("medium".to_owned()),
+            Ok(v) if v.trim().is_empty() || v.trim() == "default" => None,
+            Ok(v) => Some(v.trim().to_owned()),
+        };
+        if let Some(e) = &effort {
+            crate::model::check_effort(e).context("FLEET_PLANNER_EFFORT")?;
+        }
+        Ok(Self {
+            enabled: matches!(
+                text("FLEET_PLANNER").as_deref(),
+                Some("1" | "on" | "true" | "yes")
+            ),
+            model,
+            effort,
+            daily_cap: env_num("FLEET_PLANNER_DAILY_CAP", 20).max(0),
+            wait_minutes: env_num("FLEET_PLANNER_WAIT_MINUTES", 90).max(1),
+            review_grace_minutes: env_num("FLEET_PLANNER_REVIEW_GRACE_MINUTES", 60).max(0),
+            review_pin_hours: env_num("FLEET_PLANNER_REVIEW_PIN_HOURS", 24).max(1),
+        })
+    }
+
+    pub fn test() -> Self {
+        Self {
+            // Off, like a fresh install: the end-to-end test turns it on for itself.
+            enabled: false,
+            model: "sonnet".into(),
+            effort: Some("medium".into()),
+            daily_cap: 20,
+            wait_minutes: 90,
+            // None: the end-to-end test reviews work it has just finished.
+            review_grace_minutes: 0,
+            review_pin_hours: 24,
+        }
+    }
 }
 
 /// How the local copy of Jira is kept (see `jira_sync`).
@@ -427,8 +500,9 @@ impl Config {
         for e in &allowed_efforts {
             crate::model::check_effort(e).context("FLEET_ALLOWED_EFFORTS")?;
         }
-        // The retrospective's default model is the fleet's own.
+        // The retrospective's and the planner's default model is the fleet's own.
         let model_for_retro = model.clone();
+        let planner = PlannerConfig::from_env(&model)?;
         let roadmap = RoadmapConfig::from_env()?;
         Ok(Self {
             public_url: std::env::var("FLEET_PUBLIC_URL")
@@ -475,6 +549,7 @@ impl Config {
             run_silent_stop_minutes: env_num("FLEET_RUN_SILENT_STOP_MINUTES", 120).max(0),
             roadmap: roadmap.clone(),
             jira: JiraConfig::from_env(roadmap.sync_minutes),
+            planner,
         })
     }
 
@@ -513,6 +588,7 @@ impl Config {
             run_silent_stop_minutes: 120,
             roadmap: RoadmapConfig::test(),
             jira: JiraConfig::test(),
+            planner: PlannerConfig::test(),
         }
     }
 }

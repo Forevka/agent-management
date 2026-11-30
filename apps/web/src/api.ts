@@ -438,11 +438,37 @@ export type Actual = {
   finished_at: string | null
 }
 
-/// `/api/roadmap/ticket`: a ticket's estimates, oldest first, its task, and what that task took.
+/// The planner's review of its own estimate (`planner.rs`), once the ticket's work was over. The
+/// numbers in `actual` are the orchestrator's; `reason` and `lesson` are the planner's words.
+export type EstimateReview = {
+  id: number
+  /** pending, sent, done or failed */
+  state: string
+  /** on, under (it took more), over (it took less) or mixed; null when nothing to compare */
+  verdict: string | null
+  reason: string | null
+  lesson: string | null
+  /** scope, codebase, tooling, unclear_ticket, owner_waits, estimate_off or other */
+  cause: string | null
+  /** The size in hindsight, 1 to 5. */
+  complexity: number | null
+  effort: number | null
+  /** The planner's estimate session, and the implementation task it reviewed. */
+  planner_task: string | null
+  task: string
+  actual: Actual
+  at: string | null
+}
+
+/// `/api/roadmap/ticket`: a ticket's estimates, oldest first, its task, and what that task took;
+/// its planner session and the planner's review, when it had one.
 export type TicketEstimates = {
   estimates: Estimate[]
   task: { id: string; key: string; status: string } | null
   actual: Actual | null
+  /** pending, running, done, failed, or brain (the orchestrator estimated it instead) */
+  estimate_session: { state: string; task: string | null; attempts: number; at: string } | null
+  review: EstimateReview | null
 }
 
 /// One ticket of a roadmap sprint. `title` and `jira_status` are Jira's text: shown, never acted on.

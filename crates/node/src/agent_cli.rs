@@ -197,7 +197,8 @@ pub enum AgentCmd {
     /// The roadmap: the fleet's sprint of Jira tickets, what is planned when, and estimates.
     #[command(subcommand)]
     Roadmap(RoadmapCmd),
-    /// Your roadmap ticket's estimate: revise it when your plan shows a different size.
+    /// Your roadmap ticket's estimate: revise it when your plan shows a different size; a
+    /// planner submits one, and later reviews it.
     #[command(subcommand)]
     Estimate(EstimateCmd),
     // Secretary only.
@@ -684,6 +685,37 @@ pub enum EstimateCmd {
         #[command(flatten)]
         size: EstimateArgs,
     },
+    /// A planner's estimate of the ticket its session is for: complexity and effort, the
+    /// forecast, your confidence, and why (--note, "-" reads it from stdin). Once; it ends the
+    /// session.
+    Submit {
+        /// The ticket, to be sure it is the one this session estimates (optional).
+        issue: Option<String>,
+        #[command(flatten)]
+        size: EstimateArgs,
+    },
+    /// A planner's review of its own estimate, once the work is over: why planned and actual
+    /// differ (or matched), the lesson, the main cause, and in hindsight the size. No numbers:
+    /// what the work took is the orchestrator's measure.
+    Review {
+        /// The ticket the review is of (optional).
+        issue: Option<String>,
+        /// scope, codebase, tooling, unclear_ticket, owner_waits, estimate_off or other.
+        #[arg(long)]
+        cause: String,
+        /// Why planned and actual differ, or why they matched ("-" reads it from stdin).
+        #[arg(long)]
+        reason: String,
+        /// What to do differently next time ("-" reads it from stdin).
+        #[arg(long)]
+        lesson: String,
+        /// In hindsight: how hard it was (1 to 5).
+        #[arg(long)]
+        complexity: Option<i64>,
+        /// In hindsight: how long it took an agent (1 to 5).
+        #[arg(long)]
+        effort: Option<i64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1121,6 +1153,27 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             args["issue"] = json!(issue);
             ("estimate_revise", args)
         }
+        AgentCmd::Estimate(EstimateCmd::Submit { issue, size }) => {
+            let mut args = size.json();
+            args["issue"] = json!(issue);
+            args["note"] = json!(size.note.map(stdin_if_dash).transpose()?);
+            ("estimate_submit", args)
+        }
+        AgentCmd::Estimate(EstimateCmd::Review {
+            issue,
+            cause,
+            reason,
+            lesson,
+            complexity,
+            effort,
+        }) => (
+            "estimate_review",
+            json!({
+                "issue": issue, "cause": cause,
+                "reason": stdin_if_dash(reason)?, "lesson": stdin_if_dash(lesson)?,
+                "complexity": complexity, "effort": effort,
+            }),
+        ),
         AgentCmd::Roadmap(RoadmapCmd::Sync) => ("roadmap_sync", json!({})),
         AgentCmd::Todo(TodoCmd::Add {
             title,
@@ -1876,6 +1929,58 @@ mod tests {
         assert_eq!(args["effort"], json!(4));
         assert_eq!(args["tokens"], json!(400_000));
         assert_eq!(args["issue"], Value::Null);
+        // A planner's estimate, and its review of it (words only: no numbers to give).
+        let (tool, args) = call(&[
+            "estimate",
+            "submit",
+            "DAP-356",
+            "--complexity",
+            "3",
+            "--effort",
+            "2",
+            "--tokens",
+            "400k",
+            "--minutes",
+            "90",
+            "--confidence",
+            "medium",
+            "--note",
+            "two endpoints and a writer",
+        ]);
+        assert_eq!(tool, "estimate_submit");
+        assert_eq!(
+            args,
+            json!({"issue": "DAP-356", "complexity": 3, "effort": 2, "tokens": 400_000,
+                   "minutes": 90, "confidence": "medium", "note": "two endpoints and a writer"})
+        );
+        let (tool, args) = call(&[
+            "estimate",
+            "review",
+            "DAP-356",
+            "--cause",
+            "codebase",
+            "--reason",
+            "the export module had no tests",
+            "--lesson",
+            "count the tests to write",
+            "--effort",
+            "3",
+        ]);
+        assert_eq!(tool, "estimate_review");
+        assert_eq!(
+            args,
+            json!({"issue": "DAP-356", "cause": "codebase",
+                   "reason": "the export module had no tests",
+                   "lesson": "count the tests to write", "complexity": null, "effort": 3})
+        );
+        assert!(
+            T::try_parse_from([
+                "t", "estimate", "review", "DAP-1", "--cause", "scope", "--reason", "r",
+                "--lesson", "l", "--tokens", "5"
+            ])
+            .is_err(),
+            "a review takes no numbers"
+        );
         let (_, args) = call(&[
             "roadmap",
             "estimate",

@@ -251,8 +251,10 @@ fn agent_json(a: &AgentRow) -> Value {
 async fn overview(State(o): State<O>, h: HeaderMap) -> Api {
     guard!(o, h);
     let items = human::open_items(&o).await?;
+    // Work only: not the fleet's own sessions, nor a planner's estimate sessions.
     let tasks: Vec<TaskRow> = sqlx::query_as(
-        "select * from tasks where id <> all($1) and status <> 'done' order by updated_at desc limit 50",
+        "select * from tasks where id <> all($1) and status <> 'done'
+           and kind is distinct from 'estimate' order by updated_at desc limit 50",
     )
     .bind(crate::model::BUILTIN_TASKS)
     .fetch_all(&o.db)
@@ -268,6 +270,7 @@ async fn overview(State(o): State<O>, h: HeaderMap) -> Api {
                 count(t.id) filter (where t.running) as running,
                 count(t.id) as total
          from projects p left join tasks t on t.project = p.slug and t.id not in ('brain','secretary','retro')
+                                           and t.kind is distinct from 'estimate'
          group by p.slug, p.name, p.color order by p.slug",
     )
     .fetch_all(&o.db)
@@ -327,9 +330,11 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
     // until the next one.) A task counts as archived only while it is still done, so one worked
     // on again is never hidden. `limit` is a backstop: a fleet that somehow has hundreds of open
     // tasks should still render.
+    // A planner's estimate session is not work, and has no column of its own to be in.
     let rows: Vec<TaskRow> = sqlx::query_as(
         "select * from tasks
          where id <> all($1)
+           and kind is distinct from 'estimate'
            and (archived_at is null or status <> 'done')
            and (status not in ('done', 'stopped', 'failed')
                 or updated_at > now() - interval '24 hours')
@@ -467,6 +472,7 @@ async fn tasks(State(o): State<O>, h: HeaderMap, Query(q): Query<TaskQuery>) -> 
             agent: blank(q.agent),
             q: blank(q.q),
             builtin: q.builtin,
+            estimates: false,
             archived: q.archived,
             limit: q.limit.unwrap_or(100).clamp(1, 500),
             offset: q.offset.unwrap_or(0).max(0),
@@ -1305,8 +1311,10 @@ async fn project(State(o): State<O>, h: HeaderMap, Path(slug): Path<String>) -> 
     let nodes: Vec<NodeRow> = sqlx::query_as("select * from nodes order by name")
         .fetch_all(&o.db)
         .await?;
+    // Its work: not a planner's estimate sessions, which are the roadmap's business.
     let tasks: Vec<TaskRow> = sqlx::query_as(
-        "select * from tasks where project = $1 and id not in ('brain','secretary','retro') order by updated_at desc limit 100",
+        "select * from tasks where project = $1 and id not in ('brain','secretary','retro')
+           and kind is distinct from 'estimate' order by updated_at desc limit 100",
     )
     .bind(&slug)
     .fetch_all(&o.db)
@@ -1316,14 +1324,16 @@ async fn project(State(o): State<O>, h: HeaderMap, Path(slug): Path<String>) -> 
     // must agree with its count. Bounded all the same, as every list here is.
     let open_rows: Vec<TaskRow> = sqlx::query_as(
         "select * from tasks where project = $1 and status not in ('done','stopped','failed')
-           and id not in ('brain','secretary','retro') order by updated_at desc limit 200",
+           and id not in ('brain','secretary','retro') and kind is distinct from 'estimate'
+         order by updated_at desc limit 200",
     )
     .bind(&slug)
     .fetch_all(&o.db)
     .await?;
     let (sessions, open): (i64, i64) = sqlx::query_as(
         "select (select count(*) from runs where project = $1),
-                (select count(*) from tasks where project = $1 and status not in ('done','stopped','failed') and id not in ('brain','secretary','retro'))",
+                (select count(*) from tasks where project = $1 and status not in ('done','stopped','failed')
+                   and id not in ('brain','secretary','retro') and kind is distinct from 'estimate')",
     )
     .bind(&slug)
     .fetch_one(&o.db)
@@ -1985,7 +1995,8 @@ struct TicketQuery {
 }
 
 /// One ticket's estimates and what its work took: every estimate it was given, oldest first, the
-/// task the roadmap started (or adopted) for it, and that task's measured actuals.
+/// task the roadmap started (or adopted) for it, that task's measured actuals, and its planner's
+/// session and review of the estimate (see `planner`), when it had one.
 async fn roadmap_ticket(State(o): State<O>, h: HeaderMap, Query(q): Query<TicketQuery>) -> Api {
     guard!(o, h);
     let (project, key) = (q.project.trim(), q.key.trim().to_uppercase());
@@ -2002,6 +2013,8 @@ async fn roadmap_ticket(State(o): State<O>, h: HeaderMap, Query(q): Query<Ticket
         Some((id, ..)) => Some(crate::estimates::actuals(&o, id).await?.json()),
         None => None,
     };
+    // The planner's words are its own: shown as text, like every rationale.
+    let (session, review) = crate::planner::ticket_json(&o, project, &key).await?;
     Ok(Json(json!({
         "estimates": estimates.iter().map(|e| e.json()).collect::<Vec<_>>(),
         "task": task.map(|(id, key_no, status)| json!({
@@ -2009,6 +2022,8 @@ async fn roadmap_ticket(State(o): State<O>, h: HeaderMap, Query(q): Query<Ticket
             "status": status,
         })),
         "actual": actual,
+        "estimate_session": session,
+        "review": review,
     })))
 }
 

@@ -653,9 +653,11 @@ pub async fn catch_up_html(o: &Orchestrator, away: &Away) -> Result<String> {
         }
     }
     // New work, which away holds unless the owner asked or something urgent called for it: the
-    // tasks created meanwhile (work already running before away is not news).
+    // tasks created meanwhile (work already running before away is not news). A planner's
+    // estimate session is not work.
     let started: Vec<(String, String)> = sqlx::query_as(
-        "select id, title from tasks where created_at >= $1 and id <> all($2) order by created_at",
+        "select id, title from tasks where created_at >= $1 and id <> all($2)
+           and kind is distinct from 'estimate' order by created_at",
     )
     .bind(since)
     .bind(crate::model::BUILTIN_TASKS)

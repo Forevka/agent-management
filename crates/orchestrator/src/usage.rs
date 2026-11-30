@@ -287,7 +287,9 @@ async fn hit(
             tell_owner(o, html, Notify::Silent);
         }
     }
-    if let Some(task) = task.filter(|t| !crate::model::is_builtin_task(&t.id)) {
+    // Not a planner's estimate: a session cut off without an estimate is nudged or handed to the
+    // brain by the planner's own tick, never woken into a queue an older release would run.
+    if let Some(task) = task.filter(|t| !crate::model::is_builtin_task(&t.id) && !t.is_estimate()) {
         resume_later(o, task, until).await?;
     }
     Ok(())

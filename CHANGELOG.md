@@ -7,6 +7,38 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Planner sessions, off by default (`FLEET_PLANNER`).** When turned on, a new roadmap ticket
+  of a project that a node on this release runs is estimated by that project's planner (`<slug>
+  planner` on the Agents page) instead of by the orchestrator: a short read-only session per
+  ticket in the project's checkout, which reads the ticket and the code (Read, Grep and Glob,
+  only `fleet agent` in its shell, no secrets, no kit, no settings files) and submits
+  complexity, effort, a forecast and why. It has no Telegram topic and shows up nowhere but the
+  ticket's panel on the Roadmap page; the sprint card waits for it up to
+  `FLEET_PLANNER_WAIT_MINUTES`. Once the ticket's work is over, the same session is resumed with
+  what happened (the approved plan, the checklist, the summary, the merge request) and what the
+  orchestrator measured, and says why its estimate held or did not; the panel shows that beside
+  planned and used. Those reviews are kept in a memory bank of their own per project and go into
+  the next estimate. A ticket the planner cannot take (no node on this release, the daily cap, a
+  session that twice ends without an estimate) is estimated by the orchestrator as before.
+  Settings: `FLEET_PLANNER`, `FLEET_PLANNER_MODEL` (default `FLEET_MODEL`),
+  `FLEET_PLANNER_EFFORT` (medium), `FLEET_PLANNER_DAILY_CAP` (20),
+  `FLEET_PLANNER_WAIT_MINUTES` (90), `FLEET_PLANNER_REVIEW_GRACE_MINUTES` (60),
+  `FLEET_PLANNER_REVIEW_PIN_HOURS` (24). **Nodes need this release** for planner sessions (an
+  older node is never given one, and gets `fleet agent estimate submit`/`review` with the
+  update). Turn it on only after one real run has been checked (`deploy/README.md`, *Planner
+  sessions*). Migrations `0035` (`tasks.kind`, `estimate_sessions`) and `0036`
+  (`estimate_reviews`) add a nullable column and two tables, with no backfill. Stopping a
+  planner's session (on the web, `/stop`, a stuck run) ends it for good: the orchestrator
+  estimates the ticket and the planner does not review it. **Before rolling back past this
+  release with `FLEET_PLANNER=1`, set it to `0` and wait until no estimate task is running**
+  (`select id from tasks where kind = 'estimate' and running` returns nothing): the previous
+  release does not know a planner's session is sealed, and would report one that ends while it
+  runs as an ordinary task, in General, which the brain could then resume as a worker. Otherwise a rollback leaves the previous release nothing to run:
+  requests wait in `estimate_sessions` rather than as queued tasks, and between runs an estimate
+  task has no agent, so nothing can resume it as a worker.
+
+## v0.2.31 — 2026-11-30
+
 - **What a ticket's work actually took, beside its estimate.** The roadmap's ticket panel now
   holds a ticket's first estimate against what its task used: fresh tokens (cache reads
   apart), Claude's working time (the turns' own time, less what a turn spent waiting for your

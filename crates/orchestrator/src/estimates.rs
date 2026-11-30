@@ -13,8 +13,9 @@
 //! item, so the first one stays to be compared with what the work took, and a ticket keeps its
 //! estimate from sprint to sprint. Who gives one: the brain, the owner on the roadmap page, and
 //! the agent working on the ticket once its plan shows the size was wrong (`estimate_revise`, its
-//! own ticket only); `Source::Planner` is for the read-only planner sessions still to come (see
-//! `docs/plan.md`). Each is written with the roadmap's `usage` in one transaction, then audited.
+//! own ticket only); and a project's planner, a read-only session that reads the ticket and the
+//! code (`Source::Planner`, see `planner`). Each is written with the roadmap's `usage` in one
+//! transaction, then audited.
 
 use std::collections::HashMap;
 

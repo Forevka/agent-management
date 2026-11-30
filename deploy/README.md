@@ -586,6 +586,71 @@ Review* (also accepted: *Start Progress*, *Code Review*, *Review*, *Ready for
 Review*). When a workflow has neither, the task's topic says so and the ticket
 is left where it is.
 
+### Planner sessions (off by default)
+
+With `FLEET_PLANNER=1`, a new roadmap ticket of a project that a node on this
+release runs is estimated by that project's **planner** (`<slug> planner` on
+the Agents page) instead of by the orchestrator: one short session per ticket in
+the project's checkout, with Read, Grep and Glob and only `fleet agent` in its
+shell, in `dontAsk` mode, with no secrets, no kit MCP servers and no settings
+files. It is a task of its own (`<slug>-<KEY>.estimate`) with no Telegram topic,
+shown nowhere but the ticket's panel on the Roadmap page. Once the ticket's work
+is over, the same session is resumed to say why its estimate held or did not;
+the numbers are the orchestrator's. A ticket the planner cannot estimate (no
+free node within `FLEET_PLANNER_WAIT_MINUTES`, a session that ends twice
+without an estimate, the daily cap reached) goes to the orchestrator as before.
+
+```sh
+FLEET_PLANNER=1                          # off unless set
+FLEET_PLANNER_MODEL=sonnet               # default: FLEET_MODEL
+FLEET_PLANNER_EFFORT=medium              # empty: Claude's own default
+FLEET_PLANNER_DAILY_CAP=20               # tickets a day sent to planners
+FLEET_PLANNER_WAIT_MINUTES=90            # before the orchestrator estimates it
+FLEET_PLANNER_REVIEW_GRACE_MINUTES=60    # after the work is over
+FLEET_PLANNER_REVIEW_PIN_HOURS=24        # waiting for the session's node
+```
+
+Stopping a planner's session (its task page on the web, `/stop`, or a run that
+went silent) ends it for good: the orchestrator estimates the ticket, and the
+planner does not review it.
+
+Turn it on only after a real run on one ticket, and with every node on this
+release (an older node is never given a planner session, so a project only it
+runs stays with the orchestrator). Check in the planner task's transcript on the
+web, with the real `claude` CLI:
+
+- its init line: `dontAsk`, the tools `Read,Grep,Glob,Bash,Skill`, no setting
+  sources, only the `fleet` MCP server;
+- that Read, Grep and Glob work in the checkout, and that Read is refused
+  outside it, including through a symlink in the checkout that points out of it;
+- that a write, an edit or any shell command but `fleet agent` is refused, and
+  that a compound one (`fleet agent … && …`, `$(…)`) is refused too;
+- that `fleet agent estimate submit … --note - <<'EOF' … EOF` (a heredoc) is
+  accepted under `Bash(fleet agent:*)`;
+- whether the project's `.claude/skills`, `.claude/commands`, `.claude/agents`
+  and the kit's skills are loaded with `--setting-sources ""` (they should not
+  be);
+- whether the session loads the auto memory Claude keeps for the checkout
+  (`~/.claude/projects/<the checkout>/memory`, the owner's own notes for that
+  repository) under `--setting-sources ""` with no `--settings`. If it does and
+  that is unwanted, the node could give the planner a `--settings` file whose
+  `autoMemoryDirectory` is an empty folder of its own, as it does for workers;
+  whether `--settings` is honoured with no setting sources is untested;
+- how resuming a session that no longer exists fails (the fleet expects a
+  non-zero exit before any output, and then starts a fresh session);
+- that the estimate landed on the ticket.
+
+Until then, leave it off.
+
+**Rolling back.** Before rolling back past this release with `FLEET_PLANNER=1`,
+set it to `0`, restart, and wait until no estimate task is running
+(`select id from tasks where kind = 'estimate' and running` returns nothing).
+The previous release does not know a planner's session is sealed: one that ends
+under it would be reported in General as an ordinary task, and could then be
+resumed as one. Once none is running, a rollback leaves it nothing to run:
+requests wait in the database rather than as queued tasks, and between runs an
+estimate task has no agent.
+
 ## 7. Backups
 
 `deploy/scripts/backup.sh` dumps both databases and the roles, and archives
