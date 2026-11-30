@@ -635,6 +635,9 @@ pub struct Incoming {
     pub from_owner: bool,
     /// The conversation's attention setting, when the source reports it.
     pub attention: Option<Attention>,
+    /// An app or integration wrote it, not a person: a notification, counted apart from people
+    /// writing to the owner (see `capture`).
+    pub from_bot: bool,
 }
 
 impl Incoming {
@@ -679,6 +682,7 @@ impl std::convert::From<&FeedMessage> for Incoming {
             from_owner: m.from_owner,
             // Unknown when the source cannot tell: the stored setting then stays.
             attention: m.conversation_attention.map(Attention::from),
+            from_bot: m.from_bot,
         }
     }
 }
@@ -742,8 +746,8 @@ pub async fn ingest(o: &Arc<Orchestrator>, messages: &[Incoming]) -> Result<()> 
             _ => false,
         };
         let inserted = sqlx::query(
-            "insert into feed_messages (source, channel_id, msg_id, thread_id, author, text, ts, permalink, author_id, subject, mentions_owner, secretary, from_owner)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            "insert into feed_messages (source, channel_id, msg_id, thread_id, author, text, ts, permalink, author_id, subject, mentions_owner, secretary, from_owner, from_bot)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              on conflict (source, channel_id, msg_id) do update set
                  text = case when feed_messages.secretary = 'sent' then feed_messages.text else excluded.text end,
                  edited_text = case when feed_messages.secretary = 'sent' then excluded.text else feed_messages.edited_text end,
@@ -763,6 +767,7 @@ pub async fn ingest(o: &Arc<Orchestrator>, messages: &[Incoming]) -> Result<()> 
         .bind(m.mentions_owner)
         .bind((!triage && !m.from_owner).then_some("pending"))
         .bind(m.from_owner)
+        .bind(m.from_bot)
         .execute(&o.db)
         .await?;
         if let (true, Some(author)) = (owner_first, &m.author_id)

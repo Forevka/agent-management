@@ -485,7 +485,8 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
 
     // The capture check, per day, before anything else can clip it: a day on which plenty reached
     // the secretary and no todo was written is a failure that nothing else in this material
-    // shows (no error, no failed task), so it is spelled out (see `away`).
+    // shows (no error, no failed task), so it is spelled out (see `capture`), with what the
+    // record says about why, so the retrospective traces the cause instead of guessing at it.
     // Whole local days, so that each one is judged as the day it was: from the start of the
     // window's first day, through today so far. Both ends on the database's clock, which
     // stamped every row the check counts.
@@ -497,17 +498,33 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
         .bind(days.max(1) as i32)
         .fetch_one(&o.db)
         .await?;
-    let capture = crate::away::capture_days(o, from, to).await?;
-    let stalled: Vec<&crate::away::CaptureDay> = capture.iter().filter(|d| d.stalled()).collect();
+    let capture = crate::capture::capture_days(o, from, to).await?;
+    let stalled: Vec<&crate::capture::CaptureDay> =
+        capture.iter().filter(|d| d.stalled()).collect();
     if !stalled.is_empty() {
         s.push_str(
             "\n## ⚠️ Capture may have stopped\n\
-             (Messages kept reaching the secretary, many of them to the owner, and it wrote no \
-             todo. Not a quiet day: find out why.)\n",
+             (Messages kept reaching the secretary, many of them from people to the owner, and it \
+             wrote no todo. Not a quiet day: find out why. Direct messages from apps such as Jira \
+             are counted apart and do not count here.)\n",
         );
         for d in &stalled {
             s.push_str(&format!("- {}\n", d.line()));
         }
+        // Why, as far as the record shows: the latest few flagged days, each bounded.
+        for d in stalled.iter().rev().take(3) {
+            match crate::capture::trace(o, &d.day).await {
+                Ok(t) => s.push_str(&t),
+                Err(e) => tracing::warn!("tracing the capture of {} failed: {e:#}", d.day),
+            }
+        }
+        s.push_str(
+            "Look closer before you conclude: `fleet agent admin show capture <day>` (every message \
+             to the owner that day, what came of it, the secretary's decisions and reasons), \
+             `fleet agent admin show triage <day>` (its whole triage log) and `fleet agent admin \
+             show secretary` (the away setting and its changes, the active rules, the notes it was \
+             told, the open todos).\n",
+        );
     }
     if let Some(away) = crate::away::status_line(o).await {
         s.push_str(&format!(
@@ -767,8 +784,10 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
 /// How every digest ends: what else it may read.
 const DIGEST_TAIL: &str = "\nYou may look further with your read-only tools before deciding: \
      `fleet agent retro task <id>` for one task's own transcript, `fleet agent admin show \
-     status|projects|agents|nodes|habits`, `fleet agent feed read`, `fleet agent people`, \
-     and `fleet agent memory recall`/`reflect` for what the fleet has remembered.\n";
+     status|projects|agents|nodes|habits`, `fleet agent admin show capture|triage [YYYY-MM-DD]` \
+     and `admin show secretary` for how the secretary's capture went and why, `fleet agent feed \
+     read`, `fleet agent people`, and `fleet agent memory recall`/`reflect` for what the fleet \
+     has remembered.\n";
 
 /// The digest within [`DIGEST_LIMIT`]: the day's sections are clipped to what is left once the
 /// People section and the closing lines have their room, so those always arrive whole.

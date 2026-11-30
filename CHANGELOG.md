@@ -7,6 +7,35 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **When people's messages to you go unanswered, you hear of it the same day.** If three or more
+  messages from people to you (a direct or group message, or a mention) have waited two hours
+  with nothing come of them, the orchestrator posts one alert in the 📋 Inbox, with a sound
+  (silent while you are away). Nothing came of a message if no todo, escalation or reply draft
+  came out of it and you haven't answered in that conversation or thread. The alert names
+  who wrote and how many each, says how many never reached the secretary, and shows the
+  secretary's reason where it set one aside. Reply to the alert and the secretary takes those
+  messages up. It goes out at most once a day, not before 07:00 your time, and never twice for
+  the same messages. `/status` lists the same people meanwhile.
+- **Apps are counted apart from people.** A direct message from an app (Jira, GitLab, Sentry, a
+  webhook, Slackbot, a Google Chat bot) is a notification, not someone writing to you. The
+  capture check now reads "27 to the owner personally (+25 from apps)", apps' messages no longer
+  count toward flagging a day, and the alert names people only. Migration `0038` adds
+  `feed_messages.from_bot` (nullable: messages stored before it count as people, as they always
+  did) and an index on `feed_messages.created_at` for messages meant for the secretary.
+- **The retrospective can see why capture stopped.** On a flagged day its digest now traces the
+  cause:
+  - whether away was on that day;
+  - the secretary's decisions by kind, the active rules and the notes it was told;
+  - each message from people that nothing came of, with the secretary's decision and reason, or
+    "never reached the secretary".
+
+  It (and the brain) can look closer with three new read-only views:
+  - `admin show capture [day]`: every message to you that day, with what came of it;
+  - `admin show triage [day]`: the day's triage log;
+  - `admin show secretary`: away and its changes, active rules, notes, open todo titles.
+
+## v0.2.33 — 2026-11-30
+
 - **Every ticket on the roadmap gets an estimate, and you can ask for one.** A ticket on the
   roadmap with no estimate of its own is asked about within five minutes, including tickets
   that only had a share of a window guessed for them before estimates were kept (so the ones

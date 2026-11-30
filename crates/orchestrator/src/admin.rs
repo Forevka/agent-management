@@ -3072,8 +3072,14 @@ pub async fn read(o: &Orchestrator, what: &str, target: Option<&str>) -> Result<
             )
         }
         "habits" => crate::habits::json(o, true).await?,
+        // How the secretary's capture went, so a quiet day can be traced to its cause (see
+        // `capture`): one day's messages to the owner with what came of each, its triage log, and
+        // what the secretary works under now.
+        "capture" => crate::capture::read_capture(o, target).await?,
+        "triage" => crate::capture::read_triage(o, target).await?,
+        "secretary" => crate::capture::read_secretary(o).await?,
         other => bail!(
-            "unknown read {other:?}; use projects, project <slug>, agents [project], bots, nodes, node <id|name>, secrets, secret <folder>, status, items or habits"
+            "unknown read {other:?}; use projects, project <slug>, agents [project], bots, nodes, node <id|name>, secrets, secret <folder>, status, items, habits, capture [YYYY-MM-DD], triage [YYYY-MM-DD] or secretary"
         ),
     };
     Ok(serde_json::to_string_pretty(&v)?)
@@ -3309,6 +3315,11 @@ async fn status_json(o: &Orchestrator) -> Result<Value> {
         "tasks": {"active": active, "queued": queued},
         "waiting_on_owner": open,
         "free_bots": free_bots,
+        // People who wrote to the owner and nothing came of it (see `capture`), as `/status`
+        // shows it; a status that fails to tell it still tells the rest.
+        "unanswered_to_owner": crate::capture::status_json(o)
+            .await
+            .unwrap_or_else(|e| json!({"error": format!("{e:#}")})),
     }))
 }
 

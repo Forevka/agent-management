@@ -58,6 +58,10 @@ const USER_CACHE_CAP: usize = 2000;
 /// one poll into hundreds of requests; names not looked up now are looked up next time.
 const MAX_USER_LOOKUPS_PER_POLL: usize = 50;
 
+/// Slackbot's user id, the same in every workspace. It writes like a person (no bot id or bot
+/// profile) but is an app: reminders and Slack's own notices.
+const SLACKBOT: &str = "USLACKBOT";
+
 /// Subtypes worth mirroring. Everything else (joins, leaves, topic changes, bot installs, pins,
 /// deletions...) is channel housekeeping, skipped but still counted as seen.
 const KEPT_SUBTYPES: &[&str] = &[
@@ -727,6 +731,15 @@ fn shape_message(
     });
     let from_owner = s.owner.is_some() && m.user.as_deref() == s.owner;
     let mentions_owner = !from_owner && s.owner.is_some_and(|o| mrkdwn::mentions_user(raw_text, o));
+    // An app's message: a legacy integration or webhook (`bot_message`, or a bot id and no
+    // user), an app with a bot user of its own (Jira Cloud, GitLab), which carries that bot's
+    // profile beside its user id, or Slackbot itself (reminders, notices), which carries
+    // neither. A person's message sent through an app keeps the person's user id and no bot
+    // profile, so it stays theirs.
+    let from_bot = m.subtype.as_deref() == Some("bot_message")
+        || m.bot_profile.is_some()
+        || (m.user.is_none() && m.bot_id.is_some())
+        || m.user.as_deref() == Some(SLACKBOT);
     Some(FeedMessage {
         source: KIND.to_owned(),
         conversation_name: s.channel_name,
@@ -744,6 +757,7 @@ fn shape_message(
         mentions_owner,
         from_owner,
         conversation_attention: None,
+        from_bot,
     })
 }
 

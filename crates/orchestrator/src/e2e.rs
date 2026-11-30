@@ -11287,7 +11287,7 @@ async fn away_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         .fetch_one(db)
         .await
         .unwrap();
-    let days = crate::away::capture_days(
+    let days = crate::capture::capture_days(
         o,
         now - chrono::Duration::hours(1),
         now + chrono::Duration::seconds(1),
@@ -11296,6 +11296,504 @@ async fn away_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     .unwrap();
     assert!(days.iter().any(|d| d.personal >= 2 && d.todos >= 1));
     assert!(days.iter().all(|d| !d.stalled()), "{days:?}");
+}
+
+/// The capture check the same day (see `capture`): people who wrote to the owner and nothing came
+/// of it set off one alert in the Inbox, with a sound, naming them; a direct message from an app,
+/// one the owner answered themselves and one that became a todo do not. `/status` lists them,
+/// and the retrospective (and the brain) can read why: each message with the secretary's decision
+/// and reason, its triage log, and what it works under.
+async fn capture_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    use crate::{
+        capture,
+        model::{RETRO_AGENT, RETRO_TASK, SECRETARY_AGENT, SECRETARY_TASK},
+    };
+    use fleet_feeds::{ConversationKind as Kind, FeedEvent};
+
+    // 1. The SQL twin of a message ref is the Rust one, odd characters included.
+    let sql_ref: String = sqlx::query_scalar(&format!(
+        "select {} from (select $1::text as source, $2::text as channel_id, $3::text as msg_id) m",
+        capture::REF_SQL
+    ))
+    .bind("mem:chat%")
+    .bind("C:1%3A")
+    .bind("1700000000.000100")
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        sql_ref,
+        crate::feeds::msg_ref("mem:chat%", "C:1%3A", "1700000000.000100")
+    );
+
+    // 2. The day that prompted this, in small: Victoria asks twice in a direct message, Ann
+    //    mentions the owner in a channel, Bob asks and the owner answers him, Carl's request
+    //    becomes a todo, and Jira's app sends a notification. Through the real ingest path.
+    let mut mention = incoming(
+        "C-cap",
+        "cap-team",
+        Kind::Channel,
+        "cap-a1",
+        "Ann",
+        "@owner is the deploy ok?",
+    );
+    mention.mentions_owner = true;
+    let mut jira = incoming(
+        "D-cap-jira",
+        "Jira Cloud",
+        Kind::Direct,
+        "cap-j1",
+        "Jira Cloud",
+        "Andriy commented on DAP-395",
+    );
+    jira.from_bot = true;
+    let mut answer = incoming(
+        "D-cap-bob",
+        "Bob",
+        Kind::Direct,
+        "cap-b2",
+        "Owner",
+        "sent it",
+    );
+    answer.from_owner = true;
+    answer.ts_unix += 60.0;
+    deliver_feed(
+        o,
+        [
+            incoming(
+                "D-cap-vic",
+                "Victoria",
+                Kind::Direct,
+                "cap-v1",
+                "Victoria",
+                "hi, please log the rest of your hours",
+            ),
+            incoming(
+                "D-cap-vic",
+                "Victoria",
+                Kind::Direct,
+                "cap-v2",
+                "Victoria",
+                "the timesheet closes today",
+            ),
+            mention,
+            incoming(
+                "D-cap-bob",
+                "Bob",
+                Kind::Direct,
+                "cap-b1",
+                "Bob",
+                "can you send me the report?",
+            ),
+            incoming(
+                "D-cap-carl",
+                "Carl",
+                Kind::Direct,
+                "cap-c1",
+                "Carl",
+                "please look at my MR",
+            ),
+            jira,
+            answer,
+        ]
+        .into_iter()
+        .map(FeedEvent::Message)
+        .collect(),
+    )
+    .await;
+    let stored: Vec<(String, Option<bool>)> = sqlx::query_as(
+        "select msg_id, from_bot from feed_messages where msg_id in ('cap-j1', 'cap-v1') order by msg_id",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        [
+            ("cap-j1".to_string(), Some(true)),
+            ("cap-v1".to_string(), Some(false))
+        ],
+        "an app's message is stored as one"
+    );
+    // All of them reached the secretary in a batch (the batch itself is the secretary flow's
+    // business); then Dana writes, and her message waits for the next one.
+    sqlx::query(
+        "update feed_messages set secretary = 'sent' where msg_id like 'cap-%' and secretary = 'pending'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    deliver_feed(
+        o,
+        vec![FeedEvent::Message(incoming(
+            "D-cap-dana",
+            "Dana",
+            Kind::Direct,
+            "cap-d1",
+            "Dana",
+            "are we still on for Friday?",
+        ))],
+    )
+    .await;
+    // The secretary sets Victoria's first message, Ann's and Jira's aside, under a note it
+    // misread, writes a todo for Carl's, and decides nothing about the rest.
+    let r = |conv: &str, id: &str| crate::feeds::msg_ref("memchat", conv, id);
+    crate::secretary::tool(
+        o,
+        "triage",
+        &json!({
+            "decision": "ignore",
+            "refs": [r("D-cap-vic", "cap-v1"), r("C-cap", "cap-a1"), r("D-cap-jira", "cap-j1")],
+            "why": "the owner is away: only urgent things",
+        }),
+    )
+    .await
+    .unwrap();
+    crate::secretary::tool(
+        o,
+        "todo_add",
+        &json!({"title": "Look at Carl's MR", "refs": [r("D-cap-carl", "cap-c1")]}),
+    )
+    .await
+    .unwrap();
+
+    // 3. Nothing has waited two hours yet: no alert, nothing on /status.
+    assert!(
+        capture::unanswered(o, capture::ALERT_AFTER_SECS)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!capture::alert(o).await.unwrap());
+    assert!(capture::status_line(o).await.unwrap().is_none());
+
+    // 4. Three hours on, four messages from people have come to nothing: Victoria's two (one set
+    //    aside, one never decided), Ann's mention and Dana's, which never reached the secretary.
+    //    Bob was answered by the owner, Carl's became a todo, and Jira is an app.
+    sqlx::query(
+        "update feed_messages set created_at = now() - interval '3 hours' where msg_id like 'cap-%'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let waiting = capture::unanswered(o, capture::ALERT_AFTER_SECS)
+        .await
+        .unwrap();
+    let who: Vec<(&str, bool, Option<&str>)> = waiting
+        .iter()
+        .map(|u| (u.sender.as_str(), u.handed, u.decision.as_deref()))
+        .collect();
+    assert_eq!(
+        who,
+        [
+            ("Victoria", true, Some("ignore")),
+            ("Victoria", true, None),
+            ("Ann", true, Some("ignore")),
+            ("Dana", false, None),
+        ]
+    );
+
+    // 5. One alert, in the Inbox, with a sound, naming the people and none of the rest.
+    assert!(capture::alert(o).await.unwrap());
+    let (topic, html, notify) =
+        last_sent(chat, "have waited over 2 h").expect("the same-day alert is posted");
+    assert_eq!(topic, Some(crate::topics::inbox(o).await.unwrap()));
+    assert_eq!(notify, Notify::Sound);
+    assert!(
+        html.contains("4 message(s) to you from people")
+            && html.contains("Victoria (2)")
+            && html.contains("Ann (1)")
+            && html.contains("Dana (1)"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("Jira") && !html.contains("Bob") && !html.contains("Carl"),
+        "{html}"
+    );
+    assert!(
+        html.contains("1 of them never reached the secretary"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Victoria: ignore (“the owner is away: only urgent things”)"),
+        "the secretary's reason is shown: {html}"
+    );
+    // The owner can reply to it, and the secretary gets those messages as context.
+    let cited: i64 = sqlx::query_scalar("select count(*) from inbox_refs where $1 = any(refs)")
+        .bind(r("D-cap-vic", "cap-v2"))
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(cited, 1);
+    let audited: i64 =
+        sqlx::query_scalar("select count(*) from audit_log where action = 'capture.alert'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(audited, 1);
+    // Once a day, and never twice about the same messages.
+    assert!(!capture::alert(o).await.unwrap(), "once a day");
+    let mut last = o.kv_get("capture_alert").await.unwrap().unwrap();
+    last["day"] = json!("2000-01-01");
+    o.kv_set("capture_alert", last).await.unwrap();
+    assert!(
+        !capture::alert(o).await.unwrap(),
+        "the same messages are not alerted on again the next day"
+    );
+
+    // 6. /status and the brain's status say the same.
+    owner_command(o, 9801, "/status").await.unwrap();
+    let (_, status, _) = last_sent(chat, "<b>Nodes</b>").expect("/status answers");
+    assert!(
+        status.contains("📭 4 message(s) to you from people") && status.contains("Victoria (2)"),
+        "{status}"
+    );
+    let st: Value =
+        serde_json::from_str(&crate::admin::read(o, "status", None).await.unwrap()).unwrap();
+    assert_eq!(st["unanswered_to_owner"]["messages"], 4, "{st}");
+    assert_eq!(
+        st["unanswered_to_owner"]["never_reached_the_secretary"], 1,
+        "{st}"
+    );
+
+    // 7. Why: the retrospective reads the day, message by message, through its own tool gate.
+    let day: String = sqlx::query_scalar(
+        "select to_char((now() - interval '3 hours') at time zone $1, 'YYYY-MM-DD')",
+    )
+    .bind(&o.cfg.secretary.timezone)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let read = call_as(
+        o,
+        RETRO_AGENT,
+        RETRO_TASK,
+        "admin_read",
+        json!({"what": "capture", "target": day}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(read.ok, "{}", read.result);
+    let v: Value = serde_json::from_str(&read.result).unwrap();
+    let to_owner = v["to_owner"].as_array().unwrap();
+    let by = |conv: &str, id: &str| {
+        to_owner
+            .iter()
+            .find(|m| m["ref"] == json!(r(conv, id)))
+            .unwrap_or_else(|| panic!("{id} is listed: {v}"))
+    };
+    let vic = by("D-cap-vic", "cap-v1");
+    assert_eq!(vic["outcome"], Value::Null, "{vic}");
+    assert_eq!(vic["triage"][0]["decision"], "ignore", "{vic}");
+    assert_eq!(
+        vic["triage"][0]["reason"], "the owner is away: only urgent things",
+        "{vic}"
+    );
+    assert!(
+        by("D-cap-carl", "cap-c1")["outcome"]
+            .as_str()
+            .unwrap()
+            .starts_with("todo T-")
+    );
+    assert_eq!(by("D-cap-bob", "cap-b1")["outcome"], "the owner answered");
+    assert_eq!(by("D-cap-jira", "cap-j1")["app"], true);
+    assert_eq!(by("D-cap-dana", "cap-d1")["reached_the_secretary"], false);
+    assert!(
+        v["check"]["to_owner_from_apps"].as_i64().unwrap() >= 1,
+        "{v}"
+    );
+    assert!(
+        v["check"]["line"].as_str().unwrap().contains("from apps"),
+        "{v}"
+    );
+    assert!(
+        v["away"]["changes"].as_array().is_some(),
+        "the away setting through the day: {v}"
+    );
+    // Its triage log, and what it works under: the away changes the away flow made, the notes
+    // it was told about them, the open todos, who waits now.
+    let today: String = sqlx::query_scalar("select to_char(now() at time zone $1, 'YYYY-MM-DD')")
+        .bind(&o.cfg.secretary.timezone)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let triage: Value =
+        serde_json::from_str(&crate::admin::read(o, "triage", Some(&today)).await.unwrap())
+            .unwrap();
+    assert!(
+        triage["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["reason"] == "the owner is away: only urgent things"),
+        "{triage}"
+    );
+    let sec: Value =
+        serde_json::from_str(&crate::admin::read(o, "secretary", None).await.unwrap()).unwrap();
+    assert!(
+        sec["open_todo_titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["title"] == "Look at Carl's MR"),
+        "{sec}"
+    );
+    assert!(
+        sec["away"]["changes_in_14_days"].as_array().unwrap().len() >= 2,
+        "the away flow set it and ended it: {sec}"
+    );
+    assert!(
+        sec["notes_in_14_days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[The owner is away")),
+        "the secretary was told the owner went away: {sec}"
+    );
+    assert_eq!(sec["unanswered_now"]["messages"], 4, "{sec}");
+    // The digest's trace of a flagged day says the same, quoting what is untrusted.
+    let trace = capture::trace(o, &day).await.unwrap();
+    assert!(
+        trace.contains("\"Victoria\" (direct")
+            && trace.contains("triaged ignore: \"the owner is away: only urgent things\"")
+            && trace.contains("\"Dana\" (direct")
+            && trace.contains("never reached the secretary"),
+        "{trace}"
+    );
+    assert!(
+        !trace.contains("Jira") && !trace.contains("\"Bob\"") && !trace.contains("\"Carl\""),
+        "{trace}"
+    );
+    // The secretary, whose capture this is, reads none of it.
+    assert!(
+        call_as(
+            o,
+            SECRETARY_AGENT,
+            SECRETARY_TASK,
+            "admin_read",
+            json!({"what": "secretary"}),
+        )
+        .await
+        .is_err()
+    );
+
+    // 8. A later day: the next alert names only the new messages and counts the ones from
+    //    before that still wait. An escalation counts as something coming of a message, a note
+    //    for the digest does not; a muted group's chatter that does not mention the owner is no
+    //    one writing to them; and a message stored before apps were told apart (`from_bot`
+    //    unknown) is a person's.
+    let mut muted = incoming(
+        "G-cap-lunch",
+        "lunch",
+        Kind::Group,
+        "cap-h1",
+        "Hal",
+        "who wants pizza?",
+    );
+    muted.conversation_attention = Some(fleet_feeds::Attention::Muted);
+    deliver_feed(
+        o,
+        [
+            incoming(
+                "D-cap-eli",
+                "Eli",
+                Kind::Direct,
+                "cap-e1",
+                "Eli",
+                "the site is down",
+            ),
+            incoming(
+                "D-cap-fay",
+                "Fay",
+                Kind::Direct,
+                "cap-f1",
+                "Fay",
+                "can we move our 1:1?",
+            ),
+            incoming(
+                "D-cap-gus",
+                "Gus",
+                Kind::Direct,
+                "cap-g1",
+                "Gus",
+                "please approve my leave",
+            ),
+            muted,
+        ]
+        .into_iter()
+        .map(FeedEvent::Message)
+        .collect(),
+    )
+    .await;
+    sqlx::query(
+        "insert into feed_messages (source, channel_id, msg_id, author, author_id, text, ts, mentions_owner, secretary)
+         values ('memchat', 'C-cap', 'cap-i1', 'Ivy', 'u-Ivy', '@owner the invoice is overdue', 1763000000, true, 'sent')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update feed_messages set secretary = 'sent' where msg_id like 'cap-%' and secretary = 'pending' and msg_id <> 'cap-d1'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    crate::secretary::tool(
+        o,
+        "escalate",
+        &json!({"summary": "Eli says the site is down", "refs": [r("D-cap-eli", "cap-e1")]}),
+    )
+    .await
+    .unwrap();
+    crate::secretary::tool(
+        o,
+        "triage",
+        &json!({"decision": "note", "refs": [r("D-cap-fay", "cap-f1")], "why": "for the digest"}),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "update feed_messages set created_at = now() - interval '3 hours'
+          where msg_id in ('cap-e1', 'cap-f1', 'cap-g1', 'cap-h1', 'cap-i1')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let ivy: Option<bool> =
+        sqlx::query_scalar("select from_bot from feed_messages where msg_id = 'cap-i1'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(ivy, None, "stored before apps were told apart");
+    assert!(capture::alert(o).await.unwrap(), "new messages, a new day");
+    let (_, html, notify) = last_sent(chat, "have waited over 2 h").unwrap();
+    assert_eq!(notify, Notify::Sound);
+    assert!(
+        html.contains("3 message(s) to you from people")
+            && html.contains("Fay (1)")
+            && html.contains("Gus (1)")
+            && html.contains("Ivy (1)")
+            && html.contains("4 more from before are still waiting"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Fay: note (“for the digest”)"),
+        "a note is no answer: {html}"
+    );
+    assert!(
+        !html.contains("Victoria") && !html.contains("Eli") && !html.contains("Hal"),
+        "{html}"
+    );
+    let alerts: i64 =
+        sqlx::query_scalar("select count(*) from audit_log where action = 'capture.alert'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(alerts, 2);
 }
 
 /// The end-to-end test, on a thread with a stack big enough to hold it.
@@ -13064,6 +13562,10 @@ async fn lifecycle() {
 
     // 27b. Away: pings silent, new work held, todos still captured, and a catch-up on return.
     Box::pin(away_flow(&o, &db, &chat)).await;
+
+    // 27c. The capture check the same day: people left unanswered for two hours set off one
+    //      alert that names them (never apps), /status lists them, and the retrospective reads why.
+    Box::pin(capture_flow(&o, &db, &chat)).await;
 
     // 28. Attachments, search and the nightly archive. Last: the archive puts away every done
     //     task, which no earlier flow expects.

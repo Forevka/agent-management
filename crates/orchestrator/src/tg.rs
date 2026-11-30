@@ -920,6 +920,13 @@ async fn status(o: &Orchestrator) -> Result<String> {
             esc(&away)
         ));
     }
+    // Then who has written to the owner with nothing come of it (see `capture`): a status that
+    // fails to tell it still shows the rest.
+    match crate::capture::status_line(o).await {
+        Ok(Some(line)) => s.push_str(&format!("📭 {}\n\n", esc(&line))),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("the capture line of /status failed: {e:#}"),
+    }
     s.push_str("<b>Nodes</b>\n");
     for n in &nodes {
         let disk = match (

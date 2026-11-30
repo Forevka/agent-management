@@ -19,10 +19,11 @@
 //!   catch-up: the todos written meanwhile, by project and sender, what urgent was acted on,
 //!   and what waits.
 //!
-//! The capture check ([`capture_days`]) is the other half of the lesson: a day on which the
-//! secretary read plenty addressed to the owner and wrote no todo is flagged, in the
-//! retrospective's digest, in the Inbox the next morning and in the catch-up, so a silent stop in
-//! capture is seen within a day instead of after five.
+//! The capture check (`capture`) is the other half of the lesson: messages from people to the
+//! owner that nothing came of set off an alert the same day, and a day on which the secretary read
+//! plenty addressed to the owner and wrote no todo is flagged in the retrospective's digest, in
+//! the Inbox the next morning and in the catch-up, so a silent stop in capture is seen within
+//! hours instead of after five days.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -54,12 +55,6 @@ pub const URGENT_PER_DAY: i64 = 5;
 /// The longest away the owner can set in one go (a year). A typo of a duration should not
 /// silence the fleet for a century.
 const MAX_AWAY_DAYS: i64 = 366;
-
-/// A day is flagged by the capture check when the secretary wrote no todo while at least this
-/// many messages to the owner personally reached it...
-pub const CAPTURE_PERSONAL: i64 = 5;
-/// ...or at least this many messages in all.
-pub const CAPTURE_MESSAGES: i64 = 100;
 
 /// The owner's away setting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -706,7 +701,7 @@ pub async fn catch_up_html(o: &Orchestrator, away: &Away) -> Result<String> {
         lines.push(format!("⏳ <b>{waiting}</b> item(s) wait on you (/queue)."));
     }
     lines.push(format!("📨 The secretary read {messages} message(s)."));
-    for day in capture_days(o, since, now).await? {
+    for day in crate::capture::capture_days(o, since, now).await? {
         if day.stalled() {
             lines.push(format!("⚠️ {}", esc(&day.warning())));
         }
@@ -731,126 +726,6 @@ fn fit(lines: &[String], max: usize) -> String {
         out.push_str(line);
     }
     out
-}
-
-// ---------------------------------------------------------------- the capture check
-
-/// One day of the secretary's work, in the owner's time zone.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CaptureDay {
-    pub day: String,
-    /// Messages handed to the secretary.
-    pub messages: i64,
-    /// Of them, to the owner personally (direct, a small group, a mention).
-    pub personal: i64,
-    /// Todos the secretary wrote.
-    pub todos: i64,
-}
-
-impl CaptureDay {
-    /// Whether capture looks stopped: plenty arrived and nothing was written down.
-    pub fn stalled(&self) -> bool {
-        self.todos == 0 && (self.personal >= CAPTURE_PERSONAL || self.messages >= CAPTURE_MESSAGES)
-    }
-
-    pub fn line(&self) -> String {
-        format!(
-            "{}: {} message(s), {} to the owner personally, {} new todo(s){}",
-            self.day,
-            self.messages,
-            self.personal,
-            self.todos,
-            if self.stalled() {
-                " ⚠️ capture may have stopped"
-            } else {
-                ""
-            }
-        )
-    }
-
-    pub fn warning(&self) -> String {
-        format!(
-            "Capture check: on {} the secretary read {} message(s), {} of them to you \
-             personally, and wrote no todo. If that is not right, tell it in the Inbox.",
-            self.day, self.messages, self.personal
-        )
-    }
-}
-
-/// The secretary's days from `from` to `to` (every local day the window touches; a window that
-/// ends at midnight does not touch the day that starts there), oldest first.
-pub async fn capture_days(
-    o: &Orchestrator,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<Vec<CaptureDay>> {
-    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(&format!(
-        "with d as (
-            select generate_series(($1 at time zone $3)::date, (($2 - interval '1 microsecond') at time zone $3)::date, interval '1 day')::date as day
-         ),
-         b as (
-            select (at at time zone $3)::date as day, sum(messages)::int8 as n
-              from secretary_batches where at >= $1 and at < $2 group by 1
-         ),
-         p as (
-            select (m.created_at at time zone $3)::date as day, count(*) as n
-              from feed_messages m
-              left join feed_conversations v on v.source = m.source and v.conversation_id = m.channel_id
-             where m.secretary = 'sent' and m.created_at >= $1 and m.created_at < $2 and {}
-             group by 1
-         ),
-         t as (
-            select (created_at at time zone $3)::date as day, count(*) as n
-              from todos where created_by = 'secretary' and created_at >= $1 and created_at < $2 group by 1
-         )
-         select to_char(d.day, 'YYYY-MM-DD'), coalesce(b.n, 0)::int8, coalesce(p.n, 0)::int8, coalesce(t.n, 0)::int8
-           from d left join b using (day) left join p using (day) left join t using (day)
-          order by d.day",
-        crate::secretary::PERSONAL_SQL
-    ))
-    .bind(from)
-    .bind(to)
-    .bind(&o.cfg.secretary.timezone)
-    .fetch_all(&o.db)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(day, messages, personal, todos)| CaptureDay {
-            day,
-            messages,
-            personal,
-            todos,
-        })
-        .collect())
-}
-
-/// Yesterday's capture check, in the owner's zone, posted silently in the Inbox when it is
-/// flagged: the orchestrator says it itself rather than trusting the secretary (whose capture is
-/// what is in question) to mention it in its digest.
-pub async fn warn_capture(o: &Arc<Orchestrator>) -> Result<()> {
-    let (from, to): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
-        "select ((now() at time zone $1)::date - 1)::timestamp at time zone $1,
-                (now() at time zone $1)::date::timestamp at time zone $1",
-    )
-    .bind(&o.cfg.secretary.timezone)
-    .fetch_one(&o.db)
-    .await?;
-    for day in capture_days(o, from, to).await? {
-        if day.stalled() {
-            let topic = crate::topics::inbox(o).await?;
-            o.chat
-                .send(
-                    From::Orchestrator,
-                    Some(topic),
-                    &format!("⚠️ {}", esc(&day.warning())),
-                    vec![],
-                    None,
-                    Notify::Silent,
-                )
-                .await?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -958,25 +833,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fake.notify_of("four"), Some(Notify::Sound));
-    }
-
-    #[test]
-    fn the_capture_check() {
-        let day = |messages, personal, todos| CaptureDay {
-            day: "2026-11-24".into(),
-            messages,
-            personal,
-            todos,
-        };
-        // The day that started this: plenty to the owner, nothing written down.
-        assert!(day(240, 30, 0).stalled());
-        assert!(day(120, 0, 0).stalled());
-        assert!(day(40, 5, 0).stalled());
-        // A quiet day is a quiet day, and any todo at all means capture is working.
-        assert!(!day(30, 2, 0).stalled());
-        assert!(!day(240, 30, 1).stalled());
-        assert!(day(240, 30, 0).line().contains("capture may have stopped"));
-        assert!(!day(3, 0, 0).line().contains("capture"));
     }
 
     #[test]
