@@ -380,7 +380,9 @@ pub(crate) fn parse_hhmm(s: &str) -> Result<(i32, i32)> {
 /// orchestrator's housekeeping loop.
 pub async fn run_due(o: &Arc<Orchestrator>) -> Result<()> {
     // A workflow acts on its own; while the owner is away it waits (see `away`). Its last run
-    // is left alone, so one that fell due meanwhile ticks once when they are back.
+    // is left alone and `due` decides on return as after any pause: an `every:` workflow that
+    // fell due ticks once; a daily one whose time passed today ticks once, and a weekly one whose
+    // day passed meanwhile comes at its next time.
     if o.away.is_away() {
         return Ok(());
     }

@@ -956,8 +956,10 @@ fn reply_permission(o: &Orchestrator, row: &HumanItemRow, decision: Value) -> Re
 /// Re-pings blocking items nobody answered.
 pub async fn remind(o: &Orchestrator) -> Result<()> {
     // A reminder is a call for the owner, and the owner is away: the items wait, are counted in
-    // the catch-up, and are reminded of as usual once they are back (see `away`).
-    if o.away.is_away() {
+    // the catch-up, and are reminded of as usual once they are back (see `away`). An away whose
+    // end has passed but that is not cleared yet counts too: clearing it restarts every item's
+    // reminder, and reminding first would ring for all of them at once.
+    if o.away.get().is_some() {
         return Ok(());
     }
     let due: Vec<HumanItemRow> = sqlx::query_as(

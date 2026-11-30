@@ -2777,10 +2777,11 @@ async fn snapshot(o: &Orchestrator, action: &AdminAction) -> Result<Value> {
                     .await?;
             json!(row)
         }
-        // Approved against whether the owner was away (and since when) when it was proposed.
-        A::AwaySet { .. } | A::AwayClear {} => {
-            json!(o.away.get().map(|a| a.since))
-        }
+        // Approved against whether the owner was away, since when, and until when, when it was
+        // proposed: an extension keeps `since`, so only `until` shows that the end moved since.
+        A::AwaySet { .. } => json!(o.away.get().map(|a| (a.since, a.until))),
+        // Clearing does not depend on the end.
+        A::AwayClear {} => json!(o.away.get().map(|a| a.since)),
     })
 }
 

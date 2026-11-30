@@ -9809,6 +9809,10 @@ async fn away_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         assert!(catch_up.contains(part), "{part} missing from: {catch_up}");
     }
     assert!(o.kv_get(crate::away::KEY).await.unwrap().is_none());
+    assert!(
+        o.kv_get("owner_away_catch_up").await.unwrap().is_none(),
+        "a catch-up that went out is not left to be posted again"
+    );
     // Back means pings sound again.
     o.chat
         .send(

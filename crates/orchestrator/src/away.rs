@@ -43,6 +43,10 @@ use crate::{
 /// Where the setting is kept (`kv`): present while the owner is away.
 pub const KEY: &str = "owner_away";
 
+/// An away that has ended and whose catch-up has not been posted yet (`kv`), so a failed post is
+/// tried again rather than lost.
+const PENDING_KEY: &str = "owner_away_catch_up";
+
 /// How many urgent escalations may sound on the owner's phone per day while they are away. Past
 /// that the secretary writes a todo, which the owner reads on return.
 pub const URGENT_PER_DAY: i64 = 5;
@@ -262,8 +266,12 @@ pub fn parse_until(arg: &str) -> Result<Until> {
 /// When away ends, as a time; checked to be in the future and within [`MAX_AWAY_DAYS`]. A day
 /// ends at 23:59 in the owner's time zone (so it reads as the day they typed everywhere it is
 /// shown), which Postgres works out, as everywhere else.
+///
+/// The end is measured on the process's clock, because that is the clock that later decides
+/// whether away still holds ([`Away::active`], on every message sent); the database's clock is
+/// for what is compared with database rows (`since`, the windows), see [`db_now`].
 pub async fn resolve(o: &Orchestrator, until: &Until) -> Result<Option<DateTime<Utc>>> {
-    let now = db_now(o).await?;
+    let now = Utc::now();
     let at = match until {
         Until::Open => return Ok(None),
         Until::At(at) => *at,
@@ -406,10 +414,12 @@ pub async fn clear(o: &Arc<Orchestrator>, by: &str) -> Result<String> {
     end(o, away, by).await
 }
 
-/// Housekeeping: ends an away whose end date has passed. Decided under the same lock as `set`,
-/// so an away the owner has just set again is never the one ended here.
+/// Housekeeping: ends an away whose end date has passed, and posts a catch-up that could not be
+/// posted before. Decided under the same lock as `set`, so an away the owner has just set again
+/// is never the one ended here.
 pub async fn expire_if_due(o: &Arc<Orchestrator>) -> Result<()> {
-    if o.away.get().is_none() {
+    let pending = o.kv_get(PENDING_KEY).await?.filter(|v| !v.is_null());
+    if o.away.get().is_none() && pending.is_none() {
         return Ok(());
     }
     let lock = o.task_lock("away");
@@ -418,18 +428,42 @@ pub async fn expire_if_due(o: &Arc<Orchestrator>) -> Result<()> {
         && !a.active(Utc::now())
     {
         end(o, a, "orchestrator (away ended)").await?;
+    } else if let Some(p) = o.kv_get(PENDING_KEY).await?.filter(|v| !v.is_null()) {
+        // The way back is the one post the owner was promised: tried again until it goes out.
+        let away: Away = serde_json::from_value(p).context("the pending catch-up is unreadable")?;
+        deliver_catch_up(o, &away).await?;
     }
+    Ok(())
+}
+
+/// Posts the catch-up for `away` and forgets it as pending once it went out.
+async fn deliver_catch_up(o: &Arc<Orchestrator>, away: &Away) -> Result<()> {
+    catch_up(o, away).await?;
+    sqlx::query("delete from kv where key = $1")
+        .bind(PENDING_KEY)
+        .execute(&o.db)
+        .await?;
     Ok(())
 }
 
 /// Ends `away` (held under the "away" lock by the caller): forgets it, tells both sessions, and
 /// posts the catch-up. Returns what to tell the owner.
 async fn end(o: &Arc<Orchestrator>, away: Away, by: &str) -> Result<String> {
-    // The record first: memory and the database never disagree about whether the owner is away.
+    // The record first, in one transaction: memory and the database never disagree about whether
+    // the owner is away, and the catch-up it owes stays pending until it has been posted.
+    let mut tx = o.db.begin().await?;
+    sqlx::query(
+        "insert into kv (key, value) values ($1, $2) on conflict (key) do update set value = $2",
+    )
+    .bind(PENDING_KEY)
+    .bind(serde_json::to_value(&away)?)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("delete from kv where key = $1")
         .bind(KEY)
-        .execute(&o.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     o.away.put(None);
     // What waited on the owner meanwhile is in the catch-up: the reminders it would otherwise
     // set off all at once, on top of it, start counting again from now.
@@ -456,14 +490,15 @@ async fn end(o: &Arc<Orchestrator>, away: Away, by: &str) -> Result<String> {
          their pings sound as usual. They were sent a catch-up of what was captured meanwhile."
             .into(),
     );
-    // The catch-up is what makes coming back cheap; failing to post it is reported, not fatal,
-    // since away has ended either way.
-    Ok(match catch_up(o, &away).await {
-        Ok(_) => "👋 Welcome back. Your catch-up is in General.".into(),
+    // The catch-up is what makes coming back cheap; failing to post it is not fatal, since away
+    // has ended either way, and housekeeping tries it again (`expire_if_due`).
+    Ok(match deliver_catch_up(o, &away).await {
+        Ok(()) => "👋 Welcome back. Your catch-up is in General.".into(),
         Err(e) => {
-            tracing::warn!("posting the catch-up failed: {e:#}");
+            tracing::warn!("posting the catch-up failed, retried by housekeeping: {e:#}");
             format!(
-                "👋 Welcome back. The catch-up could not be posted ({}); the Inbox has every todo.",
+                "👋 Welcome back. The catch-up could not be posted yet ({}); it is tried again \
+                 every few minutes, and the Inbox has every todo.",
                 clip(&format!("{e:#}"), 200)
             )
         }
@@ -617,6 +652,8 @@ pub async fn catch_up_html(o: &Orchestrator, away: &Away) -> Result<String> {
             lines.push(format!("  · {}", esc(&clip(u, 200))));
         }
     }
+    // New work, which away holds unless the owner asked or something urgent called for it: the
+    // tasks created meanwhile (work already running before away is not news).
     let started: Vec<(String, String)> = sqlx::query_as(
         "select id, title from tasks where created_at >= $1 and id <> all($2) order by created_at",
     )
@@ -626,7 +663,7 @@ pub async fn catch_up_html(o: &Orchestrator, away: &Away) -> Result<String> {
     .await?;
     if !started.is_empty() {
         lines.push(format!(
-            "🛠 <b>Tasks started</b> ({}): {}",
+            "🛠 <b>New tasks</b> ({}): {}",
             started.len(),
             esc(&clip(
                 &started

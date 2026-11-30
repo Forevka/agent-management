@@ -487,15 +487,17 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
     // the secretary and no todo was written is a failure that nothing else in this material
     // shows (no error, no failed task), so it is spelled out (see `away`).
     // Whole local days, so that each one is judged as the day it was: from the start of the
-    // window's first day, through today so far.
-    let from: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "select ((now() at time zone $1)::date - $2::int)::timestamp at time zone $1",
-    )
-    .bind(&o.cfg.secretary.timezone)
-    .bind(days.max(1) as i32)
-    .fetch_one(&o.db)
-    .await?;
-    let capture = crate::away::capture_days(o, from, chrono::Utc::now()).await?;
+    // window's first day, through today so far. Both ends on the database's clock, which
+    // stamped every row the check counts.
+    let (from, to): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as(
+            "select ((now() at time zone $1)::date - $2::int)::timestamp at time zone $1, now()",
+        )
+        .bind(&o.cfg.secretary.timezone)
+        .bind(days.max(1) as i32)
+        .fetch_one(&o.db)
+        .await?;
+    let capture = crate::away::capture_days(o, from, to).await?;
     let stalled: Vec<&crate::away::CaptureDay> = capture.iter().filter(|d| d.stalled()).collect();
     if !stalled.is_empty() {
         s.push_str(

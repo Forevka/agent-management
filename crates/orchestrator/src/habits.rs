@@ -538,8 +538,9 @@ fn standing_request(habit: &HabitRow, brief: &str) -> String {
 /// workflow tick it is modelled on.
 pub async fn run_due(o: &Arc<Orchestrator>) -> Result<()> {
     // While the owner is away their standing requests wait (see `away`): nothing is marked as
-    // run, so a request that fell due meanwhile is made once on the first tick after they are
-    // back.
+    // run, and the schedule decides what happens on return exactly as after any pause (`due`):
+    // an `every:` request that fell due is made once on the first tick back; a daily or weekly
+    // one whose time passed meanwhile is skipped and comes at its next time.
     if o.away.is_away() {
         return Ok(());
     }
