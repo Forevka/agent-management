@@ -209,6 +209,10 @@ pub enum AgentCmd {
         /// A message ref from the batch (repeat for more).
         #[arg(long = "source", required = true)]
         sources: Vec<String>,
+        /// Very urgent: the only kind accepted while the owner is away, and it sounds on their
+        /// phone (a few a day at most).
+        #[arg(long)]
+        urgent: bool,
     },
     /// Post to the owner's Inbox topic.
     #[command(subcommand)]
@@ -368,6 +372,16 @@ pub enum AdminCmd {
     HabitPause { habit: i64 },
     /// Propose deleting a habit.
     HabitRemove { habit: i64 },
+    /// Propose marking the owner away, when they say so (a holiday, "only urgent things"): their
+    /// pings go silent and new work waits, while the secretary keeps writing todos.
+    Away {
+        /// When it ends: a date (2026-12-07, the end of that day), a duration (7d) or nothing
+        /// (until they are back).
+        #[arg(long)]
+        until: Option<String>,
+    },
+    /// Propose marking the owner back: away ends and they get a catch-up.
+    Back,
     /// Send the owner a login link to any page of the fleet's UI, so they land on the exact
     /// thing you are talking about: /tasks/<id> (and /tasks/<id>/session, its live session),
     /// /sessions, /inbox, /projects/<slug> (and its /tasks, /sessions, /agents or /settings),
@@ -1037,9 +1051,13 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         AgentCmd::Todo(TodoCmd::Update { id, status }) => {
             ("todo_update", json!({"id": id, "status": status}))
         }
-        AgentCmd::Escalate { summary, sources } => (
+        AgentCmd::Escalate {
+            summary,
+            sources,
+            urgent,
+        } => (
             "escalate",
-            json!({"summary": stdin_if_dash(summary)?, "refs": sources}),
+            json!({"summary": stdin_if_dash(summary)?, "refs": sources, "urgent": urgent}),
         ),
         AgentCmd::Digest(DigestCmd::Post { text, sources }) => (
             "digest_post",
@@ -1190,6 +1208,8 @@ fn admin_call(a: AdminArgs) -> Result<(&'static str, Value)> {
         ),
         AdminCmd::HabitPause { habit } => propose("habit_pause", json!({"habit": habit})),
         AdminCmd::HabitRemove { habit } => propose("habit_remove", json!({"habit": habit})),
+        AdminCmd::Away { until } => propose("away_set", json!({"until": until})),
+        AdminCmd::Back => propose("away_clear", json!({})),
     }
 }
 
@@ -1773,7 +1793,38 @@ mod tests {
         assert!(T::try_parse_from(["t", "todo", "update", "3", "--status", "gone"]).is_err());
         assert_eq!(
             call(&["escalate", "--summary", "Outage", "--source", "s:c:1"]),
-            ("escalate", json!({"summary": "Outage", "refs": ["s:c:1"]}))
+            (
+                "escalate",
+                json!({"summary": "Outage", "refs": ["s:c:1"], "urgent": false})
+            )
+        );
+        assert_eq!(
+            call(&[
+                "escalate",
+                "--summary",
+                "Prod down",
+                "--source",
+                "s:c:2",
+                "--urgent"
+            ]),
+            (
+                "escalate",
+                json!({"summary": "Prod down", "refs": ["s:c:2"], "urgent": true})
+            )
+        );
+        assert_eq!(
+            call(&["admin", "away", "--until", "2026-12-07"]),
+            (
+                "admin_propose",
+                json!({"action": "away_set", "params": {"until": "2026-12-07"}, "note": null})
+            )
+        );
+        assert_eq!(
+            call(&["admin", "back"]),
+            (
+                "admin_propose",
+                json!({"action": "away_clear", "params": {}, "note": null})
+            )
         );
         assert!(T::try_parse_from(["t", "escalate", "--summary", "x"]).is_err());
         assert_eq!(

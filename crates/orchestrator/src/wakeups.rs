@@ -55,21 +55,25 @@ const MAX_OPS: u64 = 50_000;
 const MAX_RUNTIME: Duration = Duration::from_millis(50);
 
 /// `30m`, `2h`, `1d` (and `90s`, which only the floor refuses) in seconds.
-fn parse_interval(s: &str) -> Result<i64> {
+pub(crate) fn parse_interval(s: &str) -> Result<i64> {
     let s = s.trim();
+    // ASCII only, so the split below is on a character boundary whatever the owner (or an
+    // agent) typed: `/away 7д` is an error, never a panic.
+    ensure!(s.is_ascii(), "{s:?} is not an interval like 30m, 2h or 1d");
     let (digits, unit) = s.split_at(s.len().saturating_sub(1));
     let n: i64 = digits
         .parse()
         .with_context(|| format!("{s:?} is not an interval like 30m, 2h or 1d"))?;
     ensure!(n > 0, "{s:?} is not a positive interval");
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
+    let per = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
         _ => bail!("{s:?} is not an interval like 30m, 2h or 1d"),
     };
-    Ok(secs)
+    n.checked_mul(per)
+        .with_context(|| format!("{s:?} is too long an interval"))
 }
 
 /// `wake_set`: the agent asks to be woken. Either a time (`in`/`at`, optionally repeating with

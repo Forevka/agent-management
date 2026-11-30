@@ -241,6 +241,8 @@ export type Overview = {
   sessions_today: number
   /** This orchestrator's release (`v0.2.17`; `0.1.0-dev` for a hand build). */
   release?: string
+  /** The owner's away setting while it holds: pings silent, new work held, todos still captured. */
+  away?: { since: string; until: string | null } | null
 }
 
 /// A project as the detail endpoint describes it, where `jira` is the full mapping.

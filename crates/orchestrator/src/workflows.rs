@@ -379,6 +379,11 @@ pub(crate) fn parse_hhmm(s: &str) -> Result<(i32, i32)> {
 /// and acts — the same resume machinery a follow-up message already uses. Called from the
 /// orchestrator's housekeeping loop.
 pub async fn run_due(o: &Arc<Orchestrator>) -> Result<()> {
+    // A workflow acts on its own; while the owner is away it waits (see `away`). Its last run
+    // is left alone, so one that fell due meanwhile ticks once when they are back.
+    if o.away.is_away() {
+        return Ok(());
+    }
     let rows: Vec<WorkflowRow> =
         sqlx::query_as("select * from workflows where enabled and schedule is not null")
             .fetch_all(&o.db)

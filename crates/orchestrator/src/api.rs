@@ -42,6 +42,7 @@ type O = Arc<Orchestrator>;
 pub fn router() -> Router<O> {
     Router::new()
         .route("/api/overview", get(overview))
+        .route("/api/away", post(away_act))
         .route("/api/board", get(board))
         .route("/api/items/{id}", get(item).post(item_answer))
         .route("/api/tasks", get(tasks))
@@ -288,7 +289,27 @@ async fn overview(State(o): State<O>, h: HeaderMap) -> Api {
         "sessions_today": sessions_today,
         // What the web UI's sidebar says it runs: this orchestrator's release.
         "release": fleet_proto::BUILD_VERSION,
+        // The owner's away setting while it holds (see `away`), so every page can say why the
+        // fleet is quiet and offer the way back.
+        "away": o.away.current().map(|a| json!({"since": a.since, "until": a.until})),
     })))
+}
+
+/// The owner's away setting: `set` (`until`: a date, a duration such as `7d`, or nothing for
+/// "until I am back") and `clear`, which posts the catch-up. The same entry points as `/away`
+/// and `/back` in Telegram.
+async fn away_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
+    guard!(o, h, write);
+    let done = match a.op.as_str() {
+        "set" => {
+            let until = crate::away::parse_until(&s(&a.body, "until").unwrap_or_default())?;
+            let until = crate::away::resolve(&o, &until).await?;
+            crate::away::set(&o, Actor::Owner.audit_name(), until).await?
+        }
+        "clear" => crate::away::clear(&o, Actor::Owner.audit_name()).await?,
+        other => return Err(anyhow::anyhow!("unknown action {other:?}").into()),
+    };
+    Ok(Json(json!({"done": done})))
 }
 
 /// Everything the board needs, in one call: one card per task, already carrying what the card

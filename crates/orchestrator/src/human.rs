@@ -955,6 +955,11 @@ fn reply_permission(o: &Orchestrator, row: &HumanItemRow, decision: Value) -> Re
 
 /// Re-pings blocking items nobody answered.
 pub async fn remind(o: &Orchestrator) -> Result<()> {
+    // A reminder is a call for the owner, and the owner is away: the items wait, are counted in
+    // the catch-up, and are reminded of as usual once they are back (see `away`).
+    if o.away.is_away() {
+        return Ok(());
+    }
     let due: Vec<HumanItemRow> = sqlx::query_as(
         "select * from human_items where state = 'open' and blocking
          and coalesce(reminded_at, created_at) < now() - make_interval(mins => $1::int)

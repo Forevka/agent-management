@@ -505,7 +505,9 @@ pub async fn tick(o: &Arc<Orchestrator>) -> Result<()> {
     }
     propose(o, &sprint, now).await?;
     // Only inside the sprint: before its first day the clamped cell would be its first window.
-    if clock.open && (0..sprint.days()).contains(&clock.day) {
+    // And not while the owner is away: approved tickets wait for their return like all new work
+    // (see `away`), and start from the first tick after it, in the plan's order.
+    if clock.open && (0..sprint.days()).contains(&clock.day) && !o.away.is_away() {
         start_due(o, &sprint, now).await?;
     }
     Ok(())

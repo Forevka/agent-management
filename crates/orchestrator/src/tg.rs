@@ -665,6 +665,13 @@ async fn command(
     let cmd = cmd.split('@').next().unwrap_or(cmd);
     let html = match cmd {
         "/status" => status(o).await?,
+        // Away is a setting, never a note (see `away`): `/away`, `/away 2026-12-07`, `/away 7d`.
+        "/away" => {
+            let until = crate::away::parse_until(arg)?;
+            let until = crate::away::resolve(o, &until).await?;
+            esc(&crate::away::set(o, "owner", until).await?)
+        }
+        "/back" => esc(&crate::away::clear(o, "owner").await?),
         "/queue" => {
             let items = human::open_items(o).await?;
             if items.is_empty() {
@@ -729,6 +736,9 @@ async fn command(
                     "<b>Habits</b>\n<i>Each one's card in the Rules topic has Pause and Delete; \
                      its full log is on the web page (/web).</i>\n",
                 );
+                if o.away.is_away() {
+                    s.push_str("⏸ <i>All of them wait while you are away (/back).</i>\n");
+                }
                 for h in &rows {
                     s.push_str(&format!(
                         "{} H-{} · {}\n",
@@ -881,7 +891,7 @@ async fn command(
             }
             s
         }
-        "/help" | "/start" => "Write in General to talk to the orchestrator, or in 📋 Inbox to talk to the secretary. Reply in a task topic to talk to its agent; reply to a question to answer it.\n/status /queue /tasks /habits /retro /wakeups /stop [task] /web /invite /brain_reset /secretary_reset /retro_reset".into(),
+        "/help" | "/start" => "Write in General to talk to the orchestrator, or in 📋 Inbox to talk to the secretary. Reply in a task topic to talk to its agent; reply to a question to answer it.\n/status /queue /tasks /habits /retro /wakeups /stop [task] /web /invite /brain_reset /secretary_reset /retro_reset\n/away [2026-12-07 | 7d] silences pings and holds new work while the secretary keeps writing todos; /back ends it with a catch-up.".into(),
         _ => format!("Unknown command {}. Try /help.", esc(cmd)),
     };
     o.chat
@@ -902,7 +912,15 @@ async fn status(o: &Orchestrator) -> Result<String> {
     let nodes: Vec<crate::model::NodeRow> = sqlx::query_as("select * from nodes order by name")
         .fetch_all(&o.db)
         .await?;
-    let mut s = String::from("<b>Nodes</b>\n");
+    let mut s = String::new();
+    // First: while it holds, it explains why the fleet is quiet.
+    if let Some(away) = crate::away::status_line(o).await {
+        s.push_str(&format!(
+            "🏖 <b>You are {}</b>: pings silent, new work held, todos still captured (/back).\n\n",
+            esc(&away)
+        ));
+    }
+    s.push_str("<b>Nodes</b>\n");
     for n in &nodes {
         let disk = match (
             crate::disk::DiskState::parse(&n.disk_state),

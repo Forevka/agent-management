@@ -64,6 +64,8 @@ pub struct Orchestrator {
     pub events: tokio::sync::watch::Sender<i64>,
     /// Who watches which session live, and the watched runs' text in progress (see `live`).
     pub live: crate::live::Live,
+    /// Whether the owner is away, as `chat` reads it on every send (see `away`).
+    pub away: Arc<crate::away::State>,
 }
 
 /// How often one task may post with a sound (`fleet agent post --notify`).
@@ -84,6 +86,10 @@ impl Orchestrator {
                 .ok()
         });
         let (brain_tx, mut brain_rx) = mpsc::unbounded_channel::<String>();
+        // Everything the fleet sends goes through the owner's away setting, so no caller that
+        // pings has to remember it.
+        let away = Arc::new(crate::away::State::default());
+        let chat: Arc<dyn Chat> = Arc::new(crate::away::Quiet::new(chat, away.clone()));
         let chat_for_working = chat.clone();
         let o = Arc::new(Self {
             db,
@@ -105,6 +111,7 @@ impl Orchestrator {
             kit_captures: Default::default(),
             events: tokio::sync::watch::channel(0).0,
             live: Default::default(),
+            away,
         });
         // Weak, so the consumer does not keep the orchestrator alive; the channel closes with it.
         let weak = Arc::downgrade(&o);
@@ -1076,6 +1083,13 @@ impl Orchestrator {
             tick.tick().await;
             // A capture nobody imported from goes, with the raw secrets it holds.
             crate::kit::forget_stale(&self);
+            // First, so an away that ended lets everything below run again on this tick.
+            if let Err(e) = crate::away::expire_if_due(&self).await {
+                tracing::warn!("ending an away whose time is up failed: {e:#}");
+            }
+            // While the owner is away, reminders, workflow ticks, habits, the reflection and
+            // roadmap starts each stand aside on their own (see `away`); keeping the fleet in
+            // order goes on as usual.
             if let Err(e) = crate::human::remind(&self).await {
                 tracing::warn!("reminders failed: {e:#}");
             }

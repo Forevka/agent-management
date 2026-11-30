@@ -332,6 +332,8 @@ async fn orchestrator(
     let o = Orchestrator::new(db, vault, server, chat.clone(), cfg, auth);
     *o.invite_addr.write().unwrap() = Some(invite_addr);
     o.load_bots().await?;
+    // Before anything is sent: a restart while the owner is away must not ping them.
+    fleet_orchestrator::away::load(&o).await?;
 
     tokio::spawn(o.clone().run_node_events(events));
     tokio::spawn(o.clone().run_housekeeping());

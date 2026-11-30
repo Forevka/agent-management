@@ -7,6 +7,16 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **A real away mode.** `/away` (until `/back`), `/away 2026-12-07` or `/away 7d`, the web's
+  account menu, or a card the orchestrator proposes when you tell it you are on holiday. While
+  you are away your phone stays silent (everything is still posted), habits, workflow ticks and
+  roadmap starts wait, and nothing new starts unless you ask. The secretary keeps writing a
+  todo for everything addressed to you, as on any other day. Only very urgent escalations reach
+  you, at most five a day, and those do sound. `/status` shows it. When you come back (or the
+  date passes) one catch-up arrives: the todos written meanwhile by project and sender, what
+  urgent was passed on, and what waits for you. A daily check also flags a day on which many
+  messages reached the secretary and no todo was written, in the Inbox and in the
+  retrospective, so capture that stops is noticed the next day.
 - **The people network learns the people on your Jira tickets.** The daily retrospective now
   also reads who holds, filed or commented on your projects' tickets lately (from the fleet's
   copy of Jira), with their time zone and projects, and keeps their records as it does for

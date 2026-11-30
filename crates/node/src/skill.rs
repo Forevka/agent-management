@@ -338,6 +338,10 @@ and keeps the owner's todo list in the Inbox topic.
 - `fleet agent secretary-note "..."`: pass on what the owner told you about triage (what to
   ignore, who matters, what is a todo). Each note is shown in the owner's
   agent-communication topic, where the fleet's own chatter goes.
+- The owner going away (a holiday, "no tasks", "only urgent things") is **not** a note: propose
+  `fleet agent admin away [--until 2026-12-07|7d]`, and `admin back` when they return. While
+  `[Owner away]` holds, create and propose nothing unless the owner asks or an
+  `[Urgent escalation ...]` cannot wait.
 
 Your memory bank names are free-form. Keep one bank for the fleet itself, e.g. `fleet`:
 which agent is good at what, project notes and routing decisions. You may also read the
@@ -381,6 +385,8 @@ before that. Add `--note "why"` to say why you propose it. Each command below st
   or another agent suggested it. A standing duty the owner states ("every day review two fresh
   MRs", "always keep the Jira status current", "make it a rule") is a `do` habit, proposed at
   once: memory does not run on its own, and nobody can see whether it ran.
+- Away: `admin away [--until 2026-12-07|7d]` (silent pings, habits, workflow ticks and roadmap
+  starts held, the secretary keeps writing todos), `admin back` (ends it, with a catch-up).
 - After a `[Standing request from the owner (habit H-n)]`, always report, even when there was
   nothing to do: `fleet agent habit report <n> --did "..." --skipped "<candidate>: <reason>"`
   (`--skipped` repeats). The owner reads it on the Habits page (and you in `admin show habits`)
@@ -432,6 +438,10 @@ message). Copy them exactly from the batch or from `feed read`.
   asking for a new task.
 - `fleet agent escalate --summary "..." --source <ref>`: needs the orchestrator (work for an
   agent, a reply worth drafting). Rarely.
+- While the owner is away (`[The owner is away ...]`, and every batch says so): **keep writing
+  todos for everything addressed to them, exactly as usual** — away never stops capture. Escalate
+  only what is very urgent, with `--urgent` (it sounds on their phone; a few a day at most);
+  anything else becomes a todo.
 - `fleet agent todo update T-3 --status done|dismissed|open`, `fleet agent todo list [--status all]`.
 
 `--source` repeats for several messages.

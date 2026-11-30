@@ -229,6 +229,15 @@ pub enum AdminAction {
     HabitRemove {
         habit: i64,
     },
+    /// The owner is away (see `away`): until a date, a duration or an RFC 3339 time, or (unset)
+    /// until they are back. [`prepare`] stores the end as an exact RFC 3339 time, so what the
+    /// owner approves is what runs.
+    AwaySet {
+        #[serde(default)]
+        until: Option<String>,
+    },
+    /// The owner is back: away ends and the catch-up is posted.
+    AwayClear {},
 }
 
 /// An agent setting as given (None: unchanged; empty: back to the default), checked.
@@ -1061,6 +1070,23 @@ pub async fn execute(o: &Arc<Orchestrator>, actor: Actor, action: &AdminAction) 
                 .await;
             Ok(format!("habit H-{habit} deleted"))
         }
+        A::AwaySet { until } => {
+            let until = match until.as_deref() {
+                None => None,
+                Some(u) => Some(
+                    chrono::DateTime::parse_from_rfc3339(u)
+                        .context("the stored end of away is unreadable")?
+                        .with_timezone(&chrono::Utc),
+                ),
+            };
+            // Approved a while after it was proposed, the end may already be behind us.
+            ensure!(
+                until.is_none_or(|u| u > chrono::Utc::now()),
+                "the end of this away has already passed; ask again"
+            );
+            crate::away::set(o, actor.audit_name(), until).await
+        }
+        A::AwayClear {} => crate::away::clear(o, actor.audit_name()).await,
     }
 }
 
@@ -2504,6 +2530,46 @@ pub async fn prepare(o: &Orchestrator, action: AdminAction) -> Result<(AdminActi
             );
             (A::HabitRemove { habit }, summary)
         }
+        A::AwaySet { until } => {
+            let parsed = crate::away::parse_until(until.as_deref().unwrap_or_default())?;
+            let at = crate::away::resolve(o, &parsed).await?;
+            let when = match at {
+                Some(at) => format!(
+                    "until {} ({})",
+                    sqlx::query_scalar::<_, String>(
+                        "select to_char($1 at time zone $2, 'YYYY-MM-DD HH24:MI')"
+                    )
+                    .bind(at)
+                    .bind(&o.cfg.secretary.timezone)
+                    .fetch_one(&o.db)
+                    .await?,
+                    o.cfg.secretary.timezone
+                ),
+                None => "until you say you are back".into(),
+            };
+            let summary = format!(
+                "Mark you away {when}. Your phone stays silent except for urgent escalations \
+                 (at most {} a day); habits, workflow ticks and roadmap starts wait; tasks already \
+                 running carry on; the secretary keeps writing todos for everything addressed to \
+                 you. /back or the web ends it, with a catch-up.",
+                crate::away::URGENT_PER_DAY
+            );
+            (
+                A::AwaySet {
+                    until: at.map(|a| a.to_rfc3339()),
+                },
+                summary,
+            )
+        }
+        A::AwayClear {} => {
+            ensure!(o.away.get().is_some(), "the owner is not away");
+            (
+                A::AwayClear {},
+                "Mark you back: pings sound again, held work resumes, and you get a catch-up of \
+                 what was captured while you were away."
+                    .into(),
+            )
+        }
     })
 }
 
@@ -2710,6 +2776,10 @@ async fn snapshot(o: &Orchestrator, action: &AdminAction) -> Result<Value> {
                     .fetch_optional(&o.db)
                     .await?;
             json!(row)
+        }
+        // Approved against whether the owner was away (and since when) when it was proposed.
+        A::AwaySet { .. } | A::AwayClear {} => {
+            json!(o.away.get().map(|a| a.since))
         }
     })
 }

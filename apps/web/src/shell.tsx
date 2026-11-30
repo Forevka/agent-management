@@ -4,6 +4,7 @@ import { Outlet, matchPath, useLocation, useNavigate, useNavigationType } from '
 import type { IconSvgElement } from '@hugeicons/react'
 import {
   AiBrain01Icon,
+  BeachIcon,
   Calendar03Icon,
   Ticket01Icon,
   PlugSocketIcon,
@@ -30,7 +31,7 @@ import {
 import { AppShell, Icon, useWorkArea, type MenuItem, type ShellGroup, type ShellNavItem } from '@/components/ui/app-shell'
 import type { CommandGroup } from '@/components/ui/command-menu-clean'
 import { useTheme, type Mode } from '@/components/fx/theme'
-import type { Overview } from './api'
+import { act, type Overview } from './api'
 import { useApi } from './ui'
 import { RevealTask, useTaskPeek } from './peek'
 import { TaskPeek } from './pages/TaskPeek'
@@ -291,7 +292,36 @@ export function Shell() {
     ['light', 'Light', Sun03Icon],
     ['dark', 'Dark', Moon02Icon],
   ]
+  // Away: the same setting as /away and /back in Telegram (see crates/orchestrator/src/away.rs).
+  const away = data?.away ?? null
+  const setAway = async (op: 'set' | 'clear', until?: string) => {
+    try {
+      await act('/api/away', op, until ? { until } : {})
+      await overview.reload()
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : String(e))
+    }
+  }
+  const awayItem: MenuItem = away
+    ? { label: "I'm back", icon: BeachIcon, onSelect: () => void setAway('clear') }
+    : {
+        label: 'Away',
+        icon: BeachIcon,
+        submenu: [
+          { label: 'Until I am back', onSelect: () => void setAway('set') },
+          { label: 'For 3 days', onSelect: () => void setAway('set', '3d') },
+          { label: 'For a week', onSelect: () => void setAway('set', '7d') },
+          {
+            label: 'Until a date…',
+            onSelect: () => {
+              const day = window.prompt('Away until the end of which day? (YYYY-MM-DD)')
+              if (day?.trim()) void setAway('set', day.trim())
+            },
+          },
+        ],
+      }
   const accountItems: MenuItem[] = [
+    awayItem,
     {
       label: 'Appearance',
       icon: PaintBoardIcon,
@@ -316,7 +346,13 @@ export function Shell() {
       <AppShell
         layout="inset"
         workspace="Fleet"
-        workspaceMeta={data?.release ? `Release ${data.release}` : 'Agent fleet'}
+        workspaceMeta={
+          away
+            ? `Away${away.until ? ` until ${new Date(away.until).toLocaleDateString()}` : ''} · pings silent`
+            : data?.release
+              ? `Release ${data.release}`
+              : 'Agent fleet'
+        }
         workspaceItems={workspaceItems}
         user={{ name: 'Owner', email: 'Signed in with a link from Telegram' }}
         accountItems={accountItems}

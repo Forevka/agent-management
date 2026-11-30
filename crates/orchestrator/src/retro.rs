@@ -483,6 +483,37 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
         o.cfg.retro.max_proposals
     );
 
+    // The capture check, per day, before anything else can clip it: a day on which plenty reached
+    // the secretary and no todo was written is a failure that nothing else in this material
+    // shows (no error, no failed task), so it is spelled out (see `away`).
+    // Whole local days, so that each one is judged as the day it was: from the start of the
+    // window's first day, through today so far.
+    let from: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "select ((now() at time zone $1)::date - $2::int)::timestamp at time zone $1",
+    )
+    .bind(&o.cfg.secretary.timezone)
+    .bind(days.max(1) as i32)
+    .fetch_one(&o.db)
+    .await?;
+    let capture = crate::away::capture_days(o, from, chrono::Utc::now()).await?;
+    let stalled: Vec<&crate::away::CaptureDay> = capture.iter().filter(|d| d.stalled()).collect();
+    if !stalled.is_empty() {
+        s.push_str(
+            "\n## ⚠️ Capture may have stopped\n\
+             (Messages kept reaching the secretary, many of them to the owner, and it wrote no \
+             todo. Not a quiet day: find out why.)\n",
+        );
+        for d in &stalled {
+            s.push_str(&format!("- {}\n", d.line()));
+        }
+    }
+    if let Some(away) = crate::away::status_line(o).await {
+        s.push_str(&format!(
+            "\n(The owner is {away}: pings are silent and new work is held by design, so few \
+             decisions and tasks are expected; todo capture is not paused.)\n"
+        ));
+    }
+
     // What the fleet has already learned, as Hindsight has been keeping it: read first, so the
     // day is judged against everything before it rather than on its own.
     if let Some(lessons) = lessons(o).await {
@@ -682,6 +713,12 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
          {triaged} triage decision(s), {todos} new todo(s)\n- automation: {habit_uses} habit \
          application(s), {wakeups} wakeup(s) fired, {workflows} workflow tick(s)\n"
     ));
+    // Day by day as well: a window's total can hide one day on which capture stopped.
+    if capture.len() > 1 {
+        for d in &capture {
+            s.push_str(&format!("  - {}\n", d.line()));
+        }
+    }
 
     // What it already proposed, so it does not propose the same thing every day.
     let standing: Vec<(i64, String, String, String)> = sqlx::query_as(

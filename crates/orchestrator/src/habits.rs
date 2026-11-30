@@ -210,6 +210,12 @@ pub async fn decide(
             .await;
         }
     };
+    // While the owner is away no work starts without them, and a plan approved is work started:
+    // it waits, like everything else, for their return.
+    if o.away.is_away() {
+        log("skipped", "you are away, so it waits for you".into()).await;
+        return Ok(None);
+    }
     // The agent's own plan text (the owner's redacted copy), which is what a stopper hides in.
     let plan = human::owner_payload(item)["plan"]
         .as_str()
@@ -531,6 +537,12 @@ fn standing_request(habit: &HabitRow, brief: &str) -> String {
 /// Makes every due standing request of the owner's. Called from housekeeping, beside the
 /// workflow tick it is modelled on.
 pub async fn run_due(o: &Arc<Orchestrator>) -> Result<()> {
+    // While the owner is away their standing requests wait (see `away`): nothing is marked as
+    // run, so a request that fell due meanwhile is made once on the first tick after they are
+    // back.
+    if o.away.is_away() {
+        return Ok(());
+    }
     let rows: Vec<HabitRow> =
         sqlx::query_as("select * from habits where active and kind = 'do' order by id")
             .fetch_all(&o.db)
@@ -632,6 +644,10 @@ pub async fn run_due(o: &Arc<Orchestrator>) -> Result<()> {
 /// Once a day: looks for the owner's decisions and requests repeating, and if any are, asks the
 /// brain to put words to one. Cheap when there is nothing — two queries and no session.
 pub async fn reflect_if_due(o: &Arc<Orchestrator>) -> Result<bool> {
+    // Nothing new to learn while the owner is away, and nothing to propose to them (see `away`).
+    if o.away.is_away() {
+        return Ok(false);
+    }
     let day: String = sqlx::query_scalar("select to_char(now() at time zone $1, 'YYYY-MM-DD')")
         .bind(&o.cfg.secretary.timezone)
         .fetch_one(&o.db)

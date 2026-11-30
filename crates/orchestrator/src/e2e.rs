@@ -9573,6 +9573,335 @@ async fn brain_heard(db: &sqlx::PgPool, prefix: &str) -> usize {
         .count()
 }
 
+/// The owner sends a command in General, as Telegram would hand it over. A command that fails
+/// returns its error (the update loop shows it to the owner).
+async fn owner_command(o: &Arc<Orchestrator>, message_id: i64, text: &str) -> anyhow::Result<()> {
+    let msg: fleet_telegram::Message = serde_json::from_value(json!({
+        "message_id": message_id,
+        "date": 1_700_000_000,
+        "chat": { "id": -100, "type": "supergroup", "is_forum": true },
+        "from": { "id": 42, "is_bot": false, "first_name": "Owner" },
+        "text": text,
+    }))
+    .unwrap();
+    crate::tg::owner_message(o, &msg).await
+}
+
+/// The text of the newest message sent that contains `needle`, and whether it sounded.
+fn last_sent(chat: &FakeChat, needle: &str) -> Option<(Option<i64>, String, Notify)> {
+    chat.ops
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Op::Send {
+                topic,
+                html,
+                notify,
+                ..
+            } if html.contains(needle) => Some((*topic, html.clone(), *notify)),
+            _ => None,
+        })
+}
+
+/// Away: a setting, never a note. While the owner is away pings are silent, new work waits
+/// (habits, workflow ticks), only urgent escalations reach them (and sound), and the secretary
+/// keeps writing todos; on return one catch-up lists those todos by project and sender.
+async fn away_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    use crate::admin::{self, Actor, AdminAction};
+
+    // Something addressed to the owner, in a conversation mapped to a project.
+    sqlx::query("insert into projects (slug, name) values ('awayproj', 'Away project')")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into feed_channels (source, channel_id, name, project) values ('memchat', 'C-away', 'away-team', 'awayproj')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    for (id, author, text) in [
+        ("aw1", "Dana", "can you review the release notes?"),
+        ("aw2", "Eve", "prod is down, need your ok to roll back"),
+    ] {
+        sqlx::query(
+            "insert into feed_messages (source, channel_id, msg_id, author, text, ts, mentions_owner, secretary)
+             values ('memchat', 'C-away', $1, $2, $3, extract(epoch from now()), true, 'sent')",
+        )
+        .bind(id)
+        .bind(author)
+        .bind(text)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    let ref1 = crate::feeds::msg_ref("memchat", "C-away", "aw1");
+    let ref2 = crate::feeds::msg_ref("memchat", "C-away", "aw2");
+
+    // 1. Nothing is away yet, and the brain cannot be marked back.
+    assert!(!o.away.is_away());
+    assert!(
+        admin::prepare(o, AdminAction::AwayClear {}).await.is_err(),
+        "nobody is away to come back"
+    );
+
+    // 2. The owner goes away for a week, in so many words: a setting, confirmed, on /status.
+    owner_command(o, 9701, "/away 7d").await.unwrap();
+    assert!(o.away.is_away());
+    let (_, said, _) = last_sent(chat, "🏖 Away until").expect("/away is confirmed");
+    assert!(said.contains("secretary keeps writing todos"), "{said}");
+    owner_command(o, 9702, "/status").await.unwrap();
+    assert!(last_sent(chat, "You are away since").is_some());
+    let stored = o.kv_get(crate::away::KEY).await.unwrap().unwrap();
+    assert!(stored["until"].is_string(), "{stored}");
+    let audited: i64 = sqlx::query_scalar(
+        "select count(*) from audit_log where actor = 'owner' and action = 'away.set'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    // A wrong end is refused and changes nothing.
+    assert!(owner_command(o, 9703, "/away next week").await.is_err());
+    assert_eq!(
+        o.kv_get(crate::away::KEY).await.unwrap().unwrap(),
+        stored,
+        "a refused /away leaves the setting as it was"
+    );
+
+    // 3. Pings go silent: whatever would have sounded is still posted, quietly.
+    o.chat
+        .send(
+            From::Orchestrator,
+            None,
+            "away-probe: a task finished",
+            vec![],
+            None,
+            Notify::Sound,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.notify_of("away-probe: a task finished"),
+        Some(Notify::Silent)
+    );
+
+    // 4. Capture goes on: the secretary writes a todo as on any other day, and every batch it
+    //    is handed says that away never stops it.
+    crate::secretary::tool(
+        o,
+        "todo_add",
+        &json!({"title": "Review the release notes for Dana", "refs": [ref1]}),
+    )
+    .await
+    .expect("todos are written while the owner is away");
+
+    // 5. Only urgent things are escalated, and those sound in the Inbox.
+    let refused = crate::secretary::tool(
+        o,
+        "escalate",
+        &json!({"summary": "a feature request", "refs": [ref1]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("the owner is away"),
+        "{refused:#}"
+    );
+    crate::secretary::tool(
+        o,
+        "escalate",
+        &json!({"summary": "Prod is down; Eve needs an ok to roll back", "refs": [ref2], "urgent": true}),
+    )
+    .await
+    .expect("an urgent escalation goes through");
+    assert_eq!(
+        chat.notify_of("Urgent, while you are away"),
+        Some(Notify::Urgent)
+    );
+
+    // 6. New work waits: a due standing request is not made, a due workflow does not tick.
+    let habit: i64 = sqlx::query_scalar(
+        "insert into habits (kind, schedule, brief, why, last_used_at)
+         values ('do', 'every:15m', 'summarise the chat', 'asked every day', '2000-01-01') returning id",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let task: String = sqlx::query_scalar(
+        "select id from tasks where id <> all($1) and id not in (select task_id from workflows) order by created_at limit 1",
+    )
+    .bind(crate::model::BUILTIN_TASKS)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into workflows (task_id, schedule, last_run_at) values ($1, 'every:1h', '2000-01-01')",
+    )
+    .bind(&task)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::habits::run_due(o).await.unwrap();
+    crate::workflows::run_due(o).await.unwrap();
+    let uses: i64 = sqlx::query_scalar("select count(*) from habit_uses where habit_id = $1")
+        .bind(habit)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(uses, 0, "no standing request while away");
+    let ticked: bool =
+        sqlx::query_scalar("select last_run_at > '2001-01-01' from workflows where task_id = $1")
+            .bind(&task)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(!ticked, "no workflow tick while away");
+    // The workflow does not stay behind for the flows after this one (the habit is shown to
+    // run once the owner is back, below).
+    sqlx::query("delete from workflows where task_id = $1")
+        .bind(&task)
+        .execute(db)
+        .await
+        .unwrap();
+
+    // 7. The brain proposes, it never decides: its away card names the exact end, and is a
+    //    proposal like any other change.
+    let (prepared, summary) = admin::prepare(
+        o,
+        AdminAction::AwaySet {
+            until: Some("3d".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let AdminAction::AwaySet { until: Some(at) } = &prepared else {
+        panic!("{prepared:?}")
+    };
+    assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
+    assert!(summary.contains("keeps writing todos"), "{summary}");
+    admin::execute(o, Actor::Brain, &prepared).await.unwrap();
+    let moved: i64 = sqlx::query_scalar(
+        "select count(*) from audit_log where actor = 'owner (via brain)' and action = 'away.set'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(moved, 1);
+
+    // 8. The way back: one catch-up in General that sounds, with the todo under its project and
+    //    sender and the urgent thing that was acted on.
+    owner_command(o, 9704, "/back").await.unwrap();
+    assert!(!o.away.is_away());
+    let (topic, catch_up, notify) =
+        last_sent(chat, "Welcome back.</b>").expect("the catch-up is posted");
+    assert_eq!(topic, None, "in General");
+    assert_eq!(notify, Notify::Urgent);
+    for part in [
+        "awayproj",
+        "Dana",
+        "Review the release notes for Dana",
+        "Urgent, passed to the orchestrator</b> (1)",
+        "Prod is down",
+    ] {
+        assert!(catch_up.contains(part), "{part} missing from: {catch_up}");
+    }
+    assert!(o.kv_get(crate::away::KEY).await.unwrap().is_none());
+    // Back means pings sound again.
+    o.chat
+        .send(
+            From::Orchestrator,
+            None,
+            "away-probe: after return",
+            vec![],
+            None,
+            Notify::Sound,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.notify_of("away-probe: after return"),
+        Some(Notify::Sound)
+    );
+    // The standing request held while away is made now that the owner is back.
+    crate::habits::run_due(o).await.unwrap();
+    let uses: i64 = sqlx::query_scalar("select count(*) from habit_uses where habit_id = $1")
+        .bind(habit)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        uses, 1,
+        "the held standing request runs once after the return"
+    );
+    sqlx::query("delete from habits where id = $1")
+        .bind(habit)
+        .execute(db)
+        .await
+        .unwrap();
+    // Escalating needs no --urgent any more, and there is no second catch-up.
+    crate::secretary::tool(
+        o,
+        "escalate",
+        &json!({"summary": "a feature request", "refs": [ref1]}),
+    )
+    .await
+    .expect("an ordinary escalation once the owner is back");
+    let again = owner_command(o, 9705, "/back").await.unwrap_err();
+    assert!(
+        format!("{again:#}").contains("you are not away"),
+        "{again:#}"
+    );
+
+    // 9. The web toggle is the same setting, through the same entry points.
+    let set = api_post(
+        o,
+        "/api/away",
+        json!({"op": "set", "body": {"until": "2d"}}),
+    )
+    .await;
+    assert!(
+        set["done"].as_str().unwrap().contains("Away until"),
+        "{set}"
+    );
+    let overview = api_get(o, "/api/overview").await;
+    assert!(overview["away"]["until"].is_string(), "{overview}");
+    let (status, refused) = api_post_status(
+        o,
+        "/api/away",
+        json!({"op": "set", "body": {"until": "1999-01-01"}}),
+    )
+    .await;
+    assert_eq!(status, 400, "{refused}");
+    api_post(o, "/api/away", json!({"op": "clear"})).await;
+    assert!(api_get(o, "/api/overview").await["away"].is_null());
+    let cleared: i64 = sqlx::query_scalar(
+        "select count(*) from audit_log where actor = 'owner' and action = 'away.clear'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(cleared, 2);
+
+    // 10. The capture check sees the day that started this: plenty to the owner, no todo.
+    // Over the database's clock, which stamped the rows.
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let days = crate::away::capture_days(
+        o,
+        now - chrono::Duration::hours(1),
+        now + chrono::Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+    assert!(days.iter().any(|d| d.personal >= 2 && d.todos >= 1));
+    assert!(days.iter().all(|d| !d.stalled()), "{days:?}");
+}
+
 /// The end-to-end test, on a thread with a stack big enough to hold it.
 ///
 /// Every `.await` on an `async fn` keeps that function's locals inside the calling future, so
@@ -11324,6 +11653,9 @@ async fn lifecycle() {
     //     assigns.
     Box::pin(node_projects_flow(&o, &db, &chat)).await;
     Box::pin(clone_waits_flow(&o, &db, &chat)).await;
+
+    // 27b. Away: pings silent, new work held, todos still captured, and a catch-up on return.
+    Box::pin(away_flow(&o, &db, &chat)).await;
 
     // 28. Attachments, search and the nightly archive. Last: the archive puts away every done
     //     task, which no earlier flow expects.

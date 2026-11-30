@@ -260,7 +260,9 @@ const SOUND_COOLDOWN_HOURS: i64 = 12;
 /// `notify`, unless a warning about this node at least as bad as `state` already sounded in the
 /// last [`SOUND_COOLDOWN_HOURS`]: then silent. A sounded warning is remembered (in `kv`).
 async fn quieted(o: &Arc<Orchestrator>, node_id: &str, state: DiskState, notify: Notify) -> Notify {
-    if notify != Notify::Sound {
+    // While the owner is away a sounding warning goes out silently (see `away`); remembering it
+    // as sounded would keep the one after their return quiet for hours.
+    if notify != Notify::Sound || o.away.is_away() {
         return notify;
     }
     let key = format!("disk_notice:{node_id}");

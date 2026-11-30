@@ -49,6 +49,9 @@ pub enum Notify {
     Sound,
     /// Everything else: briefs, checklists, progress, queue notes, pointers, FYI items, feeds.
     Silent,
+    /// Sounds even while the owner is away, when every `Sound` is sent silently (see `away`):
+    /// only an urgent escalation they asked to be reached for, and the catch-up on their return.
+    Urgent,
 }
 
 /// How deleting a topic went. Anything other than these two is an ordinary error worth retrying.
