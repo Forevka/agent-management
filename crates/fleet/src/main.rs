@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use fleet_net::{
     Client, ClientConfig, EndpointAddr, InviteTicket, RelayChoice, SecretKey, Server, bind_endpoint,
 };
@@ -137,7 +137,11 @@ fn main() -> Result<()> {
 }
 
 fn real_main() -> Result<()> {
-    let cli = Cli::parse();
+    // In an agent session (the node sets `FLEET_ROLE`), help shows that session only its own
+    // commands (`agent_cli::for_role`); everything parses as before either way.
+    let role = std::env::var("FLEET_ROLE").ok();
+    let matches = fleet_node::agent_cli::for_role(Cli::command(), role.as_deref()).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // Logs go to stderr: for `fleet mcp`, stdout is the protocol channel.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

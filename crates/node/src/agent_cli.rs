@@ -1708,10 +1708,311 @@ async fn attach_file(
     Ok(0)
 }
 
+/// Whether a session of `role` is shown the `fleet agent` command at `path` ("feed share") in
+/// its help.
+///
+/// The orchestrator decides what it accepts (`tools::handle`, from the caller's agent and task,
+/// never from this), so this only keeps a session's help to what it may use. Shown every command,
+/// an agent reaches for ones it will be refused: a worker that read `fleet agent --help` tried
+/// `propose-reply`, `tasks` and `projects` on 2026-12-01. Keep it in step with the gates there.
+fn shown(role: &str, path: &str) -> bool {
+    use crate::skill::{PLANNER_ROLE, RETRO_ROLE, SECRETARY_ROLE};
+    use crate::tools::BRAIN_ROLE;
+    // What the secretary and the retrospective may read (the orchestrator's `read_only`).
+    const READS: &[&str] = &[
+        "feed read",
+        "feed search",
+        "workflow list",
+        "memory retain",
+        "memory recall",
+        "memory reflect",
+        "memory banks",
+        "people",
+    ];
+    const SECRETARY: &[&str] = &[
+        "todo add",
+        "todo list",
+        "todo update",
+        "escalate",
+        "digest post",
+        "rule add",
+        "rule list",
+        "rule remove",
+        "triage",
+        "reply-draft",
+    ];
+    const RETRO: &[&str] = &[
+        "retro propose",
+        "retro finish",
+        "retro task",
+        "retro person",
+        "admin show",
+    ];
+    const PLANNER: &[&str] = &[
+        "estimate submit",
+        "estimate review",
+        "jira issue",
+        "jira search",
+        "memory recall",
+    ];
+    const WORKER: &[&str] = &[
+        "milestones",
+        "done",
+        "skip",
+        "ask",
+        "close-question",
+        "link",
+        "external",
+        "attach",
+        "detach",
+        "attachments",
+        "tell",
+        "post",
+        "complete",
+        "workflow-finish",
+        "feed read",
+        "feed search",
+        "memory retain",
+        "memory recall",
+        "memory reflect",
+        "memory banks",
+        "workflow list",
+        "wake set",
+        "wake list",
+        "wake cancel",
+        "jira issue",
+        "jira search",
+        "jira sprint",
+        "jira check",
+        "people",
+        "tasks",
+        "propose-reply",
+        "estimate revise",
+    ];
+    // The orchestrator has every command but the other sessions' own and a task's own lifecycle,
+    // which its standing session has none of: it answers the owner with `reply`.
+    const NOT_BRAIN: &[&str] = &[
+        "milestones",
+        "done",
+        "skip",
+        "close-question",
+        "post",
+        "complete",
+        "workflow-finish",
+        "estimate revise",
+        "estimate submit",
+        "estimate review",
+    ];
+    match role {
+        SECRETARY_ROLE => READS.contains(&path) || SECRETARY.contains(&path),
+        RETRO_ROLE => READS.contains(&path) || RETRO.contains(&path),
+        PLANNER_ROLE => PLANNER.contains(&path),
+        BRAIN_ROLE => {
+            !NOT_BRAIN.contains(&path) && !SECRETARY.contains(&path) && !path.starts_with("retro")
+        }
+        _ => WORKER.contains(&path),
+    }
+}
+
+/// The `fleet` command line as a session of `role` sees it in its help: only its own `fleet
+/// agent` commands, under a line saying so, and none of the node's own (`node`, `join`, the
+/// orchestrator's), whose options are the node's business too. Everything still parses: what the
+/// fleet accepts is the orchestrator's to say. `None` (a person at a shell, no `FLEET_ROLE`):
+/// unchanged. `cli` must have the global `data_dir` and `relay` arguments of the `fleet` binary.
+pub fn for_role(cli: clap::Command, role: Option<&str>) -> clap::Command {
+    let Some(role) = role.map(str::trim).filter(|r| !r.is_empty()) else {
+        return cli;
+    };
+    let role = role.to_owned();
+    let worker = ![
+        crate::tools::BRAIN_ROLE,
+        crate::skill::SECRETARY_ROLE,
+        crate::skill::RETRO_ROLE,
+        crate::skill::PLANNER_ROLE,
+    ]
+    .contains(&role.as_str());
+    let roots: Vec<String> = cli
+        .get_subcommands()
+        .map(|c| c.get_name().to_owned())
+        .collect();
+    let mut cli = cli
+        .mut_arg("data_dir", |a| a.hide(true))
+        .mut_arg("relay", |a| a.hide(true))
+        .before_help("In an agent session, `fleet agent help` lists what you can do.");
+    for name in roots {
+        // A worker reads its task's secrets with `fleet secret`; nothing else of the node's is
+        // a session's.
+        let keep = name == "agent" || (worker && name == "secret");
+        cli = cli.mut_subcommand(&name, |c| c.hide(!keep));
+    }
+    cli.mut_subcommand("agent", |agent| {
+        let names: Vec<String> = agent
+            .get_subcommands()
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        let mut agent = agent.before_help(format!(
+            "Your commands (role: {role}). `fleet agent help <command>` shows one in full, e.g. \
+             `fleet agent help ask` or `fleet agent help feed read`."
+        ));
+        for name in names {
+            agent = agent.mut_subcommand(&name, |c| for_path(c, &role, &name));
+        }
+        agent
+    })
+}
+
+/// Hides what `role` is not shown under `path`: a command, or a group whose every command is
+/// hidden.
+fn for_path(c: clap::Command, role: &str, path: &str) -> clap::Command {
+    let children: Vec<String> = c
+        .get_subcommands()
+        .map(|s| s.get_name().to_owned())
+        .collect();
+    if children.is_empty() {
+        return c.hide(!shown(role, path));
+    }
+    let mut any = false;
+    let mut c = c;
+    for child in children {
+        let show = shown(role, &format!("{path} {child}"));
+        any |= show;
+        c = c.mut_subcommand(&child, |s| s.hide(!show));
+    }
+    c.hide(!any)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// The `fleet` command line's shape, as far as help for a session goes.
+    fn fleet_cli() -> clap::Command {
+        let cli = clap::Command::new("fleet")
+            .arg(clap::Arg::new("data_dir").long("data-dir").global(true))
+            .arg(clap::Arg::new("relay").long("relay").global(true))
+            .subcommand(clap::Command::new("node").about("Run as a node"))
+            .subcommand(clap::Command::new("secret").about("Read task secrets"));
+        cli.subcommand(AgentCmd::augment_subcommands(
+            clap::Command::new("agent").subcommand_required(true),
+        ))
+    }
+
+    /// The help a session of `role` gets for `fleet` followed by `path`.
+    fn help(role: Option<&str>, path: &[&str]) -> String {
+        let mut cli = for_role(fleet_cli(), role);
+        cli.build();
+        let mut cmd = &mut cli;
+        for p in path {
+            cmd = cmd.find_subcommand_mut(p).unwrap();
+        }
+        cmd.render_help().to_string()
+    }
+
+    /// Whether a help text lists `name` as a command (a line starting with it).
+    fn lists(help: &str, name: &str) -> bool {
+        help.lines()
+            .any(|l| l.split_whitespace().next() == Some(name))
+    }
+
+    /// Each session sees its own commands and nothing it would be refused; a person at a shell
+    /// sees them all.
+    #[test]
+    fn help_shows_a_session_its_own_commands() {
+        let worker = help(Some("implementor"), &["agent"]);
+        assert!(
+            worker.contains("Your commands (role: implementor)"),
+            "{worker}"
+        );
+        for mine in [
+            "ask",
+            "close-question",
+            "propose-reply",
+            "tasks",
+            "feed",
+            "estimate",
+        ] {
+            assert!(lists(&worker, mine), "{mine}: {worker}");
+        }
+        for not in [
+            "create-task",
+            "projects",
+            "agents",
+            "todo",
+            "retro",
+            "admin",
+            "reply",
+        ] {
+            assert!(!lists(&worker, not), "{not}: {worker}");
+        }
+        let feed = help(Some("implementor"), &["agent", "feed"]);
+        assert!(lists(&feed, "read") && !lists(&feed, "share"), "{feed}");
+        let estimate = help(Some("implementor"), &["agent", "estimate"]);
+        assert!(
+            lists(&estimate, "revise") && !lists(&estimate, "submit"),
+            "{estimate}"
+        );
+
+        let brain = help(Some(crate::tools::BRAIN_ROLE), &["agent"]);
+        for mine in [
+            "create-task",
+            "send-to-task",
+            "admin",
+            "reply",
+            "projects",
+            "tasks",
+        ] {
+            assert!(lists(&brain, mine), "{mine}: {brain}");
+        }
+        for not in ["todo", "retro", "milestones", "complete", "escalate"] {
+            assert!(!lists(&brain, not), "{not}: {brain}");
+        }
+        assert!(lists(
+            &help(Some(crate::tools::BRAIN_ROLE), &["agent", "feed"]),
+            "share"
+        ));
+
+        let secretary = help(Some(crate::skill::SECRETARY_ROLE), &["agent"]);
+        for mine in ["todo", "escalate", "triage", "feed", "people"] {
+            assert!(lists(&secretary, mine), "{mine}: {secretary}");
+        }
+        for not in ["ask", "milestones", "create-task", "jira"] {
+            assert!(!lists(&secretary, not), "{not}: {secretary}");
+        }
+        let retro = help(Some(crate::skill::RETRO_ROLE), &["agent"]);
+        assert!(lists(&retro, "retro") && lists(&retro, "admin") && !lists(&retro, "todo"));
+        let admin = help(Some(crate::skill::RETRO_ROLE), &["agent", "admin"]);
+        assert!(
+            lists(&admin, "show") && !lists(&admin, "node-revoke"),
+            "{admin}"
+        );
+        let planner = help(Some(crate::skill::PLANNER_ROLE), &["agent"]);
+        assert!(
+            lists(&planner, "estimate") && lists(&planner, "jira"),
+            "{planner}"
+        );
+        assert!(
+            !lists(&planner, "ask") && !lists(&planner, "post"),
+            "{planner}"
+        );
+
+        // `fleet --help` in a session points at `fleet agent help`, without the node's own.
+        let root = help(Some("implementor"), &[]);
+        assert!(root.contains("`fleet agent help`"), "{root}");
+        assert!(lists(&root, "agent") && lists(&root, "secret") && !lists(&root, "node"));
+        assert!(!root.contains("--data-dir"), "{root}");
+        assert!(!lists(&help(Some("secretary"), &[]), "secret"));
+
+        // Outside a session, everything.
+        let all = help(None, &["agent"]);
+        for name in ["ask", "create-task", "todo", "retro"] {
+            assert!(lists(&all, name), "{name}");
+        }
+        // Hidden commands still parse: refusing them is the orchestrator's to do.
+        let parsed = for_role(fleet_cli(), Some("implementor"))
+            .try_get_matches_from(["fleet", "agent", "projects"]);
+        assert!(parsed.is_ok());
+    }
 
     #[derive(Parser)]
     struct T {

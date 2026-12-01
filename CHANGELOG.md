@@ -7,6 +7,19 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **`fleet agent help` shows each session its own commands.** In an agent session it lists only
+  what that role may use, and `fleet agent help <command>` explains one. A worker no longer sees
+  the orchestrator's commands, the brain no longer sees a task's own, and the secretary, the
+  retrospective and a planner see theirs. Hidden commands still parse; the orchestrator still
+  decides what it accepts.
+  - `fleet --help` in a session points at `fleet agent help` and leaves out the node's own
+    commands and options.
+  - Every role's skill says to look there before guessing a command.
+  - Run from a shell with no `FLEET_ROLE`, the help lists everything, as before.
+  - Nodes take it with their automatic update.
+
+## v0.2.37 — 2026-12-02
+
 - **An agent's question answered another way leaves your board.** When you answer an agent's
   question by telling the orchestrator, or by writing in the task's topic instead of answering
   its card, the agent gets the answer, but until now the question stayed open. The task sat in

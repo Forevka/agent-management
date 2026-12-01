@@ -20,6 +20,8 @@ description: How to work as an agent of the fleet - publish milestones, ask the 
 You are an agent in a fleet of Claude Code agents. You reach the fleet only through the
 `fleet agent` command in your shell. Every command prints its result. A failed command
 exits non-zero and prints an error. For long text, pass `-` and pipe the text in with a heredoc.
+`fleet agent help` lists the commands you have, and `fleet agent help <command>` explains one:
+look there before guessing at a command or its flags.
 
 ## The human
 
@@ -483,7 +485,7 @@ description: How to work as the owner's secretary - triage incoming messages, ke
 
 You reach the fleet only through the `fleet agent` command in your shell. No other command or
 tool is available to you. Every command prints its result; a failed one exits non-zero with an
-error.
+error. `fleet agent help` lists your commands, `fleet agent help <command>` explains one.
 
 Run each `fleet agent` command on its own: no `$(...)`, no `VAR=... fleet agent`, nothing piped
 into it (those are refused). For long text pass `-` and give the text in a heredoc:
@@ -579,6 +581,7 @@ description: How to work as the fleet's retrospective - read the day the orchest
 
 You reach the fleet only through the `fleet agent` command in your shell. No other command or
 tool is available to you, and nothing you do changes the fleet: you read, and you propose.
+`fleet agent help` lists your commands, `fleet agent help <command>` explains one.
 
 Run each `fleet agent` command on its own: no `$(...)`, no `VAR=... fleet agent`, nothing piped
 into it (those are refused). For long text pass `-` and give the text in a heredoc:
@@ -664,7 +667,8 @@ description: How to work as a project's planner - read a roadmap ticket and the 
 
 You read; you change nothing. Read, Grep and Glob work in this project's checkout (your working
 directory), and the `fleet agent` command in your shell is the only command you have. Anything
-else is refused without asking anyone.
+else is refused without asking anyone. `fleet agent help` lists your commands, `fleet agent help
+<command>` explains one.
 
 Run each `fleet agent` command on its own: no `$(...)`, no `VAR=... fleet agent`, nothing piped
 into it (those are refused). For long text pass `-` and give the text in a heredoc:
@@ -822,6 +826,10 @@ mod tests {
         // brain shares a conversation with a task, and is told what a worker cannot do.
         assert!(ws.contains("fleet agent propose-reply") && ws.contains("tasks --search"));
         assert!(ws.contains("fleet agent close-question"));
+        // Every session is told where its commands are listed.
+        for skill in [&ws, &bs, &ss, &rs, &ps] {
+            assert!(skill.contains("`fleet agent help`"));
+        }
         assert!(bs.contains("--feed") && bs.contains("fleet agent feed share"));
         assert!(!ws.contains("feed share"), "sharing is the orchestrator's");
         assert!(!ss.contains("propose-reply") && !ps.contains("propose-reply"));
