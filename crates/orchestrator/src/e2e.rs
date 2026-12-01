@@ -11557,8 +11557,9 @@ async fn capture_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat)
     );
 
     // 7. Why: the retrospective reads the day, message by message, through its own tool gate.
+    //    The day the aged messages are stamped with, read from them, not worked out again.
     let day: String = sqlx::query_scalar(
-        "select to_char((now() - interval '3 hours') at time zone $1, 'YYYY-MM-DD')",
+        "select to_char(created_at at time zone $1, 'YYYY-MM-DD') from feed_messages where msg_id = 'cap-v1'",
     )
     .bind(&o.cfg.secretary.timezone)
     .fetch_one(db)
@@ -11598,6 +11599,12 @@ async fn capture_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat)
     );
     assert_eq!(by("D-cap-bob", "cap-b1")["outcome"], "the owner answered");
     assert_eq!(by("D-cap-jira", "cap-j1")["app"], true);
+    assert_eq!(
+        by("D-cap-jira", "cap-j1")["counts_for_the_alert"],
+        false,
+        "an app's message never counts for the alert"
+    );
+    assert_eq!(by("D-cap-vic", "cap-v1")["counts_for_the_alert"], true);
     assert_eq!(by("D-cap-dana", "cap-d1")["reached_the_secretary"], false);
     assert!(
         v["check"]["to_owner_from_apps"].as_i64().unwrap() >= 1,

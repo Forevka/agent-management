@@ -30,7 +30,7 @@ below is one release. How to add to this file is in `CLAUDE.md`
     "never reached the secretary".
 
   It (and the brain) can look closer with three new read-only views:
-  - `admin show capture [day]`: every message to you that day, with what came of it;
+  - `admin show capture [day]`: the messages to you that day (the latest 200), with what came of each;
   - `admin show triage [day]`: the day's triage log;
   - `admin show secretary`: away and its changes, active rules, notes, open todo titles.
 
