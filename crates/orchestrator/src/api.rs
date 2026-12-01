@@ -379,6 +379,8 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
     let links = crate::links::of_tasks(&o, &ids).await?;
     // And what each has produced, so a card can say there is something to open.
     let attachments = crate::attachments::of_tasks(&o, &ids).await?;
+    // The ticket each works on, with its estimate and what the work has taken so far.
+    let tickets = crate::estimates::TaskTickets::load(&o, &ids).await?;
     let cards: Vec<Value> = rows
         .iter()
         .map(|t| {
@@ -414,6 +416,7 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
                 Some((_, at, condition)) => json!({"at": at, "condition": condition}),
                 None => Value::Null,
             };
+            v["ticket"] = tickets.json(&t.id);
             v["brief"] = json!(crate::chat::clip(&t.brief, 240));
             // When the state on the card began, so it can count up: a run's own start while it
             // runs, and otherwise the last thing that happened to it.
@@ -629,6 +632,9 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
             .await?
             .first(),
     );
+    v["ticket"] = crate::estimates::TaskTickets::load(&o, std::slice::from_ref(&t.id))
+        .await?
+        .json(&t.id);
     Ok(Json(json!({
         "task": v,
         "milestones": milestones.iter().map(|(i, title, done)| json!({"idx": i, "title": title, "done": done})).collect::<Vec<_>>(),

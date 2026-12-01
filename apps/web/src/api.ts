@@ -118,6 +118,18 @@ export type Task = {
   topic_id?: number | null
   /** What its runs have cost so far, all together; `null` before the first turn ended. */
   cost?: TaskCost | null
+  /** The ticket it works on, with that ticket's estimate; `null` for a task with none. */
+  ticket?: TaskTicket | null
+}
+
+/** A task's ticket (the roadmap's, else a Jira link of its own project), its estimate and its
+ *  latest ask for one, and what the task's work has taken so far, measured as `Actual` is. */
+export type TaskTicket = {
+  project: string
+  key: string
+  estimate: Estimate | null
+  estimate_request: EstimateRequest | null
+  progress: { tokens: number; active_minutes: number | null } | null
 }
 
 /** What a task's runs cost: dollars at API prices, every kind of token, turns. */

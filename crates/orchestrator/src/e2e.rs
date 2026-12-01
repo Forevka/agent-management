@@ -3072,6 +3072,113 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         sqlx::query(q).execute(db).await.unwrap();
     }
 
+    // The board and a task's page show the ticket each task works on, with its estimate: the
+    // roadmap's ticket (started or adopted), else a Jira link to a ticket of the task's own
+    // project that the fleet knows: the owner's and the orchestrator's links before an agent's,
+    // then one with an estimate. A link to a ticket it does not know names nothing. ROAD-40 is
+    // a ticket in the copy of Jira, not on the roadmap and not estimated.
+    sqlx::query(
+        "insert into jira_issues (project, site, jira_key, summary)
+         values ('road', 'x', 'ROAD-40', 'Known, never estimated')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into tasks (id, project, title, brief, status)
+         values ('road-LINKED', 'road', 'Linked', '', 'stopped'),
+                ('road-ORCH', 'road', 'Linked by the orchestrator', '', 'stopped'),
+                ('road-UNKNOWN', 'road', 'Unknown', '', 'stopped'),
+                ('demo-OTHER', 'demo', 'Another project''s ticket', '', 'stopped')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into task_links (task_id, kind, ref, added_by)
+         values ('road-LINKED', 'jira', 'ROAD-999', 'agent'), ('road-LINKED', 'jira', 'ROAD-40', 'agent'),
+                ('road-LINKED', 'jira', 'ROAD-2', 'agent'),
+                ('road-ORCH', 'jira', 'ROAD-2', 'agent'), ('road-ORCH', 'jira', 'ROAD-40', 'orchestrator'),
+                ('road-UNKNOWN', 'jira', 'ROAD-999', 'agent'),
+                ('demo-OTHER', 'jira', 'ROAD-2', 'orchestrator'),
+                ('road-ROAD-1', 'jira', 'ROAD-2', 'orchestrator')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    // ROAD-40 is being estimated.
+    sqlx::query(
+        "insert into estimate_requests (project, jira_key, asked_of, requested_by)
+         values ('road', 'ROAD-40', 'brain', 'owner')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let road2: i16 = sqlx::query_scalar(
+        "select points from ticket_estimates where project = 'road' and jira_key = 'ROAD-2'
+          order by id desc limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let board = api_get(o, "/api/board").await;
+    let card = |id: &str| {
+        board["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is not on the board: {board}"))
+    };
+    let road1 = card("road-ROAD-1");
+    assert_eq!(
+        road1["ticket"]["key"], "ROAD-1",
+        "the roadmap's, not a link: {road1}"
+    );
+    assert_eq!(road1["ticket"]["project"], "road", "{road1}");
+    assert!(road1["ticket"]["estimate"].is_object(), "{road1}");
+    assert_eq!(
+        road1["ticket"]["progress"],
+        json!({"tokens": 0, "active_minutes": 0}),
+        "nothing ran yet: {road1}"
+    );
+    assert_eq!(card(&by_hand.id)["ticket"]["key"], "ROAD-5", "adopted");
+    let linked = card("road-LINKED");
+    assert_eq!(
+        linked["ticket"]["key"], "ROAD-2",
+        "the estimated one: {linked}"
+    );
+    assert_eq!(linked["ticket"]["estimate"]["points"], road2, "{linked}");
+    let orch = card("road-ORCH");
+    assert_eq!(
+        orch["ticket"]["key"], "ROAD-40",
+        "the orchestrator's: {orch}"
+    );
+    assert_eq!(orch["ticket"]["estimate"], Value::Null, "{orch}");
+    assert_eq!(
+        orch["ticket"]["estimate_request"]["state"], "asked",
+        "{orch}"
+    );
+    assert_eq!(card("road-UNKNOWN")["ticket"], Value::Null);
+    assert_eq!(
+        card("demo-OTHER")["ticket"],
+        Value::Null,
+        "not demo's ticket"
+    );
+    let page = api_get(o, "/api/tasks/road-LINKED").await;
+    assert_eq!(page["task"]["ticket"]["key"], "ROAD-2", "{page}");
+    let page = api_get(o, "/api/tasks/road-UNKNOWN").await;
+    assert_eq!(page["task"]["ticket"], Value::Null, "{page}");
+    for q in [
+        "delete from tasks where id in ('road-LINKED', 'road-ORCH', 'road-UNKNOWN', 'demo-OTHER')",
+        "delete from task_links where task_id = 'road-ROAD-1' and ref = 'ROAD-2'",
+        "delete from estimate_requests where jira_key = 'ROAD-40'",
+        "delete from jira_issues where jira_key = 'ROAD-40'",
+    ] {
+        sqlx::query(q).execute(db).await.unwrap();
+    }
+
     // Done with this project: its tasks are stopped so nothing later waits on them. A stop is
     // where a task's work ends, though no run of it was going.
     for id in ["road-ROAD-1", by_hand.id.as_str()] {
@@ -10198,6 +10305,17 @@ async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         (actual.active_minutes, actual.owner_wait_minutes),
         (Some(1), 4),
         "{actual:?}"
+    );
+    // The board's measure of the work so far is the estimate's own.
+    let progress = crate::estimates::progress_of(o, std::slice::from_ref(&id))
+        .await
+        .unwrap();
+    assert_eq!(
+        progress.get(&id).copied(),
+        Some(crate::estimates::Progress {
+            tokens: actual.tokens,
+            active_minutes: actual.active_minutes,
+        })
     );
     sqlx::query("delete from human_items where task_id = $1 and kind in ('permission', 'ask')")
         .bind(&id)

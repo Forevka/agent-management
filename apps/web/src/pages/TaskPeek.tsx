@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Facts } from '@/components/fx/table'
@@ -8,7 +8,7 @@ import { CheckIcon } from '@/components/fx/icons'
 import { ProjectTag } from '@/components/fx/project'
 import type { TaskDetail as Detail } from '../api'
 import { ActionButton, Loaded, Pre, StatusBadge, When, useApi } from '../ui'
-import { BUILTIN, FINISHED, ItemCard, MessageBox, isOpen } from './TaskDetail'
+import { BUILTIN, FINISHED, ItemCard, MessageBox, TicketEstimate, isOpen } from './TaskDetail'
 import { COST_NOTE, costLine } from '../usage'
 
 /*
@@ -81,6 +81,9 @@ export function TaskPeek({ id, onKey }: { id: string; /** Its F-key once known, 
                   ['Node', t.node ?? '—'],
                   ['Created', <When at={t.created_at} />],
                   ['Cost', <span title={COST_NOTE}>{costLine(t.cost)}</span>],
+                  ...(t.ticket
+                    ? [['Estimate', <TicketEstimate task={t} onAsked={() => void state.reload()} />] as [string, ReactNode]]
+                    : []),
                 ]}
               />
 

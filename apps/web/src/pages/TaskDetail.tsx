@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -14,6 +14,7 @@ import { ArrowLeftIcon, CheckIcon, ExternalIcon } from '@/components/fx/icons'
 import { AttachForm, AttachmentList } from '@/components/fx/attachments'
 import { Note } from '@/components/fx/note'
 import { ProjectTag } from '@/components/fx/project'
+import { EstimateStatus, progressLines } from '@/components/fx/estimate'
 import * as api from '../api'
 import type { Agents, Events, Item, Task, TaskDetail as Detail, TaskLink } from '../api'
 import { ActionButton, Duration, ErrorNote, Loaded, Pre, StatusBadge, When, useApi } from '../ui'
@@ -27,6 +28,43 @@ export const BUILTIN = ['brain', 'secretary', 'retro']
 export const FINISHED = ['done', 'stopped', 'failed']
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+/// A task's ticket and that ticket's estimate: its points with the whole estimate and the work so
+/// far on hover, a spinner while it is being estimated, or a dash and the button that asks for one
+/// (the roadmap's own ask, so the planner or the orchestrator answers as it does there).
+export function TicketEstimate({ task: t, onAsked }: { task: Task; onAsked: () => void }) {
+  const [error, setError] = useState<string | null>(null)
+  const k = t.ticket
+  if (!k) return <>—</>
+  return (
+    <Row gap="2">
+      <Text size="1" tone="muted" mono>
+        {k.key}
+      </Text>
+      <EstimateStatus
+        e={k.estimate}
+        request={k.estimate_request}
+        more={progressLines(k.estimate, k.progress, FINISHED.includes(t.status))}
+        onRequest={async () => {
+          setError(null)
+          try {
+            await api.act('/api/roadmap', 'estimate_request', { project: k.project, key: k.key })
+            onAsked()
+            return true
+          } catch (e) {
+            setError(message(e))
+            return false
+          }
+        }}
+      />
+      {error && (
+        <Text size="1" tone="danger">
+          {error}
+        </Text>
+      )}
+    </Row>
+  )
+}
 
 /// A link's URL, only when it is one a browser should open. The server only ever stores http(s)
 /// URLs, but a link is text someone else wrote, so the page checks again rather than trust it.
@@ -466,6 +504,9 @@ export default function TaskDetail() {
                       'Cost',
                       <span title={COST_NOTE}>{costLine(d.task.cost)}</span>,
                     ],
+                    ...(d.task.ticket
+                      ? [['Estimate', <TicketEstimate task={d.task} onAsked={() => void state.reload()} />] as [string, ReactNode]]
+                      : []),
                   ]}
                 />
               </CardContent>

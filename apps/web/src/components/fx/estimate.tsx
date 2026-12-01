@@ -79,28 +79,54 @@ export function estimateHint(e: EstimateData | null | undefined): string {
   return lines.join('\n')
 }
 
-/** The points, with the whole estimate on hover. */
-export function EstimateBadge({ e }: { e: EstimateData | null | undefined }) {
+/** What a task's work has taken so far (`progress`), held against its ticket's estimate. */
+export type ProgressData = { tokens: number; active_minutes: number | null }
+
+/** The work so far against the forecast, as a line for the estimate's hover: "So far" while the
+ *  task goes on, "Used" once it finished. Nothing when there is no task to measure. */
+export function progressLines(e: EstimateData | null | undefined, p: ProgressData | null | undefined, finished: boolean): string[] {
+  if (!p) return []
+  if (p.tokens === 0 && !p.active_minutes) return [finished ? 'Finished with no work measured' : 'No work on it yet']
+  const of = (planned: string | null) => (planned ? ` of ~${planned}` : '')
+  const parts = [`${tokensText(p.tokens)}${of(e?.tokens != null ? tokensText(e.tokens) : null)} tokens`]
+  if (p.active_minutes != null) parts.push(`${minutesText(p.active_minutes)}${of(e?.minutes != null ? minutesText(e.minutes) : null)} of agent time`)
+  return [`${finished ? 'Used' : 'So far'}: ${parts.join(' · ')}`]
+}
+
+/** The whole estimate in a few lines, and any lines after it (the work so far): what a hover over
+ *  the points shows. */
+export function EstimateCard({ e, more, ticket }: { e: EstimateData | null | undefined; more?: string[]; /** The ticket's key, above it all */ ticket?: string }) {
+  return (
+    <div className="fx-est__card">
+      <style href="fx-estimate" precedence="default">
+        {css}
+      </style>
+      {ticket && <p data-ticket="">{ticket}</p>}
+      {estimateHint(e)
+        .split('\n')
+        .map((l, i) => (
+          <p key={i} data-first={i === 0 ? '' : undefined}>
+            {l}
+          </p>
+        ))}
+      {(more ?? []).map((l, i) => (
+        <p key={`more-${i}`} data-more={i === 0 ? '' : undefined}>
+          {l}
+        </p>
+      ))}
+    </div>
+  )
+}
+
+/** The points, with the whole estimate (and `more`, such as the work so far) on hover. */
+export function EstimateBadge({ e, more }: { e: EstimateData | null | undefined; more?: string[] }) {
   const label = e?.points != null ? `${e.points} pts` : e ? `${e.usage}%` : '—'
   return (
     <>
       <style href="fx-estimate" precedence="default">
         {css}
       </style>
-      <HoverCard
-        width={300}
-        content={
-          <div className="fx-est__card">
-            {estimateHint(e)
-              .split('\n')
-              .map((l, i) => (
-                <p key={i} data-first={i === 0 ? '' : undefined}>
-                  {l}
-                </p>
-              ))}
-          </div>
-        }
-      >
+      <HoverCard width={300} content={<EstimateCard e={e} more={more} />}>
         <button type="button" className="fx-est__badge">
           {label}
         </button>
@@ -153,11 +179,14 @@ export function EstimateStatus({
   e,
   request,
   onRequest,
+  more,
 }: {
   e: EstimateData | null | undefined
   request: EstimateRequestData | null | undefined
   /** Asks for an estimate; true when the ask went out. Absent: no button. */
   onRequest?: () => Promise<boolean>
+  /** Lines the points' hover adds after the estimate (the work so far). */
+  more?: string[]
 }) {
   const [busy, setBusy] = useState(false)
   // After an ask went out, the button stays off until the page shows that ask (a newer one than
@@ -181,7 +210,7 @@ export function EstimateStatus({
       </span>
     )
   }
-  if (e?.points != null) return <EstimateBadge e={e} />
+  if (e?.points != null) return <EstimateBadge e={e} more={more} />
   const failed = request?.state === 'failed'
   return (
     <span className="fx-est__status" data-state="none">
@@ -353,4 +382,6 @@ const css = /* css */ `
 .fx-est__card { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; line-height: 18px; color: var(--aui-muted, #737373); overflow-wrap: anywhere; }
 .fx-est__card > p { margin: 0; }
 .fx-est__card > p[data-first] { color: var(--aui-ink, #171717); font-weight: 600; }
+.fx-est__card > p[data-ticket] { font-family: var(--aui-font-mono, ui-monospace, monospace); font-size: 11.5px; }
+.fx-est__card > p[data-more] { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--aui-border, #e5e5e5); color: var(--aui-ink, #171717); }
 `

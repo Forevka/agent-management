@@ -1,5 +1,6 @@
 import type { MouseEvent, ReactNode } from 'react'
 import { Link, type To } from 'react-router-dom'
+import { HoverCard } from '@/components/ui/hover-card'
 
 /*
  * Board – the fleet's work as columns of cards.
@@ -102,8 +103,9 @@ export type BoardCardProps = {
   /** The one line that says where this stands: an icon, a word, and usually a duration. */
   state: ReactNode
   tone?: BoardTone
-  /** The small counts along the bottom. */
-  facts?: { icon: ReactNode; value: ReactNode; title: string }[]
+  /** The small counts along the bottom. One with `hover` shows that on hover instead of `title`:
+   *  more than a tooltip holds (a ticket's whole estimate). */
+  facts?: { icon: ReactNode; value: ReactNode; title: string; hover?: ReactNode }[]
   /** What this task is about outside the fleet: tickets, merge requests, pages. */
   links?: { key: string; label: string; title: string; url?: string | null }[]
   /** Its project's colour (a palette name): a stripe down the card's left edge. */
@@ -129,7 +131,21 @@ export function BoardCard({
   const chips = links?.slice(0, CHIPS) ?? []
   const more = (links?.length ?? 0) - chips.length
   return (
-    <Link className="fx-card" data-tone={tone} data-project={project} to={to} onClick={onClick}>
+    <Link
+      className="fx-card"
+      data-tone={tone}
+      data-project={project}
+      to={to}
+      onClick={(e) => {
+        // A fact's hover card opens inside this link (it is not portalled): a click anywhere in
+        // it, padding included, is reading, not a click on the task.
+        if (e.target instanceof Element && e.target.closest('.fx-card__hover')) {
+          e.preventDefault()
+          return
+        }
+        onClick?.(e)
+      }}
+    >
       <span className="fx-card__head">
         <span className="fx-card__title">
           {mark && <span className="fx-card__mark">{mark}</span>}
@@ -158,12 +174,20 @@ export function BoardCard({
       <span className="fx-card__state">{state}</span>
       {facts && facts.length > 0 && (
         <span className="fx-card__facts">
-          {facts.map((f, i) => (
-            <span className="fx-card__fact" key={i} title={f.title}>
-              <span className="fx-card__fact-icon">{f.icon}</span>
-              {f.value}
-            </span>
-          ))}
+          {facts.map((f, i) => {
+            const fact = (
+              <span className="fx-card__fact" key={i} title={f.hover ? undefined : f.title} data-hover={f.hover ? '' : undefined}>
+                <span className="fx-card__fact-icon">{f.icon}</span>
+                {f.value}
+              </span>
+            )
+            if (!f.hover) return fact
+            return (
+              <HoverCard key={i} width={300} className="fx-card__hover" content={f.hover}>
+                {fact}
+              </HoverCard>
+            )
+          })}
         </span>
       )}
     </Link>
@@ -556,7 +580,8 @@ const css = /* css */ `
 
 .fx-card__facts {
   display: flex;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 6px 14px;
   margin-top: 2px;
   padding-top: 9px;
   border-top: 1px solid var(--aui-border, #e5e5e5);
@@ -575,6 +600,19 @@ const css = /* css */ `
   display: inline-flex;
   font-size: 13px;
   opacity: 0.8;
+}
+
+/* Its hover card sits inside the card's link: it reads as text, not as the link. */
+.fx-card__hover {
+  cursor: auto;
+}
+
+/* A fact with more to it on hover reads like the roadmap's points: dotted, and a help cursor. */
+.fx-card__fact[data-hover] {
+  cursor: help;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--aui-border-strong, #d4d4d8);
 }
 
 @media (prefers-reduced-motion: reduce) {

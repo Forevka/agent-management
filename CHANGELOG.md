@@ -7,6 +7,22 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **The board shows each task's estimate.** A task working on a ticket shows that ticket's story
+  points on its card, beside the sessions and the cost. Hover over them for the whole estimate
+  (complexity, effort, the forecast of tokens and agent time, who gave it and why), followed by
+  what the work has taken so far against that forecast ("So far: 412k of ~500k tokens · 1 h 35
+  of ~2 h of agent time", or "Used" once the task is finished). While the ticket is being
+  estimated the card shows a spinner with how long since it was asked, and "–" when it has no
+  estimate. The board's list view has the same in a **Size** column.
+
+  The task panel and the task page show it too, in an **Estimate** row, with the **Estimate**
+  button when there is none. The button asks the planner or the orchestrator, as on the roadmap.
+
+  A task's ticket is the one the roadmap started it for. Failing that, it is a Jira link on the
+  task to a ticket of its own project the fleet knows. No migration.
+
+## v0.2.34 — 2026-12-01
+
 - **When people's messages to you go unanswered, you hear of it the same day.** If three or more
   messages from people to you (a direct or group message, or a mention) have waited two hours
   with nothing come of them, the orchestrator posts one alert in the 📋 Inbox, with a sound

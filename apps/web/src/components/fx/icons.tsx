@@ -160,6 +160,15 @@ export const SessionsIcon = (p: IconProps) => (
   </Icon>
 )
 
+/** A ticket's size: a gauge, for its story points. */
+export const PointsIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M4.2 16.4a8.4 8.4 0 1 1 15.6 0" />
+    <path d="m12 13.4 3.6-4.2" />
+    <circle cx="12" cy="14" r="1.2" />
+  </Icon>
+)
+
 /** Checklist progress: how much of the plan is ticked off. */
 export const MilestoneIcon = (p: IconProps) => (
   <Icon {...p}>

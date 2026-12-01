@@ -428,6 +428,150 @@ pub async fn ticket_of_task(o: &Orchestrator, task_id: &str) -> Result<Option<(S
     .await?)
 }
 
+/// Tasks' tickets with their estimates, for the pages that show tasks (the board, a task's page):
+/// one load for a page, then [`TaskTickets::json`] per task.
+#[derive(Debug, Default)]
+pub struct TaskTickets {
+    tickets: HashMap<String, (String, String)>,
+    estimates: HashMap<(String, String), EstimateRow>,
+    asks: HashMap<(String, String), RequestRow>,
+    progress: HashMap<String, Progress>,
+}
+
+/// What a task's work has taken so far, measured as [`actuals`] measures it: what the board holds
+/// against the estimate while the work goes on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Progress {
+    pub tokens: i64,
+    pub active_minutes: Option<i64>,
+}
+
+impl TaskTickets {
+    /// The ticket each of `ids` works on, and that ticket's estimate, latest ask and the task's
+    /// progress. A task's ticket is the one the roadmap started or adopted it for
+    /// (`roadmap_items.task_id`), else a Jira link on it to a ticket of its own project that the
+    /// fleet knows (on the roadmap, in its copy of Jira, or estimated before): the owner's and
+    /// the orchestrator's links before an agent's own, then one with an estimate. A link is an
+    /// agent's claim, which is enough to show an estimate and never enough to change one:
+    /// [`ticket_of_task`] is what a worker's revision goes by.
+    pub async fn load(o: &Orchestrator, ids: &[String]) -> Result<Self> {
+        if ids.is_empty() {
+            return Ok(Self::default());
+        }
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "select t.id, coalesce(r.project, l.project), coalesce(r.jira_key, l.ref)
+               from unnest($1::text[]) t(id)
+               left join lateral (
+                 select ri.project, ri.jira_key from roadmap_items ri
+                  where ri.task_id = t.id order by ri.id desc limit 1) r on true
+               left join lateral (
+                 select k.project, tl.ref from task_links tl join tasks k on k.id = tl.task_id
+                  where r.jira_key is null and tl.task_id = t.id and tl.kind = 'jira'
+                    and (exists (select 1 from jira_issues j
+                                  where j.project = k.project and j.jira_key = tl.ref
+                                    and j.gone_at is null)
+                         or exists (select 1 from roadmap_items x
+                                     where x.project = k.project and x.jira_key = tl.ref)
+                         or exists (select 1 from ticket_estimates e
+                                     where e.project = k.project and e.jira_key = tl.ref))
+                  order by tl.added_by in ('owner', 'orchestrator') desc,
+                           exists (select 1 from ticket_estimates e
+                                    where e.project = k.project and e.jira_key = tl.ref) desc,
+                           tl.id
+                  limit 1) l on true
+              where r.jira_key is not null or l.ref is not null",
+        )
+        .bind(ids)
+        .fetch_all(&o.db)
+        .await?;
+        let tickets: HashMap<String, (String, String)> =
+            rows.into_iter().map(|(t, p, k)| (t, (p, k))).collect();
+        let keys: Vec<(String, String)> = tickets.values().cloned().collect();
+        let with: Vec<String> = tickets.keys().cloned().collect();
+        Ok(Self {
+            estimates: current_of(o, &keys).await?,
+            asks: requests_of(o, &keys).await?,
+            progress: progress_of(o, &with).await?,
+            tickets,
+        })
+    }
+
+    /// The task's ticket, its estimate, its latest ask and what the work has taken so far; null
+    /// for a task with no ticket. The rationale is its first line only, which is all a hover
+    /// shows: the board asks every ten seconds.
+    pub fn json(&self, task_id: &str) -> Value {
+        let Some(t) = self.tickets.get(task_id) else {
+            return Value::Null;
+        };
+        let estimate = self.estimates.get(t).map(|e| {
+            let mut v = e.json();
+            v["rationale"] = json!(
+                e.rationale
+                    .as_deref()
+                    .map(|r| crate::chat::clip(r.lines().next().unwrap_or_default(), 240))
+            );
+            v
+        });
+        json!({
+            "project": t.0, "key": t.1,
+            "estimate": estimate,
+            "estimate_request": self.asks.get(t).map(RequestRow::json),
+            "progress": self.progress.get(task_id).map(|p| json!({
+                "tokens": p.tokens, "active_minutes": p.active_minutes,
+            })),
+        })
+    }
+}
+
+/// [`Progress`] of each of these tasks: fresh tokens, and active minutes (the turns' time less
+/// the answered waits on the owner inside a turn, which a permission prompt holds the turn open
+/// for). [`actuals`] takes its own from here, so the board and a ticket's sheet cannot disagree.
+/// Grouped once over all of them, not a scan per task: the board asks every ten seconds.
+pub async fn progress_of(o: &Orchestrator, ids: &[String]) -> Result<HashMap<String, Progress>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, i64, Option<i64>, i64)> = sqlx::query_as(
+        "with r as (
+           select task_id,
+                  sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)
+                      + coalesce(cache_write_tokens, 0))::bigint as tokens,
+                  coalesce(bool_and(active_ms is not null) filter (where turns is not null), true)
+                    as known,
+                  coalesce(sum(active_ms), 0)::bigint as active_ms
+             from runs where task_id = any($1) group by task_id),
+         w as (
+           select task_id, sum(extract(epoch from answered_at - created_at))::bigint as secs
+             from human_items
+            where task_id = any($1) and blocking
+              and kind in ('question', 'plan', 'permission', 'ask') and state <> 'cancelled'
+              and call_id is not null and answered_at is not null
+            group by task_id)
+         select t.id, coalesce(r.tokens, 0),
+                case when coalesce(r.known, true) then coalesce(r.active_ms, 0) end,
+                coalesce(w.secs, 0)
+           from unnest($1::text[]) t(id)
+           left join r on r.task_id = t.id
+           left join w on w.task_id = t.id",
+    )
+    .bind(ids)
+    .fetch_all(&o.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, tokens, active_ms, wait_in_turn)| {
+            let active_minutes = active_ms.map(|ms| ((ms / 1000 - wait_in_turn).max(0) + 30) / 60);
+            (
+                id,
+                Progress {
+                    tokens,
+                    active_minutes,
+                },
+            )
+        })
+        .collect())
+}
+
 /// What a task's work actually took, measured by the orchestrator, never said by an agent: what
 /// an estimate is held against.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -494,25 +638,17 @@ pub async fn actuals(o: &Orchestrator, task_id: &str) -> Result<Actual> {
     .fetch_optional(&o.db)
     .await?
     .unwrap_or((false, None));
-    #[allow(clippy::type_complexity)]
-    let (runs, turns, tokens, cache_read, cost_usd, active_ms, active_known, reported, first_start): (
-        i64,
+    let (runs, turns, cache_read, cost_usd, reported, first_start): (
         i64,
         i64,
         i64,
         f64,
         i64,
-        bool,
-        i64,
         Option<DateTime<Utc>>,
     ) = sqlx::query_as(&format!(
         "select count(*), coalesce(sum(r.turns), 0)::bigint,
-                coalesce(sum(coalesce(r.input_tokens, 0) + coalesce(r.output_tokens, 0)
-                             + coalesce(r.cache_write_tokens, 0)), 0)::bigint,
                 coalesce(sum(r.cache_read_tokens), 0)::bigint,
                 coalesce(sum(case when r.turns is null then 0 else {} end), 0)::float8,
-                coalesce(sum(r.active_ms), 0)::bigint,
-                coalesce(bool_and(r.active_ms is not null) filter (where r.turns is not null), true),
                 count(*) filter (where r.turns is not null),
                 min(r.started_at) filter (where r.turns is not null)
          from runs r where r.task_id = $1",
@@ -521,14 +657,23 @@ pub async fn actuals(o: &Orchestrator, task_id: &str) -> Result<Actual> {
     .bind(task_id)
     .fetch_one(&o.db)
     .await?;
-    // Waits on the owner, in seconds, each to its answer (or the task's end): all of them, and the
-    // answered ones inside a turn (a permission prompt holds the turn open, so its time is in the
-    // turn's duration once that turn ends; `fleet agent ask` ends the turn, so its time is not).
-    let (wait_all, wait_in_turn): (i64, i64) = sqlx::query_as(
+    // Fresh tokens and the working time, measured where the board measures them.
+    let Progress {
+        tokens,
+        active_minutes,
+    } = progress_of(o, &[task_id.to_owned()])
+        .await?
+        .remove(task_id)
+        .unwrap_or(Progress {
+            tokens: 0,
+            active_minutes: Some(0),
+        });
+    // Waits on the owner, in seconds, each to its answer (or the task's end). An answered one
+    // inside a turn (a permission prompt holds the turn open) is also in the turn's time, which
+    // `progress_of` takes off the working time; `fleet agent ask` ends the turn, so its is not.
+    let wait_all: i64 = sqlx::query_scalar(
         "select coalesce(sum(greatest(extract(epoch from
-                     least(coalesce(answered_at, now()), coalesce($2, now())) - created_at), 0)), 0)::bigint,
-                coalesce(sum(extract(epoch from answered_at - created_at))
-                         filter (where call_id is not null and answered_at is not null), 0)::bigint
+                     least(coalesce(answered_at, now()), coalesce($2, now())) - created_at), 0)), 0)::bigint
          from human_items
          where task_id = $1 and blocking and kind in ('question', 'plan', 'permission', 'ask')
            and state <> 'cancelled'",
@@ -562,7 +707,7 @@ pub async fn actuals(o: &Orchestrator, task_id: &str) -> Result<Actual> {
         tokens,
         cache_read,
         cost_usd,
-        active_minutes: active_known.then(|| ((active_ms / 1000 - wait_in_turn).max(0) + 30) / 60),
+        active_minutes,
         owner_wait_minutes: (wait_all + 30) / 60,
         wall_minutes: first_start.map(|s| ((until - s).num_seconds().max(0) + 30) / 60),
         window_pct: window.filter(|_| window_runs > 0),

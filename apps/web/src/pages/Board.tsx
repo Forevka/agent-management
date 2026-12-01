@@ -6,18 +6,22 @@ import { ProjectDot, useProjectColors } from '@/components/fx/project'
 import type { BoardTone } from '@/components/fx/board'
 import { Page, PageHeader, Row, Stack, Text } from '@/components/fx/layout'
 import { Table } from '@/components/fx/table'
+import { Spinner } from '@/components/ui/spinner'
 import {
   CoinIcon,
   MilestoneIcon,
   PaperclipIcon,
+  PointsIcon,
   SessionsIcon,
   SparkIcon,
   WarningIcon,
 } from '@/components/fx/icons'
+import { EstimateCard, EstimateStatus, estimating, progressLines } from '@/components/fx/estimate'
 import type { BoardTask } from '../api'
 import { Loaded, StatusBadge, When, useApi } from '../ui'
 import { TaskLink, useTaskPeek } from '../peek'
 import { COST_NOTE, costLine, money } from '../usage'
+import { FINISHED } from './TaskDetail'
 
 /*
  * The fleet's work, as a board.
@@ -170,6 +174,8 @@ export default function BoardPage() {
                         url: l.url,
                       }))}
                       facts={[
+                        // Its ticket's size first: what the work was expected to be.
+                        ...estimateFact(t),
                         {
                           icon: <SessionsIcon />,
                           value: t.sessions ?? 0,
@@ -215,6 +221,52 @@ export default function BoardPage() {
       </Loaded>
     </Page>
   )
+}
+
+/**
+ * A card's estimate, for a task with a ticket: the ticket's points, with the whole estimate and
+ * the work so far against it on hover; a spinner and the time since the ask while it is being
+ * estimated; a dash when it has none (the ask is the task panel's or the roadmap's: a button
+ * cannot sit inside a card that is itself a link).
+ */
+function estimateFact(t: BoardTask) {
+  const k = t.ticket
+  if (!k) return []
+  const icon = <PointsIcon />
+  if (estimating(k.estimate, k.estimate_request) && k.estimate_request) {
+    return [
+      {
+        icon,
+        // The fact lays its parts out in a row with a gap, so the two need no wrapper.
+        value: (
+          <>
+            <Spinner size={10} label="Being estimated" />
+            <Elapsed since={k.estimate_request.asked_at} />
+          </>
+        ),
+        title: `${k.key} is being estimated by ${k.estimate_request.asked_of === 'planner' ? 'the planner' : 'the orchestrator'}`,
+      },
+    ]
+  }
+  if (k.estimate?.points != null) {
+    return [
+      {
+        icon,
+        value: `${k.estimate.points} pts`,
+        title: `${k.key}: ${k.estimate.points} points`,
+        hover: <EstimateCard e={k.estimate} ticket={k.key} more={progressLines(k.estimate, k.progress, FINISHED.includes(t.status))} />,
+      },
+    ]
+  }
+  // Said as the roadmap's Size says it: a share of a window guessed with no points is not an
+  // estimate either, but it is something.
+  const why =
+    k.estimate_request?.state === 'failed'
+      ? 'was asked for an estimate and nobody answered'
+      : k.estimate
+        ? `is sized as ${k.estimate.usage}% of a window, with no points`
+        : 'is not estimated yet'
+  return [{ icon, value: '–', title: `${k.key} ${why}; ask for one from the task` }]
 }
 
 /** The colour a card carries: what it means, never decoration. */
@@ -325,6 +377,22 @@ function BoardList({ tasks }: { tasks: BoardTask[] }) {
             ),
         },
         { key: 'agent', header: 'Agent', secondary: true, cell: (t) => <Text size="1">{t.agent ?? '—'}</Text> },
+        {
+          key: 'size',
+          header: 'Size',
+          cell: (t) =>
+            t.ticket ? (
+              <EstimateStatus
+                e={t.ticket.estimate}
+                request={t.ticket.estimate_request}
+                more={progressLines(t.ticket.estimate, t.ticket.progress, FINISHED.includes(t.status))}
+              />
+            ) : (
+              <Text size="1" tone="muted">
+                —
+              </Text>
+            ),
+        },
         {
           key: 'sessions',
           header: 'Sessions',
