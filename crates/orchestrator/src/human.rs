@@ -485,6 +485,33 @@ pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer) -> Result<Strin
             .await?;
     let Some(row) = claimed else {
         let row = item(o, id).await?;
+        // The agent closed its own question (`close_own_question`) while the owner was writing
+        // their answer: it may say something else than what the agent took as settled ("no, use
+        // the VPN"), so it still goes to the agent rather than nowhere.
+        if let Some(said) = late_answer(&row, &ans) {
+            let task = o
+                .task(row.task_id.as_deref().context("question has no task")?)
+                .await?
+                .context("task gone")?;
+            tasks::deliver(
+                o,
+                &task,
+                format!(
+                    "[Late answer to Q-{id} from the human, after you closed it] {said}\n\
+                     It may change what you concluded: read it before going on."
+                ),
+            )
+            .await?;
+            o.audit(
+                "owner",
+                "item.late_answer",
+                json!({"item": id, "answer": clip(&said, 200)}),
+            )
+            .await;
+            return Ok(format!(
+                "Q-{id} was already closed by its agent; your answer was passed on to it anyway."
+            ));
+        }
         return Ok(format!("Q-{id} is already {}", row.state));
     };
     let result = apply(o, &row, ans).await;
@@ -831,6 +858,96 @@ pub fn retire_copies(o: &Arc<Orchestrator>, rows: Vec<HumanItemRow>, outcome: &s
     });
 }
 
+/// What the owner said in answer to `row`, if it is an `ask` its agent closed itself before
+/// their answer arrived (see [`answer`]).
+fn late_answer(row: &HumanItemRow, ans: &Answer) -> Option<String> {
+    let closed_by_agent = row.kind == "ask"
+        && row
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.0.get("settled_elsewhere").is_some());
+    if !closed_by_agent {
+        return None;
+    }
+    match ans {
+        Answer::Text(t) => Some(t.clone()),
+        Answer::Choice(i) => row.payload.0["options"][*i].as_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// The agent's own question (an `ask` of its task), settled another way: the owner told the
+/// orchestrator, which passed it on, or wrote in the topic rather than answering the card. It is
+/// closed as answered, with what settled it, so the owner's board stops showing it as waiting on
+/// them. Only an `ask`: a plan, a question or a permission holds a Claude call, and only the
+/// owner's answer lets it go.
+pub async fn close_own_question(
+    o: &Arc<Orchestrator>,
+    task: &TaskRow,
+    by: &str,
+    id: i64,
+    note: Option<&str>,
+) -> Result<String> {
+    let note = note
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| clip(n, 300));
+    let closed: Option<HumanItemRow> = sqlx::query_as(
+        "update human_items
+            set state = 'answered', answered_at = now(),
+                answer = coalesce(answer, '{}'::jsonb)
+                         || jsonb_build_object('settled_elsewhere', coalesce($3::text, ''), 'by', $4::text)
+          where id = $1 and task_id = $2 and kind = 'ask' and state = 'open'
+          returning *",
+    )
+    .bind(id)
+    .bind(&task.id)
+    .bind(&note)
+    .bind(by)
+    .fetch_optional(&o.db)
+    .await?;
+    let Some(row) = closed else {
+        return match sqlx::query_as::<_, HumanItemRow>("select * from human_items where id = $1")
+            .bind(id)
+            .fetch_optional(&o.db)
+            .await?
+        {
+            Some(r) if r.task_id.as_deref() == Some(task.id.as_str()) && r.kind == "ask" => {
+                Ok(format!("Q-{id} is already {}.", r.state))
+            }
+            Some(r) if r.task_id.as_deref() == Some(task.id.as_str()) => bail!(
+                "Q-{id} is a {} prompt, not a question you asked: only the human's answer closes it",
+                r.kind
+            ),
+            _ => bail!("Q-{id} is not a question of this task"),
+        };
+    };
+    // Said as the agent's doing, not as an answer: the owner must never take a card closed this
+    // way for their own approval. A reply to it still reaches the agent (`late_answer`).
+    let outcome = match &note {
+        Some(n) => format!("closed by its agent, answered another way: {n}"),
+        None => "closed by its agent, answered another way".to_owned(),
+    };
+    retire_copies(o, vec![row], &outcome);
+    // Still waiting if another blocking item of the task is open, as after an answer.
+    sqlx::query(
+        "update tasks set status = 'running', updated_at = now() where id = $1 and status = 'waiting'
+         and not exists (select 1 from human_items where task_id = $1 and state = 'open' and blocking)",
+    )
+    .bind(&task.id)
+    .execute(&o.db)
+    .await?;
+    o.audit(
+        by,
+        "item.close",
+        json!({"item": id, "task": task.id, "note": note}),
+    )
+    .await;
+    Ok(format!(
+        "Q-{id} is closed: the human's board no longer shows it as waiting on them."
+    ))
+}
+
 /// One blocking question per task: the agent has asked again, so what it asked before is
 /// withdrawn. Returns the ids it withdrew.
 ///
@@ -1019,9 +1136,12 @@ pub async fn remind(o: &Orchestrator) -> Result<()> {
 /// Finds the open item a Telegram reply refers to.
 pub async fn by_message(o: &Orchestrator, msg_id: i64) -> Result<Option<HumanItemRow>> {
     Ok(
-        // A reply to any copy of the item (the card or its pointer) answers it.
+        // A reply to any copy of the item (the card or its pointer) answers it. So does a reply
+        // to a question its agent closed itself, which `answer` passes on as a late answer: the
+        // card sits in a topic of no task, where the reply would otherwise go nowhere.
         sqlx::query_as(
-            "select * from human_items where (tg_msg = $1 or $1 = any(tg_msgs)) and state = 'open'",
+            "select * from human_items where (tg_msg = $1 or $1 = any(tg_msgs))
+               and (state = 'open' or (kind = 'ask' and answer ? 'settled_elsewhere'))",
         )
         .bind(msg_id)
         .fetch_optional(&o.db)

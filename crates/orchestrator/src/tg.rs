@@ -790,11 +790,14 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
         }
     };
     // Kept for later (no node can take it now) or not delivered: nobody is working on it. Nor
-    // while the agent waits on the owner (a plan, a question, a permission, a blocking ask): the
-    // message waits in its session until the owner answers, so only the 👀 stays.
+    // while the agent waits on the owner in a Claude prompt (a plan, a question, a permission):
+    // the message waits in its session until the owner answers, so only the 👀 stays. An open
+    // `ask` blocks no session: the agent takes a turn on this message (often the answer, which
+    // it then closes), and the owner is owed a reply like any other.
     let blocked = matches!(delivered, Ok(tasks::Delivered::ToRun))
         && sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from human_items where task_id = $1 and state = 'open' and blocking)",
+            "select exists(select 1 from human_items
+                            where task_id = $1 and state = 'open' and blocking and kind <> 'ask')",
         )
         .bind(&task_id)
         .fetch_one(&o.db)

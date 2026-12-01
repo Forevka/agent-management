@@ -7,6 +7,29 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **An agent's question answered another way leaves your board.** When you answer an agent's
+  question by telling the orchestrator, or by writing in the task's topic instead of answering
+  its card, the agent gets the answer, but until now the question stayed open. The task sat in
+  "needs you" until it finished, as F-10 did after the orchestrator passed your SOCKS-tunnel
+  answer on twice.
+  - Your own messages to a task, and the orchestrator's follow-ups, now say when the agent's
+    question is still open. Nobody else's words do: another agent, a wakeup or a feed event
+    never invites it to close your question.
+  - The agent closes it with the new `fleet agent close-question Q-12 --note "..."`. The card
+    then says it was closed by the agent, and the task stops waiting on you.
+  - If you answer the card after that anyway, your answer still reaches the agent, as a late
+    answer.
+  - Only the agent's own `ask` questions can be closed this way. A plan, a question Claude asked
+    or a permission still needs your answer.
+  - The orchestrator's `send-to-task` says when the task still has a question open.
+  - A message you write in a task's topic while its agent has a question open now shows
+    "typing…" and gets the fallback reply like any other. Before, it was treated as if the
+    session were blocked.
+  - Nodes take the command with their automatic update. **`/brain_reset`** after the deploy
+    teaches the brain to say which question a follow-up answers.
+
+## v0.2.36 — 2026-12-01
+
 - **An agent whose bot is not in the group still reaches you.** A bot created with the 🤖 button
   is in no group until you add it, and Telegram refuses everything it sends there ("chat not
   found"). Until now that was lost: questions, plan cards and permission prompts never reached

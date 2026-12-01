@@ -232,6 +232,12 @@ pub async fn handle(
                 row.id, row.id
             ))
         }
+        // Its own question, settled another way (a follow-up, the owner in the topic): closed by
+        // the agent, which is the one that knows (see `human::close_own_question`).
+        "ask_close" => {
+            let id = secretary::item_id(&args["id"], "Q")?;
+            ok(human::close_own_question(o, &task, &agent.id, id, args["note"].as_str()).await?)
+        }
         "ask_agent" => {
             let target_name = args["agent"].as_str().context("agent required")?;
             let text = args["message"].as_str().context("message required")?;
@@ -1152,9 +1158,38 @@ pub async fn handle(
                 !t.is_estimate(),
                 "{id} is a planner's estimate session, not a task to direct"
             );
-            tasks::deliver(o, &t, format!("[Follow-up from the orchestrator] {text}")).await?;
+            // The orchestrator passing on the owner's answer is one of the two ways a question
+            // is settled outside its card, so its follow-up says what is still open (see
+            // `tasks::with_open_questions`), as the owner's own messages do.
+            let text = tasks::with_open_questions(
+                o,
+                &t,
+                format!("[Follow-up from the orchestrator] {text}"),
+            )
+            .await;
+            tasks::deliver(o, &t, text).await?;
+            // A question of its agent's still open is the owner's to see on their board until
+            // it is answered or closed: the follow-up told the agent how to close it, and the
+            // brain hears of it too, so it does not take the board for the owner's doing. Said
+            // only if it can be read: the follow-up has gone out, and an error now would have
+            // the brain send it again.
+            let open = tasks::open_questions(o, &t.id).await.unwrap_or_else(|e| {
+                tracing::warn!("reading {}'s open questions failed: {e:#}", t.id);
+                vec![]
+            });
+            let still = match open.as_slice() {
+                [] => String::new(),
+                ids => format!(
+                    " Still open on the owner's board: {} (its agent's question); the agent is \
+                     told to close it if this settles it.",
+                    ids.iter()
+                        .map(|id| format!("Q-{id}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
             // Named back by key and id, since the brain may have been handed either.
-            ok(format!("Sent to {} ({}).", t.key(), t.id))
+            ok(format!("Sent to {} ({}).{still}", t.key(), t.id))
         }
         "stop_task" => {
             let id = args["task_id"].as_str().context("task_id required")?;

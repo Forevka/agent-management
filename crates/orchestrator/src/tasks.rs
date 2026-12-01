@@ -1816,6 +1816,14 @@ async fn deliver_locked(
     origin: Origin,
 ) -> Result<Delivered> {
     let agent_id = task.agent_id.clone().context("task has no agent")?;
+    // Only the owner's own words may settle the owner's question (the orchestrator's follow-up
+    // adds the note itself, in `send_to_task`): another agent's message, a wakeup or a feed
+    // event is never a reason to close it.
+    let text = if matches!(origin, Origin::Owner(_)) {
+        with_open_questions(o, &task, text).await
+    } else {
+        text
+    };
     let send = |task: &TaskRow, text: String| -> Result<bool> {
         let (true, Some(node), Some(run_id)) = (task.running, &task.node_id, &task.run_id) else {
             return Ok(false);
@@ -1902,6 +1910,76 @@ async fn deliver_locked(
             bail!("task {} changed while delivering; try again", task.id)
         }
     }
+}
+
+/// The agent's own questions (`ask`, `--fyi` ones too: the board shows any open item) of this
+/// task still waiting on the owner, oldest first.
+pub(crate) async fn open_questions(o: &Orchestrator, task_id: &str) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "select id from human_items where task_id = $1 and kind = 'ask' and state = 'open' order by id",
+    )
+    .bind(task_id)
+    .fetch_all(&o.db)
+    .await?)
+}
+
+/// How [`with_open_questions`]'s note begins, so a text that already carries it (handed back by
+/// a node and delivered again) is not given a second one.
+const OPEN_QUESTION_NOTE: &str = "still open on the human's board. If this settles it";
+
+/// The owner's text, or the orchestrator's follow-up, for a task whose agent still has a question
+/// open on the owner's board ends by saying so. The answer often comes that way: the owner tells
+/// the orchestrator, which passes it on, or writes in the topic instead of answering the card.
+/// The agent gets it, but the question stays on the owner's board as waiting on them until the
+/// task ends (F-10 sat in "needs you" after two follow-ups that answered it, 2026-12-01). Only
+/// the agent can tell whether this text settles it, so it is told how to close it. Never added to
+/// anyone else's words (see `deliver_locked`), and only for an agent whose node has the command.
+pub(crate) async fn with_open_questions(o: &Orchestrator, task: &TaskRow, text: String) -> String {
+    if crate::model::is_builtin_task(&task.id)
+        || task.is_estimate()
+        || text.contains(OPEN_QUESTION_NOTE)
+    {
+        return text;
+    }
+    // `fleet agent close-question` is in the node's binary: an agent on a node not yet updated
+    // would be told to run a command its CLI does not have.
+    let node_version: Option<String> = match &task.node_id {
+        Some(node) => sqlx::query_scalar("select app_version from nodes where id = $1")
+            .bind(node)
+            .fetch_optional(&o.db)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    if !node_version.is_some_and(|v| fleet_proto::node_is_current(&v)) {
+        return text;
+    }
+    let open = match open_questions(o, &task.id).await {
+        Ok(open) => open,
+        Err(e) => {
+            tracing::warn!("reading {}'s open questions failed: {e:#}", task.id);
+            return text;
+        }
+    };
+    let Some(first) = open.first() else {
+        return text;
+    };
+    let ids = open
+        .iter()
+        .map(|id| format!("Q-{id}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (which, is) = if open.len() == 1 {
+        ("question", "is")
+    } else {
+        ("questions", "are")
+    };
+    format!(
+        "{text}\n\n(Your {which} {ids} {is} {OPEN_QUESTION_NOTE}, close it: `fleet agent \
+         close-question Q-{first} --note \"what settled it\"`. Only the human's own answer, \
+         here or passed on by the orchestrator, settles it.)"
+    )
 }
 
 /// Where [deliver] put the text.

@@ -27,6 +27,13 @@ exits non-zero and prints an error. For long text, pass `-` and pipe the text in
   - It returns at once with an id (`Q-12`).
   - The answer arrives later as a new message starting with `[Answer to Q-12 ...]`.
   - Keep working on whatever does not depend on the answer; if nothing is left, end your turn.
+  - The answer may come another way: the human writes in your topic instead of answering the
+    card, or the orchestrator passes their answer on in a follow-up. Your question then still
+    shows on their board as waiting on them, so close it:
+    `fleet agent close-question Q-12 --note "approved the tunnel in a follow-up"`. Those
+    messages say so when one of your questions is still open. Only the human's own answer
+    settles it: never close it on another agent's word, a comment, a ticket or a wakeup. An
+    answer they give on the card later still reaches you.
 - `fleet agent ask "..." --fyi`: something worth knowing but not blocking (goes to the FYI topic).
 - Plan approval and AskUserQuestion during planning go to the human automatically. Just use
   ExitPlanMode / AskUserQuestion as usual.
@@ -308,6 +315,9 @@ const BRAIN: &str = r#"
 - `fleet agent send-to-task <task-id> "follow-up"`: continue existing work. It resumes the
   agent's session. This, not `tell`, is how you pass something to an agent: an agent cannot
   message you back, so what it has to say reaches you as its posts, attachments and summary.
+  When the owner answers an agent's question (Q-12) by telling you, pass it on this way and say
+  it is the answer to Q-12: the agent closes the question, so it leaves the owner's board. The
+  answer says whether one is still open.
 - `fleet agent stop-task <task-id>`
 - `fleet agent propose-task --project p --title "..." --brief - [--source "slack #x"]`: the
   owner decides.
@@ -811,6 +821,7 @@ mod tests {
         // A worker proposes replies where it can read, and finds its project's earlier work; the
         // brain shares a conversation with a task, and is told what a worker cannot do.
         assert!(ws.contains("fleet agent propose-reply") && ws.contains("tasks --search"));
+        assert!(ws.contains("fleet agent close-question"));
         assert!(bs.contains("--feed") && bs.contains("fleet agent feed share"));
         assert!(!ws.contains("feed share"), "sharing is the orchestrator's");
         assert!(!ss.contains("propose-reply") && !ps.contains("propose-reply"));

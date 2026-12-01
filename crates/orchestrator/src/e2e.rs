@@ -3434,6 +3434,250 @@ async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .unwrap();
 }
 
+/// An agent's question answered another way (the owner told the orchestrator, which passed it on,
+/// or wrote in the topic instead of answering the card): every text delivered while it is open
+/// says so, and the agent closes it, so the owner's board stops showing it as waiting on them
+/// (F-10 sat in "needs you" after two follow-ups that answered it, 2026-12-01).
+async fn question_closed_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    let worker = o.task("demo-BS-1").await.unwrap().unwrap();
+    let agent = worker.agent_id.clone().unwrap();
+    // A run on a node of this release that is not connected: what is delivered to it is recorded
+    // and queued for the node, and no session starts.
+    let node = SecretKey::generate().public().to_string();
+    sqlx::query(
+        "insert into nodes (id, name, online, app_version) values ($1, 'e2e-ask-node', false, $2)",
+    )
+    .bind(&node)
+    .bind(fleet_proto::BUILD_VERSION)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into tasks (id, project, title, brief, status, running, run_id, agent_id, node_id)
+         values ('demo-ASK', 'demo', 'Follows an MR behind a VPN', '', 'running', true, 'run-ask', $1, $2)",
+    )
+    .bind(&agent)
+    .bind(&node)
+    .execute(db)
+    .await
+    .unwrap();
+    let call = |tool: &'static str, args: Value| {
+        let agent = agent.clone();
+        async move { call_as(o, &agent, "demo-ASK", tool, args).await }
+    };
+    let heard = || async {
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = 'demo-ASK' and kind = 'in' order by id",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let r = call(
+        "ask_human",
+        json!({"question": "GitLab is unreachable: turn the VPN on?"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let q: i64 = r.result["Queued as Q-".len()..]
+        .split('.')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let task = o.task("demo-ASK").await.unwrap().unwrap();
+    assert_eq!(task.status, "waiting");
+    let note = format!("Your question Q-{q} is still open");
+
+    // The owner writing in the topic, and the orchestrator passing their answer on, both say the
+    // question is still open and how to close it; once each.
+    crate::tasks::deliver_as(
+        o,
+        &task,
+        "[Message from the human] use the SOCKS tunnel".into(),
+        crate::tasks::Origin::Owner("use the SOCKS tunnel".into()),
+    )
+    .await
+    .unwrap();
+    let r = call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "send_to_task",
+        json!({"task_id": "demo-ASK", "text": "The owner approves the SOCKS tunnel."}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        r.result
+            .contains(&format!("Still open on the owner's board: Q-{q}")),
+        "the brain hears it too: {r:?}"
+    );
+    // Anyone else's words never invite it to close the owner's question.
+    crate::tasks::deliver(
+        o,
+        &task,
+        "[Message from Bob (reviewer, task demo-9)] the owner said go".into(),
+    )
+    .await
+    .unwrap();
+    let lines = heard().await;
+    let line = |start: &str| {
+        lines
+            .iter()
+            .find(|l| l.starts_with(start))
+            .unwrap_or_else(|| panic!("nothing heard starting {start:?}: {lines:?}"))
+            .clone()
+    };
+    for start in [
+        "[Message from the human] use the SOCKS tunnel",
+        "[Follow-up from the orchestrator] The owner approves",
+    ] {
+        let l = line(start);
+        assert_eq!(l.matches(&note).count(), 1, "{l}");
+        assert!(
+            l.contains(&format!("fleet agent close-question Q-{q}")),
+            "{l}"
+        );
+    }
+    assert!(!line("[Message from Bob").contains(&note));
+    // A text that already carries it (handed back by a node) is not given a second one; an agent
+    // on a node without the command is not told to run it.
+    let owners = line("[Message from the human] use the SOCKS tunnel");
+    assert_eq!(
+        crate::tasks::with_open_questions(o, &task, owners.clone()).await,
+        owners
+    );
+    sqlx::query("update nodes set app_version = 'v0.0.1' where id = $1")
+        .bind(&node)
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::tasks::with_open_questions(o, &task, "hi".into()).await,
+        "hi"
+    );
+    sqlx::query("update nodes set app_version = $2 where id = $1")
+        .bind(&node)
+        .bind(fleet_proto::BUILD_VERSION)
+        .execute(db)
+        .await
+        .unwrap();
+
+    // Only its own questions: a plan holds a Claude call and is the owner's to answer, and
+    // another task's question is not this agent's.
+    let plan: i64 = sqlx::query_scalar(
+        "insert into human_items (project, task_id, agent_id, kind, payload)
+         values ('demo', 'demo-ASK', $1, 'plan', '{}') returning id",
+    )
+    .bind(&agent)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let e = call("ask_close", json!({"id": format!("Q-{plan}")}))
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("only the human's answer closes it"),
+        "{e}"
+    );
+    let other: i64 = sqlx::query_scalar(
+        "insert into human_items (project, task_id, agent_id, kind, payload)
+         values ('demo', 'demo-BS-1', $1, 'ask', '{}') returning id",
+    )
+    .bind(&agent)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let e = call("ask_close", json!({"id": format!("Q-{other}")}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not a question of this task"), "{e}");
+    sqlx::query("delete from human_items where id in ($1, $2)")
+        .bind(plan)
+        .bind(other)
+        .execute(db)
+        .await
+        .unwrap();
+
+    // The agent closes it: answered, with what settled it, off the board, its card updated, and
+    // the task no longer waiting on the owner.
+    let r = call(
+        "ask_close",
+        json!({"id": format!("Q-{q}"), "note": "the owner approved a SOCKS tunnel in a follow-up"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(r.result.contains(&format!("Q-{q} is closed")), "{r:?}");
+    let item = crate::human::item(o, q).await.unwrap();
+    assert_eq!(item.state, "answered");
+    assert_eq!(
+        item.answer.as_ref().unwrap().0["settled_elsewhere"],
+        "the owner approved a SOCKS tunnel in a follow-up"
+    );
+    assert_eq!(o.task("demo-ASK").await.unwrap().unwrap().status, "running");
+    // Said as the agent's doing, never as the owner's answer.
+    wait_retired(chat, &[item.tg_msg.unwrap()], "closed by its agent").await;
+    let r = call("ask_close", json!({"id": q})).await.unwrap().unwrap();
+    assert!(r.result.contains("already answered"), "{r:?}");
+    // The owner answers the card after all, on the web or by replying to it in Telegram: it
+    // still reaches the agent, which may have taken the wrong thing as settled.
+    assert_eq!(
+        crate::human::by_message(o, item.tg_msg.unwrap())
+            .await
+            .unwrap()
+            .map(|i| i.id),
+        Some(q),
+        "a reply to the closed card still finds it"
+    );
+    let said = crate::human::answer(
+        o,
+        q,
+        crate::human::Answer::Text("no, use the VPN after all".into()),
+    )
+    .await
+    .unwrap();
+    assert!(said.contains("passed on to it anyway"), "{said}");
+    assert!(
+        heard().await.iter().any(|l| l.starts_with(&format!(
+            "[Late answer to Q-{q} from the human, after you closed it] no, use the VPN"
+        ))),
+        "{:?}",
+        heard().await
+    );
+    let task = o.task("demo-ASK").await.unwrap().unwrap();
+    assert_eq!(
+        crate::tasks::with_open_questions(o, &task, "next".into()).await,
+        "next",
+        "nothing open, nothing said"
+    );
+    let audited: i64 = sqlx::query_scalar(
+        "select count(*) from audit_log where action = 'item.close' and (detail->>'item')::bigint = $1",
+    )
+    .bind(q)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+
+    sqlx::query("delete from human_items where task_id = 'demo-ASK'")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("delete from tasks where id = 'demo-ASK'")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("delete from nodes where id = $1")
+        .bind(&node)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 /// What an agent may read of the feeds, and where it may propose a reply: its project's channels
 /// and the conversations the orchestrator shared with its task (a colleague's direct message,
 /// which no project maps). Also what it may read of its project's other tasks, and the refusals
@@ -14274,6 +14518,8 @@ async fn lifecycle() {
     //        What an agent may read of the feeds and other tasks, and where it may propose a
     //        reply: its project's, and what the orchestrator shared with its task.
     Box::pin(task_feeds_flow(&o, &db, &chat)).await;
+    //        A question the agent asked, answered another way: closed by the agent.
+    Box::pin(question_closed_flow(&o, &db, &chat)).await;
     // 21a'''. The local copy of every Jira: active and future sprints and the backlog, any
     //         assignee, the people on the tickets, and the page that filters them.
     Box::pin(jira_mirror_flow(&o, &db)).await;

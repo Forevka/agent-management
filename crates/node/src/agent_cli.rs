@@ -40,6 +40,16 @@ pub enum AgentCmd {
         #[arg(long)]
         fyi: bool,
     },
+    /// Close your own question (Q-12) when it was answered another way: the human wrote in your
+    /// topic, or the orchestrator passed their answer on. Otherwise it stays on their board as
+    /// waiting on them.
+    CloseQuestion {
+        /// The question, Q-12.
+        id: String,
+        /// What settled it, in a line.
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// Say what this task is about elsewhere: a ticket, a merge request, a pull request, a URL.
     ///
     /// Record the merge request you open, so the owner's board shows it without being told.
@@ -962,6 +972,7 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             "ask_human",
             json!({"question": stdin_if_dash(question)?, "options": options, "blocking": !fyi}),
         ),
+        AgentCmd::CloseQuestion { id, note } => ("ask_close", json!({"id": id, "note": note})),
         AgentCmd::Tell { agent, message } => (
             "ask_agent",
             json!({"agent": agent, "message": stdin_if_dash(message)?}),
@@ -1799,6 +1810,13 @@ mod tests {
             ])
             .1["feeds"],
             json!([])
+        );
+        assert_eq!(
+            call(&["close-question", "Q-100", "--note", "tunnel approved"]),
+            (
+                "ask_close",
+                json!({"id": "Q-100", "note": "tunnel approved"})
+            )
         );
         assert_eq!(
             call(&["feed", "share", "Tal", "--task", "F-1182"]),
