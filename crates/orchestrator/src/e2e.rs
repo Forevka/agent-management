@@ -3195,6 +3195,234 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     assert_eq!(ticket["actual"]["finished"], true, "{ticket}");
 }
 
+/// What a task waits on outside the fleet (see `external`): its agent says so of its own task, the
+/// orchestrator of any, the owner from the web; a task with a merge request out and no agent on
+/// it is on review without anyone saying so, until someone says otherwise; and a wait lapses
+/// when its task finishes, so a task resumed later starts with none.
+async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
+    // Tasks of demo's worker, so its calls are about its own: one open between sessions, as
+    // between two checks of a merge request, one idle with nothing said, one finished.
+    let worker = o.task("demo-BS-1").await.unwrap().unwrap();
+    let agent = worker.agent_id.clone().unwrap();
+    let node = worker.node_id.clone().unwrap();
+    sqlx::query(
+        "insert into tasks (id, project, title, brief, status, agent_id, node_id)
+         values ('demo-WAIT', 'demo', 'Waits on a review', '', 'running', $1, $2),
+                ('demo-IDLE', 'demo', 'Idle with a merge request', '', 'running', $1, $2),
+                ('demo-FIN', 'demo', 'Finished', '', 'done', $1, $2)",
+    )
+    .bind(&agent)
+    .bind(&node)
+    .execute(db)
+    .await
+    .unwrap();
+    let set = |task: &'static str, args: Value| {
+        let agent = agent.clone();
+        async move { call_as(o, &agent, task, "external_set", args).await }
+    };
+    let board = || async {
+        let b = api_get(o, "/api/board").await;
+        let card = |id: &str| {
+            b["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} is not on the board"))
+        };
+        (card("demo-WAIT"), card("demo-IDLE"))
+    };
+
+    // The agent says whom it waits on, with a note: without one, or with a kind that is none,
+    // it is refused.
+    let e = set("demo-WAIT", json!({"kind": "cr"})).await.unwrap_err();
+    assert!(e.to_string().contains("say whom"), "{e}");
+    let e = set("demo-WAIT", json!({"kind": "signoff", "note": "x"}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not a kind of wait"), "{e}");
+    let r = set(
+        "demo-WAIT",
+        json!({"kind": "CR", "note": "!940,  Alice\nreviews"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(r.ok && r.result.contains("On CR"), "{r:?}");
+    let (wait, idle) = board().await;
+    let x = &wait["external"];
+    assert_eq!(
+        (
+            &x["kind"],
+            &x["label"],
+            &x["note"],
+            &x["by"],
+            &x["inferred"]
+        ),
+        (
+            &json!("cr"),
+            &json!("On CR"),
+            &json!("!940, Alice reviews"),
+            &json!(agent),
+            &json!(false)
+        ),
+        "{wait}"
+    );
+    assert_eq!(
+        idle["external"],
+        Value::Null,
+        "nothing said, nothing linked"
+    );
+    // A new note on the same wait keeps the time it began; another kind starts again. An agent
+    // naming another task still speaks of its own.
+    let since = x["since"].clone();
+    set(
+        "demo-WAIT",
+        json!({"kind": "cr", "note": "!940, Bob reviews now"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(board().await.0["external"]["since"], since);
+    set(
+        "demo-WAIT",
+        json!({"kind": "ba", "note": "Olga confirms the columns", "task_id": "demo-IDLE"}),
+    )
+    .await
+    .unwrap();
+    let (wait, idle) = board().await;
+    assert_eq!(wait["external"]["label"], "BA needed", "{wait}");
+    assert_ne!(wait["external"]["since"], since, "a new wait");
+    assert_eq!(idle["external"], Value::Null, "not the agent's to say");
+    // A finished task waits on nobody.
+    let e = set("demo-FIN", json!({"kind": "cr", "note": "!1"}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("finished task"), "{e}");
+
+    // A merge request out and no agent on it: on review, though nobody said so.
+    sqlx::query("insert into task_links (task_id, kind, ref, added_by) values ('demo-IDLE', 'mr', '!77', $1)")
+        .bind(&agent)
+        .execute(db)
+        .await
+        .unwrap();
+    let (_, idle) = board().await;
+    let x = &idle["external"];
+    assert_eq!(
+        (&x["kind"], &x["inferred"]),
+        (&json!("cr"), &json!(true)),
+        "{idle}"
+    );
+    assert!(x["note"].as_str().unwrap().contains("!77"), "{idle}");
+    // The orchestrator's word, and the owner's, replace it; clearing it brings the inference back.
+    call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "external_set",
+        json!({"task_id": "demo-IDLE", "kind": "reply", "note": "Bob answers in Slack"}),
+    )
+    .await
+    .unwrap();
+    let (_, idle) = board().await;
+    assert_eq!(
+        (&idle["external"]["label"], &idle["external"]["by"]),
+        (&json!("Awaiting reply"), &json!("orchestrator")),
+        "{idle}"
+    );
+    let uri = "/api/tasks/demo-IDLE";
+    let (status, _) = api_post_status(
+        o,
+        uri,
+        json!({"op": "external_set", "body": {"kind": "other", "note": " "}}),
+    )
+    .await;
+    assert_eq!(status, 400, "\"Blocked\" with no note says nothing");
+    let r = api_post(
+        o,
+        uri,
+        json!({"op": "external_set", "body": {"kind": "qa"}}),
+    )
+    .await;
+    assert_eq!(
+        r["done"],
+        format!(
+            "{} is On QA.",
+            o.task("demo-IDLE").await.unwrap().unwrap().key()
+        )
+    );
+    let page = api_get(o, uri).await;
+    assert_eq!(
+        (
+            &page["task"]["external"]["label"],
+            &page["task"]["external"]["by"]
+        ),
+        (&json!("On QA"), &json!("owner")),
+        "{page}"
+    );
+    assert_eq!(
+        page["external_kinds"].as_array().unwrap().len(),
+        crate::external::KINDS.len()
+    );
+    let r = api_post(o, uri, json!({"op": "external_clear"})).await;
+    assert_eq!(r["cleared"], true, "{r}");
+    let (_, idle) = board().await;
+    assert_eq!(
+        idle["external"]["inferred"], true,
+        "back to the merge request: {idle}"
+    );
+    // And none while an agent works on it.
+    sqlx::query("update tasks set running = true where id = 'demo-IDLE'")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(board().await.1["external"], Value::Null);
+    sqlx::query("update tasks set running = false where id = 'demo-IDLE'")
+        .execute(db)
+        .await
+        .unwrap();
+    // Not one of the fleet's own sessions.
+    let (status, _) = api_post_status(
+        o,
+        "/api/tasks/brain",
+        json!({"op": "external_set", "body": {"kind": "cr", "note": "x"}}),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Finished, the wait is over; resumed, the task starts with none.
+    sqlx::query("update tasks set status = 'done', finished_at = now() where id = 'demo-WAIT'")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(board().await.0["external"], Value::Null);
+    sqlx::query("update tasks set status = 'running' where id = 'demo-WAIT'")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        board().await.0["external"],
+        Value::Null,
+        "a wait from before it finished"
+    );
+    let r = call_as(o, &agent, "demo-WAIT", "external_clear", json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.result.contains("was not waiting"), "{r:?}");
+    let audited: i64 = sqlx::query_scalar(
+        "select count(*) from audit_log where action = 'task.wait' and detail->>'task' in ('demo-WAIT', 'demo-IDLE')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 5, "every wait said is audited");
+    sqlx::query("delete from tasks where id in ('demo-WAIT', 'demo-IDLE', 'demo-FIN')")
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 /// The local copy of a Jira (see `jira_sync`): one read finds the account ("me"), the site's
 /// sprint field, every open ticket of the project in its active sprint, its next sprint and its
 /// backlog whoever holds it, the sprints, and the people on them (commenters included); the Jira
@@ -13625,6 +13853,8 @@ async fn lifecycle() {
     // 21a''. The roadmap: the owner's Jira sprint read, estimated by the brain, approved by the
     //        owner, started window by window, and moved along in Jira.
     Box::pin(roadmap_flow(&o, &db)).await;
+    //        And what a task waits on outside the fleet: the board's External approval column.
+    Box::pin(external_flow(&o, &db)).await;
     // 21a'''. The local copy of every Jira: active and future sprints and the backlog, any
     //         assignee, the people on the tickets, and the page that filters them.
     Box::pin(jira_mirror_flow(&o, &db)).await;

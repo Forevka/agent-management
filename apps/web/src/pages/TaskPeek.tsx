@@ -8,7 +8,7 @@ import { CheckIcon } from '@/components/fx/icons'
 import { ProjectTag } from '@/components/fx/project'
 import type { TaskDetail as Detail } from '../api'
 import { ActionButton, Loaded, Pre, StatusBadge, When, useApi } from '../ui'
-import { BUILTIN, FINISHED, ItemCard, MessageBox, TicketEstimate, isOpen } from './TaskDetail'
+import { BUILTIN, FINISHED, ItemCard, MessageBox, TaskWait, TicketEstimate, canWait, isOpen } from './TaskDetail'
 import { COST_NOTE, costLine } from '../usage'
 
 /*
@@ -83,6 +83,14 @@ export function TaskPeek({ id, onKey }: { id: string; /** Its F-key once known, 
                   ['Cost', <span title={COST_NOTE}>{costLine(t.cost)}</span>],
                   ...(t.ticket
                     ? [['Estimate', <TicketEstimate task={t} onAsked={() => void state.reload()} />] as [string, ReactNode]]
+                    : []),
+                  ...(canWait(t)
+                    ? [
+                        [
+                          'Waiting on',
+                          <TaskWait task={t} kinds={d.external_kinds ?? []} onChanged={() => void state.reload()} />,
+                        ] as [string, ReactNode],
+                      ]
                     : []),
                 ]}
               />

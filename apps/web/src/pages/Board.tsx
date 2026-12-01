@@ -17,6 +17,7 @@ import {
   WarningIcon,
 } from '@/components/fx/icons'
 import { EstimateCard, EstimateStatus, estimating, progressLines } from '@/components/fx/estimate'
+import { ExternalBadge } from '@/components/fx/external'
 import type { BoardTask } from '../api'
 import { Loaded, StatusBadge, When, useApi } from '../ui'
 import { TaskLink, useTaskPeek } from '../peek'
@@ -38,6 +39,14 @@ import { FINISHED } from './TaskDetail'
  * task is not finished), so without this it would sit under Running looking abandoned.
  */
 const asleep = (t: BoardTask) => t.status === 'running' && !t.running && t.wakeup !== null
+
+/**
+ * A task out of the fleet's hands and the owner's, waiting on someone else: a teammate's review, a
+ * business analyst, a reply. Not while a session is live (an agent is working on it), and not
+ * while it is queued or planning, which say more about where it is.
+ */
+const outside = (t: BoardTask) =>
+  t.external != null && !t.running && (t.status === 'running' || t.status === 'waiting')
 
 /** A column, and which tasks fall into it. A task lands in the first one that takes it. */
 const COLUMNS: {
@@ -66,7 +75,18 @@ const COLUMNS: {
     tone: 'success',
     always: true,
     empty: 'No agent is working.',
-    takes: (t) => t.status === 'running' && !asleep(t),
+    // A live session always counts as running, whatever its task waits on between sessions.
+    takes: (t) => t.status === 'running' && !asleep(t) && !outside(t),
+  },
+  {
+    key: 'external',
+    title: 'External approval',
+    tone: 'info',
+    always: true,
+    empty: 'Nothing waits on anyone outside the fleet.',
+    // Out of the fleet's hands and the owner's: a teammate's code review, a business analyst, a
+    // reply. Its agent said so, or it has a merge request out and nobody on it.
+    takes: outside,
   },
   {
     key: 'waiting',
@@ -273,6 +293,7 @@ function estimateFact(t: BoardTask) {
 function cardTone(t: BoardTask): BoardTone {
   if (t.status === 'failed') return 'danger'
   if (t.needs_you) return t.needs_you.blocking ? 'danger' : 'warning'
+  if (outside(t)) return 'info'
   if (t.status === 'running') return 'success'
   if (t.status === 'done') return 'success'
   if (t.status === 'planning') return 'info'
@@ -298,6 +319,16 @@ function CardState({ task: t }: { task: BoardTask }) {
   if (t.status === 'stopped') return <><BoardDot />Stopped · <When at={t.since} /></>
   if (t.status === 'done') return <><BoardDot tone="success" />Done · <When at={t.since} /></>
   if (t.running) return <><BoardDot tone="success" spin /><Elapsed since={t.since} /></>
+  // Waiting on someone outside the fleet: who, in a word anyone on the team reads at a glance,
+  // and for how long. The note (whom, what for) is on hover and on the task's page.
+  if (outside(t) && t.external) {
+    return (
+      <>
+        <ExternalBadge external={t.external} />
+        <Elapsed since={t.external.since} />
+      </>
+    )
+  }
   // Asleep until a wakeup: when it will look again matters more than how long it has slept.
   if (asleep(t) && t.wakeup) {
     return t.wakeup.at ? (
@@ -330,10 +361,12 @@ function Elapsed({ since }: { since: string }) {
     return () => clearInterval(id)
   }, [])
   const secs = Math.max(0, Math.round((now - new Date(since).getTime()) / 1000))
-  const h = Math.floor(secs / 3600)
+  // Days, past one: a review or a business analyst can keep a task waiting for a week.
+  const d = Math.floor(secs / 86400)
+  const h = Math.floor((secs % 86400) / 3600)
   const m = Math.floor((secs % 3600) / 60)
   const s = secs % 60
-  return <span>{h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m ${s}s` : `${s}s`}</span>
+  return <span>{d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m ${s}s` : `${s}s`}</span>
 }
 
 /** The same work as rows, for when there is more of it than a board reads well. */
@@ -372,6 +405,8 @@ function BoardList({ tasks }: { tasks: BoardTask[] }) {
               <Text size="1" tone={t.needs_you.blocking ? 'danger' : 'warning'}>
                 needs you · {t.needs_you.kind}
               </Text>
+            ) : outside(t) && t.external ? (
+              <ExternalBadge external={t.external} />
             ) : (
               <StatusBadge status={t.status} running={t.running} />
             ),

@@ -62,6 +62,24 @@ The human's board shows every outside thing your task belongs to. Only you know 
   what it has) may still read it. Say in your summary which route you used, or that you could
   not read the ticket at all — never leave the human to guess that you reviewed without it.
 
+## Waiting on someone other than the human
+
+When the work cannot go on until someone outside the fleet acts, and that someone is not the
+human (a teammate reviews your merge request, a business analyst confirms what the ticket means,
+a tester checks it, a colleague or client answers, someone grants access), say so. The human's
+board then shows the task under External approval with a short label, instead of looking idle.
+
+- `fleet agent external cr --note "!940, Alice reviews"`. Kinds: `cr` (code review), `ba` (a
+  business analyst), `qa` (a tester), `merge` (approved, someone else merges or releases), `reply`
+  (a colleague, a client or another team must answer), `access` (credentials, permissions, an
+  environment), `other` (the note says what). The note says whom and what for, in a line.
+- Say it again when it changes (approved, now waiting to be merged: `fleet agent external merge
+  --note "approved; Bob merges"`). It lasts until the task finishes.
+- `fleet agent external --clear` when the work is back in your hands or the human's.
+- A question for the human is never this: that is `fleet agent ask`. Waiting on another agent of
+  the fleet is not either.
+- Usually pair it with a wakeup (*Waiting for something later*), so you look again yourself.
+
 ## What this task produced (attachments)
 
 A link says what the task is *about*; an attachment is something it *made* that the human will
@@ -133,7 +151,8 @@ Prefer this to sleeping in a command or holding a session open: waiting costs no
 When your work goes out as a merge request (or a pull request), opening it is not the end of
 the task. The task ends when the MR is merged, and until then it is yours to get through:
 
-1. Open it, `fleet agent link !940`, tick the milestone, and arm a wakeup:
+1. Open it, `fleet agent link !940`, tick the milestone, say who reviews it
+   (`fleet agent external cr --note "!940, Alice reviews"`), and arm a wakeup:
    `fleet agent wake set --in 40m --note "MR !940: check the pipeline and the review threads"`.
    Then end your turn. Between checks your session closes and the task waits on the board.
 2. Each time you wake, look at the MR with your own tools (`glab mr view 940 --comments`,
@@ -245,6 +264,11 @@ const BRAIN: &str = r#"
   instructions.
 - `fleet agent attach <url-or-path> --title "..." --task F-7`, `fleet agent attachments --task F-7`,
   `fleet agent detach A-3 --task F-7`: a task's deliverables, on any task.
+- `fleet agent external ba --note "Olga confirms the export columns" --task F-7`: the task waits on
+  someone outside the fleet who is not the owner (`cr`, `ba`, `qa`, `merge`, `reply`, `access`,
+  `other`), when you learn it (a colleague says in Slack they will review it tomorrow);
+  `fleet agent external --clear --task F-7` when it no longer does. The board shows it under
+  External approval.
 - `fleet agent create-task --project p --title "..." --brief - [--ticket ABC-1] (--agent <name> | --new-agent <Name> --role implementor|reviewer|tester) <<'EOF'`
   then the brief, then `EOF`.
   - The brief must be self-contained: goal, context, constraints, definition of done.
@@ -742,9 +766,13 @@ mod tests {
                 && !ps.contains("fleet agent post")
                 && !ps.contains("complete")
                 && !ps.contains("memory retain")
-                && !ps.contains("fleet agent link"),
+                && !ps.contains("fleet agent link")
+                && !ps.contains("fleet agent external"),
             "the planner is shown nothing it cannot do"
         );
+        // Workers say whom their task waits on; the brain may say it of any task.
+        assert!(ws.contains("fleet agent external cr") && bs.contains("external ba --note"));
+        assert!(!ss.contains("fleet agent external") && !rs.contains("fleet agent external"));
         assert!(p.ends_with("fleet-planner") && p != w && p != r);
         assert!(
             !ws.contains("estimate submit"),

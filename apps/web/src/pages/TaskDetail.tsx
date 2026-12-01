@@ -15,8 +15,9 @@ import { AttachForm, AttachmentList } from '@/components/fx/attachments'
 import { Note } from '@/components/fx/note'
 import { ProjectTag } from '@/components/fx/project'
 import { EstimateStatus, progressLines } from '@/components/fx/estimate'
+import { ExternalBadge, ExternalEditor, externalSource } from '@/components/fx/external'
 import * as api from '../api'
-import type { Agents, Events, Item, Task, TaskDetail as Detail, TaskLink } from '../api'
+import type { Agents, Events, ExternalKind, Item, Task, TaskDetail as Detail, TaskLink } from '../api'
 import { ActionButton, Duration, ErrorNote, Loaded, Pre, StatusBadge, When, useApi } from '../ui'
 import { COST_NOTE, costLine, money } from '../usage'
 
@@ -65,6 +66,87 @@ export function TicketEstimate({ task: t, onAsked }: { task: Task; onAsked: () =
     </Row>
   )
 }
+
+/// Whom an open task waits on outside the fleet (a teammate's review, a BA, a reply): the label,
+/// the note and who said so, with the owner's own way to say it or take it back. An inferred
+/// review (a merge request out, no agent on it) is no record, so there is nothing to clear: it
+/// ends when an agent works on the task, and the owner's own word replaces it.
+export function TaskWait({ task: t, kinds, onChanged }: { task: Task; kinds: ExternalKind[]; onChanged: () => void }) {
+  const [editing, setEditing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const x = t.external ?? null
+  const path = `/api/tasks/${encodeURIComponent(t.id)}`
+  if (editing) {
+    return (
+      <Stack gap="2">
+        <ExternalEditor
+          kinds={kinds}
+          initial={x && !x.inferred ? x : null}
+          onCancel={() => setEditing(false)}
+          onSave={async (kind, note) => {
+            setError(null)
+            try {
+              await api.act(path, 'external_set', { kind, note })
+              setEditing(false)
+              onChanged()
+              return true
+            } catch (e) {
+              setError(message(e))
+              return false
+            }
+          }}
+        />
+        {error && (
+          <Text size="1" tone="danger">
+            {error}
+          </Text>
+        )}
+      </Stack>
+    )
+  }
+  const actions = (
+    <>
+      {kinds.length > 0 && (
+        <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>
+          {x && !x.inferred ? 'Change' : 'Set'}
+        </Button>
+      )}
+      {x && !x.inferred && (
+        <ActionButton path={path} op="external_clear" variant="ghost" size="sm" onDone={onChanged}>
+          Clear
+        </ActionButton>
+      )}
+    </>
+  )
+  if (!x) {
+    return (
+      <Row gap="2">
+        <Text size="1" tone="muted">
+          Nobody outside the fleet
+        </Text>
+        {actions}
+      </Row>
+    )
+  }
+  return (
+    <Stack gap="1">
+      <Row gap="2">
+        <ExternalBadge external={x} />
+        {x.note && <Text size="1">{x.note}</Text>}
+      </Row>
+      <Row gap="2">
+        <Text size="1" tone="muted">
+          {externalSource(x)}
+        </Text>
+        <When at={x.since} />
+        {actions}
+      </Row>
+    </Stack>
+  )
+}
+
+/// Whether a task can wait on anyone: open work, not one of the fleet's own sessions.
+export const canWait = (t: Task) => !BUILTIN.includes(t.id) && !FINISHED.includes(t.status)
 
 /// A link's URL, only when it is one a browser should open. The server only ever stores http(s)
 /// URLs, but a link is text someone else wrote, so the page checks again rather than trust it.
@@ -506,6 +588,14 @@ export default function TaskDetail() {
                     ],
                     ...(d.task.ticket
                       ? [['Estimate', <TicketEstimate task={d.task} onAsked={() => void state.reload()} />] as [string, ReactNode]]
+                      : []),
+                    ...(canWait(d.task)
+                      ? [
+                          [
+                            'Waiting on',
+                            <TaskWait task={d.task} kinds={d.external_kinds ?? []} onChanged={() => void state.reload()} />,
+                          ] as [string, ReactNode],
+                        ]
                       : []),
                   ]}
                 />

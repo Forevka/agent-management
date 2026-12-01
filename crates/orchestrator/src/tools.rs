@@ -613,6 +613,60 @@ pub async fn handle(
                 None => format!("{target} is linked to {}.", l.ref_),
             })
         }
+        // Whom the task waits on outside the fleet and the owner: a teammate's review, a BA, a
+        // reply (see `external`). The agent is the one that knows, for its own task; the brain may
+        // say it of any. Said with a note, so the owner's board names who and what for.
+        "external_set" | "external_clear" => {
+            let target = args["task_id"]
+                .as_str()
+                .filter(|_| is_brain)
+                .unwrap_or(task.id.as_str());
+            let who = if is_brain { "orchestrator" } else { &agent.id };
+            if call.tool == "external_clear" {
+                let (t, was) = crate::external::clear(o, target, who).await?;
+                return ok(if was {
+                    format!(
+                        "{} no longer waits on anyone outside the fleet. (One with a merge or \
+                         pull request linked still shows as on review whenever no agent works \
+                         on it.)",
+                        t.key()
+                    )
+                } else {
+                    format!("{} was not waiting on anyone.", t.key())
+                });
+            }
+            let note = args["note"].as_str().unwrap_or_default();
+            ensure!(
+                !note.trim().is_empty(),
+                "say whom it waits on and what for (--note \"!940, Alice reviews\")"
+            );
+            let s = crate::external::set(
+                o,
+                target,
+                args["kind"].as_str().context("kind required")?,
+                note,
+                who,
+            )
+            .await?;
+            let label = crate::external::label(s.kind);
+            // A line in its topic when the wait is new, never a sound: the owner can do nothing
+            // about it, which is the point. A changed note alone says nothing.
+            if s.new {
+                o.post_task(
+                    &s.task,
+                    &format!("⏳ <b>{}</b>: {}", esc(label), esc(&s.note)),
+                    Notify::Silent,
+                )
+                .await;
+            }
+            ok(format!(
+                "{} is {label}: {}. The board shows it under External approval while no agent \
+                 works on it, until it finishes or the wait is cleared (`fleet agent external \
+                 --clear`).",
+                s.task.key(),
+                s.note
+            ))
+        }
         // What the task produced: a titled link (an artifact, a doc) or a file of any kind (an
         // asset, a migration for devops), kept with the task so it is found again later (see
         // `attachments`). Like links, an agent attaches to its own task and the brain to any,

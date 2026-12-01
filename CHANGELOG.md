@@ -20,6 +20,24 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
   A task's ticket is the one the roadmap started it for. Failing that, it is a Jira link on the
   task to a ticket of its own project the fleet knows. No migration.
+- **A new board column, External approval, for work waiting on someone other than you.** A task
+  goes there while it waits on a teammate's code review, a business analyst, a tester, someone to
+  merge, a reply, or access. Its card carries a short label instead of "Idle": **On CR**, **BA
+  needed**, **On QA**, **To merge**, **Awaiting reply**, **Access needed** or **Blocked**, with
+  how long it has waited. Hover the label for whom and what for ("!940, Alice reviews"). The list
+  view shows the same label.
+
+  - **Who says so.** The task's agent (`fleet agent external cr --note "..."`, taught to do it
+    when it opens a merge request), the orchestrator for any task, or you, from the new **Waiting
+    on** row in the task panel and on the task page (**Set**, **Change**, **Clear**).
+  - **Without anyone saying so,** a task with a merge or pull request linked that no agent is
+    working on shows as **On CR**. That covers agents already following their MRs.
+  - **When it ends.** The column holds a task only between sessions: while an agent works on it,
+    it is under Running. A wait ends when the task finishes, so a task resumed later starts with
+    none.
+
+  Migration `0039_task_waits.sql` adds one empty table. Nodes take the new `fleet agent
+  external` command with their automatic update.
 
 ## v0.2.34 — 2026-12-01
 

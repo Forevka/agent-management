@@ -51,6 +51,25 @@ pub enum AgentCmd {
         #[arg(long)]
         remove: bool,
     },
+    /// Say the task waits on someone outside the fleet who is not the human: a teammate's code
+    /// review, a business analyst, a tester, a reply. The owner's board shows it under External
+    /// approval with a short label, until the task finishes or you clear it.
+    External {
+        /// cr (code review), ba (a business analyst), qa (a tester), merge (approved, someone
+        /// else merges), reply (a colleague or client must answer), access (credentials or
+        /// permissions), other.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        kind: Option<String>,
+        /// Whom and what for, in a line: "!940, Alice reviews" ("-" reads it from stdin).
+        #[arg(long, conflicts_with = "clear")]
+        note: Option<String>,
+        /// The work is back in your hands: it waits on nobody else.
+        #[arg(long)]
+        clear: bool,
+        /// The task, by id or key (the orchestrator only; an agent always speaks of its own).
+        #[arg(long)]
+        task: Option<String>,
+    },
     /// Attach a deliverable to the task: a link (an artifact, a doc) or a file of any kind (an
     /// asset, a migration, a report), kept with the task so it is found later.
     ///
@@ -987,6 +1006,15 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             if remove { "link_remove" } else { "link_add" },
             json!({"ref": reference}),
         ),
+        AgentCmd::External {
+            clear: true, task, ..
+        } => ("external_clear", json!({"task_id": task})),
+        AgentCmd::External {
+            kind, note, task, ..
+        } => (
+            "external_set",
+            json!({"kind": kind, "note": note.map(stdin_if_dash).transpose()?, "task_id": task}),
+        ),
         AgentCmd::Jira(JiraCmd::Check { project }) => ("jira_check", json!({"project": project})),
         AgentCmd::Jira(JiraCmd::Comment {
             issue,
@@ -1672,6 +1700,17 @@ mod tests {
         assert_eq!(
             call(&["detach", "A-3"]),
             ("attach_remove", json!({"id": "A-3", "task_id": null}))
+        );
+        assert_eq!(
+            call(&["external", "cr", "--note", "!940, Alice reviews"]),
+            (
+                "external_set",
+                json!({"kind": "cr", "note": "!940, Alice reviews", "task_id": null})
+            )
+        );
+        assert_eq!(
+            call(&["external", "--clear", "--task", "F-7"]),
+            ("external_clear", json!({"task_id": "F-7"}))
         );
         assert_eq!(
             call(&["attachments", "--task", "F-7"]),

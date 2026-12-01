@@ -381,6 +381,8 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
     let attachments = crate::attachments::of_tasks(&o, &ids).await?;
     // The ticket each works on, with its estimate and what the work has taken so far.
     let tickets = crate::estimates::TaskTickets::load(&o, &ids).await?;
+    // Whom each waits on outside the fleet, for the External approval column.
+    let mut waits = crate::external::of_tasks(&o, &ids).await?;
     let cards: Vec<Value> = rows
         .iter()
         .map(|t| {
@@ -417,6 +419,7 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
                 None => Value::Null,
             };
             v["ticket"] = tickets.json(&t.id);
+            v["external"] = waits.remove(&t.id).unwrap_or(Value::Null);
             v["brief"] = json!(crate::chat::clip(&t.brief, 240));
             // When the state on the card began, so it can count up: a run's own start while it
             // runs, and otherwise the last thing that happened to it.
@@ -635,7 +638,14 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
     v["ticket"] = crate::estimates::TaskTickets::load(&o, std::slice::from_ref(&t.id))
         .await?
         .json(&t.id);
+    v["external"] = crate::external::of_tasks(&o, std::slice::from_ref(&t.id))
+        .await?
+        .remove(&t.id)
+        .unwrap_or(Value::Null);
     Ok(Json(json!({
+        // What the page offers for "waiting on someone else": the server's list, so the two
+        // never disagree about a kind.
+        "external_kinds": crate::external::kinds_json(),
         "task": v,
         "milestones": milestones.iter().map(|(i, title, done)| json!({"idx": i, "title": title, "done": done})).collect::<Vec<_>>(),
         "sessions": sessions.iter().map(|r| json!({
@@ -740,6 +750,32 @@ async fn task_act(
                     crate::tasks::Delivered::Queued => {
                         "Kept for the agent: no node can take the task right now."
                     }
+                },
+            })))
+        }
+        // Whom it waits on outside the fleet (see `external`): the owner's word for it, which
+        // replaces whatever an agent said, and the way back.
+        "external_set" => {
+            let s = crate::external::set(
+                &o,
+                &id,
+                &need(&a.body, "kind")?,
+                a.body["note"].as_str().unwrap_or_default(),
+                Actor::Owner.audit_name(),
+            )
+            .await?;
+            Ok(Json(json!({
+                "done": format!("{} is {}.", s.task.key(), crate::external::label(s.kind)),
+            })))
+        }
+        "external_clear" => {
+            let (t, was) = crate::external::clear(&o, &id, Actor::Owner.audit_name()).await?;
+            Ok(Json(json!({
+                "cleared": was,
+                "done": if was {
+                    format!("{} no longer waits on anyone else.", t.key())
+                } else {
+                    format!("{} was not waiting on anyone.", t.key())
                 },
             })))
         }

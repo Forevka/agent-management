@@ -120,7 +120,26 @@ export type Task = {
   cost?: TaskCost | null
   /** The ticket it works on, with that ticket's estimate; `null` for a task with none. */
   ticket?: TaskTicket | null
+  /** Whom it waits on outside the fleet, other than the owner; `null` while it waits on nobody. */
+  external?: TaskExternal | null
 }
+
+/** What an open task waits on outside the fleet: a teammate's review, a BA, a reply. Set by its
+ *  agent, the orchestrator or the owner, or `inferred` (a linked merge request nobody works on). */
+export type TaskExternal = {
+  kind: string
+  /** Short and generic, for a card: "On CR", "BA needed". */
+  label: string
+  /** Whom and what for. */
+  note: string
+  /** `owner`, `orchestrator` or an agent's id; `null` when inferred. */
+  by: string | null
+  since: string
+  inferred: boolean
+}
+
+/** A kind of wait the owner can choose, as the server lists it. */
+export type ExternalKind = { kind: string; label: string; hint: string }
 
 /** A task's ticket (the roadmap's, else a Jira link of its own project), its estimate and its
  *  latest ask for one, and what the task's work has taken so far, measured as `Actual` is. */
@@ -688,6 +707,8 @@ export type TaskDetail = {
   milestones: { idx: number; title: string; done: boolean }[]
   sessions: Session[]
   items: Item[]
+  /** The kinds of outside wait the owner can set; absent from an older server. */
+  external_kinds?: ExternalKind[]
 }
 
 export type Events = {
