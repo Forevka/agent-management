@@ -137,11 +137,10 @@ fn main() -> Result<()> {
 }
 
 fn real_main() -> Result<()> {
-    // In an agent session (the node sets `FLEET_ROLE`), help shows that session only its own
-    // commands (`agent_cli::for_role`); everything parses as before either way.
-    let role = std::env::var("FLEET_ROLE").ok();
-    let matches = fleet_node::agent_cli::for_role(Cli::command(), role.as_deref()).get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let cli = parse(
+        std::env::var("FLEET_ROLE").ok().as_deref(),
+        std::env::args_os().collect(),
+    );
     // Logs go to stderr: for `fleet mcp`, stdout is the protocol channel.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -152,6 +151,27 @@ fn real_main() -> Result<()> {
         .init();
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run(cli))
+}
+
+/// The command line, as `Cli::parse()` would read it, except in an agent session (the node sets
+/// `FLEET_ROLE`): there help shows the session only its own commands, and a group named without
+/// a command (or a command that is not there) answers with that help rather than clap's list of
+/// every command (`agent_cli::for_role`, `session_help`). Everything parses as before either way.
+fn parse(role: Option<&str>, args: Vec<std::ffi::OsString>) -> Cli {
+    let mut cmd = fleet_node::agent_cli::for_role(Cli::command(), role);
+    let mut matches = match cmd.try_get_matches_from_mut(args.clone()) {
+        Ok(m) => m,
+        Err(e) => {
+            if let Some(help) = fleet_node::agent_cli::session_help(&mut cmd, role, &e, &args) {
+                eprint!("{help}");
+                std::process::exit(2);
+            }
+            e.exit()
+        }
+    };
+    Cli::from_arg_matches_mut(&mut matches)
+        .map_err(|e| e.format(&mut cmd))
+        .unwrap_or_else(|e| e.exit())
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -625,4 +645,77 @@ fn default_node_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "node".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On the stack `main` gives the real command line (see [`main`]): building it overflows a
+    /// test thread's default stack in debug builds on Windows.
+    fn with_room(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// The real command line under every session's help: building it must not panic (an id the
+    /// help filter names, renamed here, would take every agent session down, the permission hook
+    /// `fleet mcp` included), and every invocation a node or a session makes still parses.
+    #[test]
+    fn every_session_still_parses_every_command() {
+        with_room(|| {
+            for role in [
+                None,
+                Some("implementor"),
+                Some("orchestrator"),
+                Some("secretary"),
+                Some("retro"),
+                Some("planner"),
+            ] {
+                let cmd = fleet_node::agent_cli::for_role(Cli::command(), role);
+                cmd.clone().debug_assert();
+                for args in [
+                    &["fleet", "mcp"][..],
+                    &["fleet", "agent", "projects"],
+                    &["fleet", "agent", "ask", "Q?"],
+                    &["fleet", "agent", "feed", "share", "Tal", "--task", "F-1"],
+                    &["fleet", "agent", "admin", "show", "nodes", "--note", "x"],
+                    &["fleet", "secret", "get", "jira", "KEY"],
+                    &["fleet", "node"],
+                    &["fleet", "--data-dir", "x", "id"],
+                    &["fleet", "--relay", "none", "agent", "tasks"],
+                ] {
+                    let m = cmd
+                        .clone()
+                        .try_get_matches_from(args)
+                        .unwrap_or_else(|e| panic!("{role:?} {args:?}: {e}"));
+                    Cli::from_arg_matches(&m).unwrap_or_else(|e| panic!("{role:?} {args:?}: {e}"));
+                }
+            }
+        });
+    }
+
+    /// On a node `FLEET_RELAY` and `FLEET_DATA_DIR` are always set, so a bare `fleet agent` is a
+    /// missing command to clap, whose error would list every command: a session gets its own
+    /// help instead.
+    #[test]
+    fn a_bare_agent_command_in_a_session_answers_with_its_own_help() {
+        with_room(|| {
+            let mut cmd = fleet_node::agent_cli::for_role(Cli::command(), Some("implementor"));
+            let args: Vec<std::ffi::OsString> = ["fleet", "--relay", "none", "agent"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            let e = cmd.try_get_matches_from_mut(args.clone()).unwrap_err();
+            let help =
+                fleet_node::agent_cli::session_help(&mut cmd, Some("implementor"), &e, &args)
+                    .unwrap();
+            assert!(help.contains("Your commands (role: implementor)"), "{help}");
+            assert!(!help.contains("create-task"), "{help}");
+        });
+    }
 }

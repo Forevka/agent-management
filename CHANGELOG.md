@@ -14,6 +14,10 @@ below is one release. How to add to this file is in `CLAUDE.md`
   decides what it accepts.
   - `fleet --help` in a session points at `fleet agent help` and leaves out the node's own
     commands and options.
+  - A bare group (`fleet agent`, `fleet agent feed`) or a mistyped command answers with the
+    session's own help. clap's error would list every command and suggest hidden ones.
+  - The orchestrator is no longer shown `ask` (it answers you with `reply`). The retrospective
+    is no longer shown the proposal-only `--note`.
   - Every role's skill says to look there before guessing a command.
   - Run from a shell with no `FLEET_ROLE`, the help lists everything, as before.
   - Nodes take it with their automatic update.

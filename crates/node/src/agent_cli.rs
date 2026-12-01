@@ -1792,6 +1792,7 @@ fn shown(role: &str, path: &str) -> bool {
     // The orchestrator has every command but the other sessions' own and a task's own lifecycle,
     // which its standing session has none of: it answers the owner with `reply`.
     const NOT_BRAIN: &[&str] = &[
+        "ask",
         "milestones",
         "done",
         "skip",
@@ -1855,9 +1856,59 @@ pub fn for_role(cli: clap::Command, role: Option<&str>) -> clap::Command {
              `fleet agent help ask` or `fleet agent help feed read`."
         ));
         for name in names {
-            agent = agent.mut_subcommand(&name, |c| for_path(c, &role, &name));
+            agent = agent.mut_subcommand(&name, |c| {
+                let c = for_path(c, &role, &name);
+                // `--note` is the reason given with a proposal: only the orchestrator proposes.
+                if name == "admin" && role != crate::tools::BRAIN_ROLE {
+                    c.mut_arg("note", |a| a.hide(true))
+                } else {
+                    c
+                }
+            });
         }
         agent
+    })
+}
+
+/// What a session gets instead of clap's error for a command line that names a group without one
+/// of its commands (`fleet agent`, `fleet agent feed`) or a command that does not exist: the
+/// group's help for its role. clap's own error lists every command of the group, hidden ones
+/// included, and suggests hidden ones for a typo, which is what [`for_role`] keeps from a
+/// session. It cannot be left to clap's "help when nothing is given": a node's environment sets
+/// `FLEET_DATA_DIR` and `FLEET_RELAY`, which clap counts as given. `None` outside a session, and
+/// for any other error. `cli` is the command `args` (with the program name first) was parsed with.
+pub fn session_help(
+    cli: &mut clap::Command,
+    role: Option<&str>,
+    err: &clap::Error,
+    args: &[std::ffi::OsString],
+) -> Option<String> {
+    use clap::error::{ContextKind, ErrorKind};
+    role.map(str::trim).filter(|r| !r.is_empty())?;
+    let unknown = match err.kind() {
+        ErrorKind::MissingSubcommand => None,
+        ErrorKind::InvalidSubcommand => Some(
+            err.get(ContextKind::InvalidSubcommand)
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+        _ => return None,
+    };
+    // The deepest command the words name. Any other word (an option, its value: `--relay none`,
+    // the unknown command itself) is passed over: only a group can be missing its command, so
+    // the walk ends at a group, or at the command the unknown word was given to.
+    let mut cmd = cli;
+    for a in args.iter().skip(1) {
+        let Some(word) = a.to_str() else { continue };
+        if word.starts_with('-') || cmd.find_subcommand(word).is_none() {
+            continue;
+        }
+        cmd = cmd.find_subcommand_mut(word)?;
+    }
+    let help = cmd.render_help().to_string();
+    Some(match unknown {
+        Some(name) => format!("error: no command '{name}' here\n\n{help}"),
+        None => help,
     })
 }
 
@@ -2012,6 +2063,116 @@ mod tests {
         let parsed = for_role(fleet_cli(), Some("implementor"))
             .try_get_matches_from(["fleet", "agent", "projects"]);
         assert!(parsed.is_ok());
+
+        // Nested groups keep only what the role has.
+        let jira = help(Some("implementor"), &["agent", "jira"]);
+        assert!(lists(&jira, "issue") && !lists(&jira, "comment") && !lists(&jira, "create"));
+        let wake = help(Some("implementor"), &["agent", "wake"]);
+        assert!(lists(&wake, "set") && !lists(&wake, "arm"), "{wake}");
+        let memory = help(Some(crate::skill::PLANNER_ROLE), &["agent", "memory"]);
+        assert!(
+            lists(&memory, "recall") && !lists(&memory, "retain"),
+            "{memory}"
+        );
+        let brain_admin = help(Some(crate::tools::BRAIN_ROLE), &["agent", "admin"]);
+        assert!(
+            brain_admin.contains("--note"),
+            "the orchestrator proposes with a note"
+        );
+        assert!(
+            !admin.contains("--note"),
+            "the retrospective proposes nothing: {admin}"
+        );
+    }
+
+    /// The help a session gets for a command line clap cannot take, with `args` after `fleet`.
+    fn session_says(role: &str, args: &[&str]) -> Option<String> {
+        let mut cli = for_role(fleet_cli(), Some(role));
+        let args: Vec<std::ffi::OsString> = std::iter::once("fleet")
+            .chain(args.iter().copied())
+            .map(Into::into)
+            .collect();
+        let err = cli.try_get_matches_from_mut(args.clone()).unwrap_err();
+        session_help(&mut cli, Some(role), &err, &args)
+    }
+
+    /// A group named without a command, or a command that is not there, answers with the
+    /// session's own help: not clap's error, which lists hidden commands. On a node a global
+    /// option always comes from the environment (`FLEET_RELAY`), so clap's own "help when nothing
+    /// is given" never applies: `--relay` here stands for it.
+    #[test]
+    fn a_bare_group_or_a_typo_shows_the_sessions_own_help() {
+        let bare = session_says("implementor", &["agent", "--relay", "x"]).unwrap();
+        assert!(bare.contains("Your commands (role: implementor)"), "{bare}");
+        assert!(
+            lists(&bare, "ask") && !lists(&bare, "create-task"),
+            "{bare}"
+        );
+        assert!(
+            !lists(&bare, "projects") && !bare.contains("todo,"),
+            "{bare}"
+        );
+        let feed = session_says("implementor", &["agent", "feed", "--relay", "x"]).unwrap();
+        assert!(lists(&feed, "read") && !lists(&feed, "share"), "{feed}");
+        // A typo of a hidden command suggests nothing hidden.
+        let typo = session_says("implementor", &["agent", "projecs"]).unwrap();
+        assert!(
+            typo.starts_with("error: no command 'projecs' here"),
+            "{typo}"
+        );
+        assert!(
+            !typo.contains("'projects'") && !lists(&typo, "projects"),
+            "{typo}"
+        );
+        // Outside a session, clap's own error.
+        let mut cli = for_role(fleet_cli(), None);
+        let err = cli
+            .try_get_matches_from_mut(["fleet", "agent", "projecs"])
+            .unwrap_err();
+        assert_eq!(
+            session_help(&mut cli, None, &err, &["fleet".into(), "agent".into()]),
+            None
+        );
+    }
+
+    /// Every command is some session's: one no role is shown is either dead or missing from
+    /// `shown`, which a new command must be added to.
+    #[test]
+    fn every_command_is_shown_to_some_session() {
+        fn leaves(c: &clap::Command, path: &str, out: &mut Vec<String>) {
+            let mut any = false;
+            for s in c.get_subcommands() {
+                any = true;
+                let p = if path.is_empty() {
+                    s.get_name().to_owned()
+                } else {
+                    format!("{path} {}", s.get_name())
+                };
+                leaves(s, &p, out);
+            }
+            if !any && !path.is_empty() {
+                out.push(path.to_owned());
+            }
+        }
+        let mut all = vec![];
+        leaves(
+            &AgentCmd::augment_subcommands(clap::Command::new("agent")),
+            "",
+            &mut all,
+        );
+        assert!(all.len() > 60, "{all:?}");
+        let roles = [
+            "implementor",
+            crate::tools::BRAIN_ROLE,
+            crate::skill::SECRETARY_ROLE,
+            crate::skill::RETRO_ROLE,
+            crate::skill::PLANNER_ROLE,
+        ];
+        let orphans: Vec<&String> = all
+            .iter()
+            .filter(|p| !roles.iter().any(|r| shown(r, p)))
+            .collect();
+        assert!(orphans.is_empty(), "shown to no session: {orphans:?}");
     }
 
     #[derive(Parser)]
