@@ -293,6 +293,17 @@ pub struct Unanswered {
 /// Messages from people to the owner, from the last day and at least `after_secs` old, that
 /// nothing came of: oldest first, at most [`LIST_LIMIT`].
 pub async fn unanswered(o: &Orchestrator, after_secs: i64) -> Result<Vec<Unanswered>> {
+    unanswered_after(o, after_secs, 0).await
+}
+
+/// [`unanswered`], only messages newer than `after_id`: what an alert has not covered yet. The
+/// bound is applied before the limit, so in a long outage the messages already alerted on, which
+/// still wait, cannot crowd the new ones out of the list.
+async fn unanswered_after(
+    o: &Orchestrator,
+    after_secs: i64,
+    after_id: i64,
+) -> Result<Vec<Unanswered>> {
     type Row = (
         i64,
         String,
@@ -311,7 +322,7 @@ pub async fn unanswered(o: &Orchestrator, after_secs: i64) -> Result<Vec<Unanswe
            left join lateral (select t.decision, t.note from secretary_triage t
                                where t.at >= m.created_at and {REF_SQL} = any(t.refs)
                                order by t.id desc limit 1) d on true
-          where m.secretary is not null
+          where m.secretary is not null and m.id > $3
             and m.created_at >= now() - interval '1 day'
             and m.created_at <= now() - make_interval(secs => $1)
             and {PERSONAL_SQL} and m.from_bot is not true and m.from_owner is not true
@@ -324,6 +335,7 @@ pub async fn unanswered(o: &Orchestrator, after_secs: i64) -> Result<Vec<Unanswe
     ))
     .bind(after_secs as f64)
     .bind(LIST_LIMIT)
+    .bind(after_id)
     .fetch_all(&o.db)
     .await?;
     Ok(rows
@@ -453,15 +465,21 @@ pub async fn alert(o: &Arc<Orchestrator>) -> Result<bool> {
         return Ok(false);
     }
     let last_id = last_v["last_id"].as_i64().unwrap_or(0);
-    let list = unanswered(o, ALERT_AFTER_SECS).await?;
-    let (fresh, before): (Vec<Unanswered>, Vec<Unanswered>) =
-        list.into_iter().partition(|u| u.id > last_id);
+    let fresh = unanswered_after(o, ALERT_AFTER_SECS, last_id).await?;
     if fresh.len() < ALERT_MIN {
         return Ok(false);
     }
-    // Claimed before it is posted, so a failure after Telegram took the post (the refs, the
-    // record) cannot post it again on every tick; a post that fails gives the claim back, so the
-    // next tick tries again.
+    // Those an earlier alert named and that still wait: counted, not listed again. Oldest first,
+    // so they lead the list and the count holds up to its limit.
+    let before: Vec<Unanswered> = unanswered(o, ALERT_AFTER_SECS)
+        .await?
+        .into_iter()
+        .filter(|u| u.id <= last_id)
+        .collect();
+    // Claimed before it is posted, so the audit record failing afterwards cannot post it again;
+    // a post that fails gives the claim back, so the next tick tries again. (Should only keeping
+    // its refs fail, after Telegram took it, that repeats the post: the database is failing then,
+    // and giving the claim back most likely fails with it.)
     let newest = fresh.iter().map(|u| u.id).max().unwrap_or(last_id);
     o.kv_set(ALERT_KEY, json!({"day": today, "last_id": newest}))
         .await?;
@@ -631,8 +649,8 @@ struct ToOwner {
     reply: Option<String>,
     answered: bool,
     triage: Value,
-    /// Whether it counts as the alert counts: not in a muted conversation unless it mentions the
-    /// owner, and not deleted at its source.
+    /// Whether it counts as the alert counts: a person's (not an app's), not in a muted
+    /// conversation unless it mentions the owner, and not deleted at its source.
     counted: bool,
 }
 
@@ -701,7 +719,7 @@ async fn to_owner(
                 coalesce((select jsonb_agg(jsonb_build_object('decision', t.decision, 'reason', t.note) order by t.id)
                             from secretary_triage t
                            where t.at >= m.created_at and {REF_SQL} = any(t.refs)), '[]'::jsonb),
-                {HEEDED_SQL} and m.text <> ''
+                {HEEDED_SQL} and m.text <> '' and m.from_bot is not true
            from feed_messages m
            left join feed_conversations v on v.source = m.source and v.conversation_id = m.channel_id
           where m.secretary is not null and m.created_at >= $1 and m.created_at < $2 and {PERSONAL_SQL}
@@ -843,8 +861,8 @@ pub async fn read_capture(o: &Orchestrator, day: Option<&str>) -> Result<Value> 
             "reached_the_secretary": m.handed,
             "outcome": m.outcome(),
             "triage": m.triage,
-            // Muted without a mention, or deleted at its source: listed, but the alert and the
-            // unanswered count leave it out.
+            // An app's, muted without a mention, or deleted at its source: listed, but the alert
+            // and the unanswered count leave it out.
             "counts_for_the_alert": m.counted,
         })).collect::<Vec<_>>(),
         "to_owner_listed": messages.len(),
@@ -990,7 +1008,10 @@ pub async fn trace(o: &Orchestrator, day: &str) -> Result<String> {
         }
     );
     if people.is_empty() {
-        s.push_str("  Every message from people to the owner that day came to something.\n");
+        // Only as sure as what was read: a flood is read from its latest messages.
+        s.push_str(&format!(
+            "  Every message from people to the owner that day{among} came to something.\n"
+        ));
     } else {
         s.push_str(&format!(
             "  From people to the owner, nothing came of {}{among}:\n",
