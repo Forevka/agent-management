@@ -8,7 +8,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use fleet_feeds::{
     ConversationKind, FeedError, FeedEvent, FeedMessage, GChatSource, GoogleCredentials, Replier,
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::{
     chat::{From, Notify, clip, esc},
     core::Orchestrator,
+    model::TaskRow,
 };
 
 /// The secrets-manager folder and keys of the Slack source: the owner's user token (`xoxp-`),
@@ -1015,15 +1016,183 @@ async fn render(o: &Orchestrator, rows: Vec<FeedRow>) -> String {
     )
 }
 
-/// Recent messages, or the messages given by `refs`. `everything`: every conversation the owner
-/// is in (the brain, the secretary, the retrospective); otherwise only channels mapped to
-/// `project`.
-pub async fn read(
+/// Whose view of the feeds a read is.
+#[derive(Clone, Copy, Debug)]
+pub enum Scope<'a> {
+    /// Every conversation the owner is in: the brain, the secretary, the retrospective.
+    All,
+    /// A task's agent: the channels mapped to its project, and the conversations the orchestrator
+    /// shared with the task (`task_feeds`).
+    Task { project: &'a str, task_id: &'a str },
+}
+
+impl Scope<'_> {
+    /// `$1`, `$2` and `$3` of [`VISIBLE`].
+    fn binds(self) -> (bool, String, String) {
+        match self {
+            Scope::All => (true, String::new(), String::new()),
+            Scope::Task { project, task_id } => (false, project.to_owned(), task_id.to_owned()),
+        }
+    }
+}
+
+/// Whether message `m` (with its mapping `c`, see [`FEED_COLUMNS`]) is in a [`Scope`] bound as
+/// `$1` (everything), `$2` (the project) and `$3` (the task).
+const VISIBLE: &str = "($1 or c.project = $2
+     or exists (select 1 from task_feeds f
+                where f.task_id = $3 and f.source = m.source and f.conversation_id = m.channel_id))";
+
+/// A conversation the fleet knows, by its id, its name (`#code-review`, `Tal` for a direct
+/// message) or a message ref in it (`slack:D0123:1700000000.0001`): its source, id and name.
+pub async fn find_conversation(o: &Orchestrator, input: &str) -> Result<(String, String, String)> {
+    let input = input.trim();
+    anyhow::ensure!(!input.is_empty(), "conversation required");
+    let (by_source, by_id) = match parse_ref(input) {
+        Some((s, c, _)) => (Some(s), c),
+        None => (None, input.to_owned()),
+    };
+    let name = input.trim_start_matches('#');
+    let found: Vec<(String, String, String)> = sqlx::query_as(
+        "select distinct on (source, id) source, id, name from (
+             select source, conversation_id as id, name from feed_conversations
+             union all
+             select source, channel_id, name from feed_channels
+         ) k
+         where ($1::text is null or source = $1)
+           and (id = $2 or ($1::text is null and lower(ltrim(name, '#')) = lower($3) and name <> ''))
+         order by source, id, (name = '')",
+    )
+    .bind(&by_source)
+    .bind(&by_id)
+    .bind(name)
+    .fetch_all(&o.db)
+    .await?;
+    match found.as_slice() {
+        [one] => {
+            let (source, id, name) = one.clone();
+            let name = if name.is_empty() { id.clone() } else { name };
+            Ok((source, id, name))
+        }
+        [] => bail!(
+            "no conversation {input:?} is known to the fleet (it learns one once a message \
+             arrives there); give its id, like D0123ABC or C0123ABC"
+        ),
+        many => bail!(
+            "more than one conversation is called {input:?} ({}); give its id",
+            many.iter()
+                .map(|(s, id, _)| format!("{s}:{id}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Lets the task's agent read a conversation (and propose replies into it), beyond its
+/// project's channels. The orchestrator's call alone: it reads every conversation already, and
+/// decides what a task needs to see. Said in the task's topic, so the owner sees what an agent
+/// was given to read, not only the audit log.
+pub async fn share(o: &Orchestrator, task: &TaskRow, input: &str, by: &str) -> Result<String> {
+    let (source, id, name) = find_conversation(o, input).await?;
+    let new = sqlx::query(
+        "insert into task_feeds (task_id, source, conversation_id, shared_by) values ($1, $2, $3, $4)
+         on conflict do nothing",
+    )
+    .bind(&task.id)
+    .bind(&source)
+    .bind(&id)
+    .bind(by)
+    .execute(&o.db)
+    .await?
+    .rows_affected()
+        > 0;
+    if new {
+        o.audit(
+            by,
+            "feed.share",
+            json!({"task": task.id, "source": source, "conversation": id}),
+        )
+        .await;
+        o.post_task(
+            task,
+            &shared_note(std::slice::from_ref(&name)),
+            Notify::Silent,
+        )
+        .await;
+    }
+    Ok(format!(
+        "{} can read {name} ({source}:{id}) now, and propose replies there for the owner to send.",
+        task.key()
+    ))
+}
+
+/// The line a task's topic gets when conversations are shared with it.
+pub fn shared_note(names: &[String]) -> String {
+    format!(
+        "🔗 Shared with this task, to read and propose replies in: {}",
+        names
+            .iter()
+            .map(|n| format!("<b>{}</b>", esc(n)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Takes a shared conversation away from a task again.
+pub async fn unshare(o: &Orchestrator, task: &TaskRow, input: &str, by: &str) -> Result<String> {
+    let (source, id, name) = find_conversation(o, input).await?;
+    let gone = sqlx::query(
+        "delete from task_feeds where task_id = $1 and source = $2 and conversation_id = $3",
+    )
+    .bind(&task.id)
+    .bind(&source)
+    .bind(&id)
+    .execute(&o.db)
+    .await?
+    .rows_affected()
+        > 0;
+    if !gone {
+        return Ok(format!("{name} was not shared with {}.", task.key()));
+    }
+    o.audit(
+        by,
+        "feed.unshare",
+        json!({"task": task.id, "source": source, "conversation": id}),
+    )
+    .await;
+    o.post_task(
+        task,
+        &format!("🔗 No longer shared with this task: <b>{}</b>", esc(&name)),
+        Notify::Silent,
+    )
+    .await;
+    Ok(format!("{} no longer reads {name}.", task.key()))
+}
+
+/// Whether the task's agent may read a conversation: one mapped to its project, or one shared
+/// with the task. What it may read is also where it may propose a reply.
+pub async fn readable(
     o: &Orchestrator,
-    project: &str,
-    everything: bool,
-    args: &Value,
-) -> Result<String> {
+    task: &TaskRow,
+    source: &str,
+    conversation_id: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from feed_channels
+                        where source = $1 and channel_id = $2 and project = $3)
+             or exists(select 1 from task_feeds
+                        where task_id = $4 and source = $1 and conversation_id = $2)",
+    )
+    .bind(source)
+    .bind(conversation_id)
+    .bind(&task.project)
+    .bind(&task.id)
+    .fetch_one(&o.db)
+    .await?)
+}
+
+/// Recent messages, or the messages given by `refs`, as far as `scope` reaches.
+pub async fn read(o: &Orchestrator, scope: Scope<'_>, args: &Value) -> Result<String> {
+    let (everything, project, task_id) = scope.binds();
     let refs: Vec<(String, String, String)> = args["refs"]
         .as_array()
         .map(|a| {
@@ -1044,12 +1213,13 @@ pub async fn read(
         );
         let rows: Vec<FeedRow> = sqlx::query_as(&format!(
             "select {FEED_COLUMNS}
-             where ($1 or c.project = $2)
-               and (m.source, m.channel_id, m.msg_id) in (select * from unnest($3::text[], $4::text[], $5::text[]))
+             where {VISIBLE}
+               and (m.source, m.channel_id, m.msg_id) in (select * from unnest($4::text[], $5::text[], $6::text[]))
              order by m.ts limit 200"
         ))
         .bind(everything)
-        .bind(project)
+        .bind(&project)
+        .bind(&task_id)
         .bind(&s)
         .bind(&c)
         .bind(&m)
@@ -1067,12 +1237,13 @@ pub async fn read(
         .map(|c| c.trim_start_matches('#').to_owned());
     let rows: Vec<FeedRow> = sqlx::query_as(&format!(
         "select {FEED_COLUMNS}
-         where ($1 or c.project = $2) and ($3::text is null or m.channel_id = $3 or c.name = $3 or v.name = $3)
-           and m.ts > extract(epoch from now()) - $4 * 3600
-         order by m.ts desc limit $5"
+         where {VISIBLE} and ($4::text is null or m.channel_id = $4 or c.name = $4 or v.name = $4)
+           and m.ts > extract(epoch from now()) - $5 * 3600
+         order by m.ts desc limit $6"
     ))
     .bind(everything)
-    .bind(project)
+    .bind(&project)
+    .bind(&task_id)
     .bind(channel)
     .bind(hours)
     .bind(limit)
@@ -1081,21 +1252,18 @@ pub async fn read(
     Ok(render(o, rows.into_iter().rev().collect()).await)
 }
 
-pub async fn search(
-    o: &Orchestrator,
-    project: &str,
-    everything: bool,
-    args: &Value,
-) -> Result<String> {
+pub async fn search(o: &Orchestrator, scope: Scope<'_>, args: &Value) -> Result<String> {
+    let (everything, project, task_id) = scope.binds();
     let q = args["query"].as_str().context("query required")?;
     let limit = args["limit"].as_i64().unwrap_or(20).clamp(1, 100);
     let rows: Vec<FeedRow> = sqlx::query_as(&format!(
         "select {FEED_COLUMNS}
-         where ($1 or c.project = $2) and m.search @@ websearch_to_tsquery('simple', $3)
-         order by m.ts desc limit $4"
+         where {VISIBLE} and m.search @@ websearch_to_tsquery('simple', $4)
+         order by m.ts desc limit $5"
     ))
     .bind(everything)
-    .bind(project)
+    .bind(&project)
+    .bind(&task_id)
     .bind(q)
     .bind(limit)
     .fetch_all(&o.db)

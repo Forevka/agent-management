@@ -158,7 +158,11 @@ out({"type": "system", "subtype": "init", "session_id": session, "model": arg("-
      "efforts": [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == "--effort"],
      "strict_mcp": "--strict-mcp-config" in sys.argv, "setting_sources": arg("--setting-sources"),
      # The servers this session gets, and where its config is (a per-run file the test checks).
-     "mcp_servers": sorted(mcp_servers), "mcp_config": arg("--mcp-config")})
+     "mcp_servers": sorted(mcp_servers), "mcp_config": arg("--mcp-config"),
+     # How long the CLI lets an MCP call run, and stay silent, before aborting it: a plan waits on
+     # the owner silently, so both must outlast them.
+     "mcp_timeouts": {"call": os.environ.get("MCP_TOOL_TIMEOUT"),
+                      "idle": os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")}})
 # The kit's servers' env as the session sees it: a careless session printing it must not get the
 # values into the transcript.
 out({"type": "mcp_env", "env": {n: s.get("env", {}) for n, s in mcp_servers.items() if n != "fleet"}})

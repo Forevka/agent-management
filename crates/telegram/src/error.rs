@@ -55,6 +55,24 @@ impl TgError {
         }
     }
 
+    /// True when this bot may not write to the chat at all: it was never added to it (Telegram
+    /// answers "chat not found" to a bot outside a private group, which is what a freshly
+    /// created bot is), it was removed, or the group does not let it send. Another bot of the
+    /// same group may well be able to; retrying this one cannot help until someone adds it.
+    pub fn is_not_in_chat(&self) -> bool {
+        match self {
+            TgError::Api { code, description } if *code == 400 || *code == 403 => {
+                let d = description.to_ascii_lowercase();
+                d.contains("chat not found")
+                    || d.contains("bot is not a member")
+                    || d.contains("bot was kicked")
+                    || d.contains("chat_write_forbidden")
+                    || d.contains("rights to send")
+            }
+            _ => false,
+        }
+    }
+
     /// True when the topic (or message thread) the request names is not there any more. For a
     /// delete that is the wanted end state, so callers treat it as success.
     pub fn is_thread_gone(&self) -> bool {
@@ -112,5 +130,32 @@ mod tests {
         let other = api(400, "Bad Request: chat not found");
         assert!(!other.is_missing_rights() && !other.is_thread_gone());
         assert!(!TgError::RetryAfter(3).is_missing_rights());
+    }
+
+    /// A bot shut out of the group (another bot can still post there) is told apart from a
+    /// missing topic and from a message that is only not this bot's to edit.
+    #[test]
+    fn a_bot_outside_the_group_is_told_apart() {
+        for out in [
+            api(400, "Bad Request: chat not found"),
+            api(403, "Forbidden: bot is not a member of the supergroup chat"),
+            api(403, "Forbidden: bot was kicked from the supergroup chat"),
+            api(400, "Bad Request: CHAT_WRITE_FORBIDDEN"),
+            api(
+                400,
+                "Bad Request: not enough rights to send text messages to the chat",
+            ),
+        ] {
+            assert!(out.is_not_in_chat(), "{out}");
+            assert!(!out.is_thread_gone(), "{out}");
+        }
+        for not in [
+            api(400, "Bad Request: message thread not found"),
+            api(400, "Bad Request: not enough rights to manage chat topics"),
+            api(400, "Bad Request: message can't be edited"),
+            TgError::RetryAfter(3),
+        ] {
+            assert!(!not.is_not_in_chat(), "{not}");
+        }
     }
 }

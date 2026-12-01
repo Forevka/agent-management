@@ -2418,7 +2418,7 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     };
     assert!(cards().await.is_empty(), "the card waits for estimates");
 
-    // Estimating is the brain's; an agent has no such tool.
+    // Estimating is the brain's; an agent is told so.
     let e = call_as(
         o,
         worker.agent_id.as_deref().unwrap(),
@@ -2428,7 +2428,11 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     )
     .await
     .unwrap_err();
-    assert!(e.to_string().contains("unknown tool"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("roadmap_estimate is only available to the orchestrator"),
+        "{e}"
+    );
     // A share of a window alone still works; ROAD-2 is sized on both measures, and its share
     // follows from the minutes (150 of a five-hour window is half of it).
     for (key, args) in [
@@ -3275,7 +3279,7 @@ async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         "nothing said, nothing linked"
     );
     // A new note on the same wait keeps the time it began; another kind starts again. An agent
-    // naming another task still speaks of its own.
+    // naming another task is refused, rather than quietly heard about its own.
     let since = x["since"].clone();
     set(
         "demo-WAIT",
@@ -3286,10 +3290,17 @@ async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     assert_eq!(board().await.0["external"]["since"], since);
     set(
         "demo-WAIT",
-        json!({"kind": "ba", "note": "Olga confirms the columns", "task_id": "demo-IDLE"}),
+        json!({"kind": "ba", "note": "Olga confirms the columns"}),
     )
     .await
     .unwrap();
+    let e = set(
+        "demo-WAIT",
+        json!({"kind": "qa", "note": "Bob tests it", "task_id": "demo-IDLE"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("is not your task"), "{e}");
     let (wait, idle) = board().await;
     assert_eq!(wait["external"]["label"], "BA needed", "{wait}");
     assert_ne!(wait["external"]["since"], since, "a new wait");
@@ -3418,6 +3429,388 @@ async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .unwrap();
     assert_eq!(audited, 5, "every wait said is audited");
     sqlx::query("delete from tasks where id in ('demo-WAIT', 'demo-IDLE', 'demo-FIN')")
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// What an agent may read of the feeds, and where it may propose a reply: its project's channels
+/// and the conversations the orchestrator shared with its task (a colleague's direct message,
+/// which no project maps). Also what it may read of its project's other tasks, and the refusals
+/// that replaced "unknown tool", acting quietly on its own task instead of the one it named, and
+/// "posted" for a post that never reached Telegram (all hit by one agent on 2026-12-01).
+async fn task_feeds_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    let worker = o.task("demo-BS-1").await.unwrap().unwrap();
+    let agent = worker.agent_id.clone().unwrap();
+    let node = worker.node_id.clone().unwrap();
+    let agent_name: String = sqlx::query_scalar("select name from agents where id = $1")
+        .bind(&agent)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    sqlx::query("insert into projects (slug, name) values ('elsewhere', 'Elsewhere')")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into tasks (id, project, title, brief, status, agent_id, node_id)
+         values ('demo-TAL', 'demo', 'Reply to Tal', '', 'running', $1, $2),
+                ('demo-F7', 'demo', 'Maestro prompt review', '', 'done', $1, $2),
+                ('elsewhere-1', 'elsewhere', 'Maestro elsewhere', '', 'done', null, null)",
+    )
+    .bind(&agent)
+    .bind(&node)
+    .execute(db)
+    .await
+    .unwrap();
+    // Tal's direct message, which no project maps, and a channel mapped to demo.
+    sqlx::query(
+        "insert into feed_conversations (source, conversation_id, name, kind)
+         values ('slack', 'D-TAL', 'Tal', 'direct'), ('slack', 'C-DEMO', 'demo-dev', 'channel')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into feed_channels (source, channel_id, name, project)
+         values ('slack', 'C-DEMO', 'demo-dev', 'demo')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into feed_messages (source, channel_id, msg_id, author, text, ts)
+         values ('slack', 'D-TAL', 'tal-1', 'Tal', 'What are the mandatory minimums for the prompt?', extract(epoch from now())),
+                ('slack', 'C-DEMO', 'dev-1', 'Zed', 'the build is green again', extract(epoch from now()))",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let call = |task: &'static str, tool: &'static str, args: Value| {
+        let agent = agent.clone();
+        async move { call_as(o, &agent, task, tool, args).await }
+    };
+    let said = |r: anyhow::Result<Option<fleet_proto::ToolResult>>| r.unwrap().unwrap().result;
+    let brain_share = |args: Value| async move {
+        call_as(o, "orchestrator", "brain", "feed_share", args)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+    };
+
+    // Its project's channel, yes; Tal's direct message, no.
+    let r = said(call("demo-TAL", "feed_read", json!({})).await);
+    assert!(
+        r.contains("the build is green") && !r.contains("mandatory"),
+        "{r}"
+    );
+    let r = said(call("demo-TAL", "feed_search", json!({"query": "mandatory"})).await);
+    assert!(!r.contains("mandatory minimums"), "{r}");
+    let e = call(
+        "demo-TAL",
+        "propose_slack_reply",
+        json!({"channel_id": "Tal", "text": "Hi Tal"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("not a conversation you can read"),
+        "{e}"
+    );
+    // Sharing is the orchestrator's.
+    let e = call(
+        "demo-TAL",
+        "feed_share",
+        json!({"task_id": "demo-TAL", "conversation": "Tal"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("only available to the orchestrator"),
+        "{e}"
+    );
+    let r = brain_share(json!({"task_id": "demo-TAL", "conversation": "Tal"})).await;
+    assert!(r.contains("can read Tal (slack:D-TAL)"), "{r}");
+    // The owner sees what the agent was given to read, in the task's topic, once.
+    brain_share(json!({"task_id": "demo-TAL", "conversation": "D-TAL"})).await;
+    let notes = chat
+        .sent()
+        .iter()
+        .filter(|(_, _, html, _)| html.contains("Shared with this task") && html.contains("Tal"))
+        .count();
+    assert_eq!(notes, 1, "said once, not again for the same conversation");
+
+    // Now the agent reads it, by name, by id and by ref, and finds it.
+    for args in [
+        json!({"channel": "Tal"}),
+        json!({"channel": "D-TAL"}),
+        json!({"refs": [crate::feeds::msg_ref("slack", "D-TAL", "tal-1")]}),
+    ] {
+        let r = said(call("demo-TAL", "feed_read", args.clone()).await);
+        assert!(r.contains("mandatory minimums"), "{args}: {r}");
+    }
+    let r = said(call("demo-TAL", "feed_search", json!({"query": "mandatory"})).await);
+    assert!(r.contains("mandatory minimums"), "{r}");
+    // For that task only: the same agent's other task still does not see it.
+    let r = said(call("demo-BS-1", "feed_read", json!({"channel": "D-TAL"})).await);
+    assert!(!r.contains("mandatory"), "{r}");
+
+    // It proposes a reply there. The item is no task's (completing the task leaves it for the
+    // owner), and the card names the conversation, the agent and the task.
+    let r = said(
+        call(
+            "demo-TAL",
+            "propose_slack_reply",
+            json!({"channel_id": "Tal", "text": "Hey Tal, here are the minimums.", "context": "BIOINS-6049"}),
+        )
+        .await,
+    );
+    assert!(r.contains("Proposed as Q-"), "{r}");
+    let first: HumanItemRow = sqlx::query_as(
+        "select * from human_items where kind = 'slack_reply' and state = 'open' and payload->>'task_id' = 'demo-TAL'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(first.task_id, None);
+    assert_eq!(first.agent_id.as_deref(), Some(agent.as_str()));
+    assert_eq!(first.project.as_deref(), Some("demo"));
+    assert_eq!(first.payload.0["channel_id"], "D-TAL");
+    assert!(
+        chat.sent()
+            .iter()
+            .any(|(_, _, html, _)| html.contains(&format!("Q-{}", first.id))
+                && html.contains("<code>Tal</code>")
+                && html.contains(&agent_name)),
+        "the card says where and whose: {:?}",
+        chat.sent().last()
+    );
+    // A second proposal replaces the first rather than queueing beside it.
+    let r = said(
+        call(
+            "demo-TAL",
+            "propose_slack_reply",
+            json!({"channel_id": "D-TAL", "text": "Hey Tal, the minimums, shorter."}),
+        )
+        .await,
+    );
+    assert!(r.contains(&format!("replaces Q-{}", first.id)), "{r}");
+    let (open, was): (i64, String) = sqlx::query_as(
+        "select (select count(*) from human_items where kind = 'slack_reply' and state = 'open' and payload->>'task_id' = 'demo-TAL'),
+                (select state from human_items where id = $1)",
+    )
+    .bind(first.id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!((open, was.as_str()), (1, "cancelled"));
+    // A reply to someone else stands beside it: only the same conversation and thread replace.
+    let r = said(
+        call(
+            "demo-TAL",
+            "propose_slack_reply",
+            json!({"channel_id": "C-DEMO", "text": "Heads-up: the prompt changes tomorrow."}),
+        )
+        .await,
+    );
+    assert!(!r.contains("replaces"), "{r}");
+    let open: i64 = sqlx::query_scalar(
+        "select count(*) from human_items where kind = 'slack_reply' and state = 'open' and payload->>'task_id' = 'demo-TAL'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(open, 2);
+    // No text, or a conversation it cannot read, known to the fleet or not: said so, the same
+    // way, so a refusal tells nothing about conversations it may not read.
+    let e = call(
+        "demo-TAL",
+        "propose_slack_reply",
+        json!({"channel_id": "Tal", "text": "  "}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("text required"), "{e}");
+    let e = call(
+        "demo-TAL",
+        "propose_slack_reply",
+        json!({"channel_id": "nobody", "text": "x"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("not a conversation you can read"),
+        "{e}"
+    );
+    // Taken back: nothing to read, nowhere to reply.
+    let r =
+        brain_share(json!({"task_id": "demo-TAL", "conversation": "D-TAL", "remove": true})).await;
+    assert!(r.contains("no longer reads Tal"), "{r}");
+    let r = said(call("demo-TAL", "feed_read", json!({"channel": "D-TAL"})).await);
+    assert!(!r.contains("mandatory"), "{r}");
+    let e = call(
+        "demo-TAL",
+        "propose_slack_reply",
+        json!({"channel_id": "Tal", "text": "x"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("not a conversation you can read"),
+        "{e}"
+    );
+    // The orchestrator names a conversation the same ways: Tal's id is what Send posts to.
+    let r = call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "propose_slack_reply",
+        json!({"channel_id": "Tal", "text": "Thanks, Tal!"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(r.ok, "{r:?}");
+    let brains: Value = sqlx::query_scalar(
+        "select payload from human_items where kind = 'slack_reply' and payload->>'text' = 'Thanks, Tal!'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (&brains["channel_id"], &brains["destination"]),
+        (&json!("D-TAL"), &json!("Tal"))
+    );
+    // create-task checks what it shares before it creates anything.
+    let e = call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "create_task",
+        json!({"project": "demo", "title": "Never made", "brief": "b", "agent": agent_name, "feeds": ["nobody-knows"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("no conversation"), "{e}");
+    let made: i64 = sqlx::query_scalar("select count(*) from tasks where title = 'Never made'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(made, 0);
+
+    // Its project's earlier work: the task list and another task's attachments are readable;
+    // another project's are not, and changing another task is refused, not done to its own.
+    crate::attachments::add_url(
+        o,
+        "demo-F7",
+        "https://claude.ai/artifact/maestro",
+        "Maestro comparison",
+        "orchestrator",
+        Some("demo"),
+    )
+    .await
+    .unwrap();
+    let r = said(call("demo-TAL", "attachments", json!({"task_id": "demo-F7"})).await);
+    assert!(r.contains("Maestro comparison"), "{r}");
+    let e = call("demo-TAL", "attachments", json!({"task_id": "elsewhere-1"}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not a task of your project"), "{e}");
+    for (tool, args) in [
+        (
+            "attach_url",
+            json!({"task_id": "demo-F7", "url": "https://x.test/a", "title": "t"}),
+        ),
+        ("link_add", json!({"task_id": "demo-F7", "ref": "!12"})),
+        (
+            "external_set",
+            json!({"task_id": "demo-F7", "kind": "cr", "note": "x"}),
+        ),
+    ] {
+        let e = call("demo-TAL", tool, args).await.unwrap_err();
+        assert!(e.to_string().contains("is not your task"), "{tool}: {e}");
+    }
+    let own = o.task("demo-TAL").await.unwrap().unwrap().key();
+    let r = said(
+        call(
+            "demo-TAL",
+            "link_add",
+            json!({"task_id": own, "ref": "!12"}),
+        )
+        .await,
+    );
+    assert!(
+        r.contains("demo-TAL is linked"),
+        "naming its own task is fine: {r}"
+    );
+    let r = said(
+        call(
+            "demo-TAL",
+            "list_tasks",
+            json!({"project": "elsewhere", "search": "Maestro"}),
+        )
+        .await,
+    );
+    assert!(
+        r.contains("demo-F7") && !r.contains("elsewhere-1"),
+        "its own project's, whatever it names: {r}"
+    );
+    // What is the orchestrator's is refused by name, not as an unknown tool.
+    let e = call("demo-TAL", "list_projects", json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("list_projects is only available to the orchestrator"),
+        "{e}"
+    );
+    for name in ["orchestrator", "brain", "Orchestrator"] {
+        let e = call(
+            "demo-TAL",
+            "ask_agent",
+            json!({"agent": name, "message": "here it is"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("not messaged with tell"),
+            "{name}: {e}"
+        );
+    }
+    // A post Telegram refused says so, instead of "posted".
+    *chat.sends_fail.lock().unwrap() = true;
+    let e = call("demo-TAL", "post", json!({"text": "the reply"})).await;
+    *chat.sends_fail.lock().unwrap() = false;
+    let e = e.unwrap_err();
+    assert!(e.to_string().contains("did not reach Telegram"), "{e}");
+    let r = said(call("demo-TAL", "post", json!({"text": "the reply"})).await);
+    assert_eq!(r, "posted");
+
+    sqlx::query(
+        "delete from human_items where kind = 'slack_reply'
+           and (payload->>'task_id' = 'demo-TAL' or payload->>'text' = 'Thanks, Tal!')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("delete from tasks where id in ('demo-TAL', 'demo-F7', 'elsewhere-1')")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("delete from feed_messages where msg_id in ('tal-1', 'dev-1')")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("delete from feed_channels where channel_id = 'C-DEMO'")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("delete from feed_conversations where conversation_id in ('D-TAL', 'C-DEMO')")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("delete from projects where slug = 'elsewhere'")
         .execute(db)
         .await
         .unwrap();
@@ -7690,8 +8083,7 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     // which share the helper. The secretary's replies in context get the whole card.
     let read = crate::feeds::read(
         o,
-        "fleet",
-        true,
+        crate::feeds::Scope::All,
         &json!({"refs": [crate::feeds::msg_ref("slack", "C-notes", "p2")]}),
     )
     .await
@@ -7819,8 +8211,7 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     assert_eq!(marked, Some(true));
     let shown = crate::feeds::read(
         o,
-        "fleet",
-        true,
+        crate::feeds::Scope::All,
         &json!({"refs": [crate::feeds::msg_ref("slack", "C-notes", "p3"), crate::feeds::msg_ref("slack", "C-notes", "p2")]}),
     )
     .await
@@ -8247,8 +8638,7 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     assert_eq!(left, 0, "the record and its contacts are gone");
     let read = crate::feeds::read(
         o,
-        "fleet",
-        true,
+        crate::feeds::Scope::All,
         &json!({"refs": [crate::feeds::msg_ref("slack", "C-notes", "p2")]}),
     )
     .await
@@ -8465,6 +8855,12 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         .await
         .unwrap();
     assert!(told.contains("Alice 2"), "it says whose face it is: {told}");
+    // A bot Telegram just made is in no group; only the owner can put it in theirs, so the one
+    // step left is said rather than promising the agent speaks for itself already.
+    assert!(
+        told.contains("to this group as an admin"),
+        "it says to add the bot to the group: {told}"
+    );
     let bound: Option<i64> = sqlx::query_scalar("select bot_id from agents where id = $1")
         .bind(&agent2)
         .fetch_one(db)
@@ -9799,13 +10195,26 @@ async fn attachments_search_archive_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPoo
         "only what passed is attached"
     );
 
-    // An agent naming another task still attaches to its own: `task_id` is the brain's.
-    let r = call_as(
+    // An agent naming another task is refused: `task_id` is the brain's. (It used to attach to
+    // its own task without a word, and an agent then reported the wrong task's attachments.)
+    let e = call_as(
         o,
         &agent,
         "demo-BS-1",
         "attach_url",
         json!({"url": "https://example.test/mine", "title": "Mine", "task_id": "demo-ZZ-1"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("is not your task"), "{e}");
+    // Naming its own task, by key, is fine.
+    let own_key = o.task("demo-BS-1").await.unwrap().unwrap().key();
+    let r = call_as(
+        o,
+        &agent,
+        "demo-BS-1",
+        "attach_url",
+        json!({"url": "https://example.test/mine", "title": "Mine", "task_id": own_key}),
     )
     .await
     .unwrap()
@@ -11054,6 +11463,13 @@ async fn kit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, node_id: &str, cfg: 
     };
     let (t, init) = worker_session("KIT-1").await;
     assert_eq!(init["strict_mcp"], true, "{init}");
+    // A plan waits on the owner without a word: neither the CLI's call limit nor its idle limit
+    // (30 minutes by default, which dropped two plans on 2026-12-01) may cut it off first.
+    assert_eq!(
+        init["mcp_timeouts"],
+        json!({"call": "604800000", "idle": "604800000"}),
+        "{init}"
+    );
     assert_eq!(
         init["mcp_servers"],
         json!(["demo-mcp", "fleet", "kit-mcp", "web-mcp"])
@@ -13855,6 +14271,9 @@ async fn lifecycle() {
     Box::pin(roadmap_flow(&o, &db)).await;
     //        And what a task waits on outside the fleet: the board's External approval column.
     Box::pin(external_flow(&o, &db)).await;
+    //        What an agent may read of the feeds and other tasks, and where it may propose a
+    //        reply: its project's, and what the orchestrator shared with its task.
+    Box::pin(task_feeds_flow(&o, &db, &chat)).await;
     // 21a'''. The local copy of every Jira: active and future sprints and the backlog, any
     //         assignee, the people on the tickets, and the page that filters them.
     Box::pin(jira_mirror_flow(&o, &db)).await;

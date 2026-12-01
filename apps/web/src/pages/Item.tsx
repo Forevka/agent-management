@@ -281,7 +281,11 @@ export default function Item() {
                     <>
                       <CardHeader
                         title={`Reply to ${str(p.destination ?? p.channel_id)}`}
-                        description={`Posted as you${typeof p.in_reply_to === 'string' ? `, answering ${p.in_reply_to}` : ''}.`}
+                        description={`Posted as you${typeof p.in_reply_to === 'string' ? `, answering ${p.in_reply_to}` : ''}.${
+                          typeof p.proposed_by === 'string' && typeof p.task === 'string'
+                            ? ` Drafted by ${p.proposed_by} for ${p.task}.`
+                            : ''
+                        }`}
                       />
                       <CardContent>
                         <Stack gap="2">

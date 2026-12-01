@@ -442,6 +442,17 @@ pub fn bot_profile(name: &str, role: &str, project: &str) -> (String, String) {
 }
 
 pub async fn create_task(o: &Arc<Orchestrator>, req: CreateTask) -> Result<TaskRow> {
+    create_task_with(o, req, &[]).await
+}
+
+/// [`create_task`], with feed conversations (source, id, name) its agent may read besides its
+/// project's channels (see `feeds::Scope`). Stored with the task in one transaction, so no
+/// dispatch can find the task before its agent may read them.
+pub async fn create_task_with(
+    o: &Arc<Orchestrator>,
+    req: CreateTask,
+    feeds: &[(String, String, String)],
+) -> Result<TaskRow> {
     if let Some(m) = &req.model {
         crate::model::check_model_value("model", m)?;
     }
@@ -491,6 +502,7 @@ pub async fn create_task(o: &Arc<Orchestrator>, req: CreateTask) -> Result<TaskR
     let topic = o.chat.create_topic(&topic_name(&id, &req.title)).await?;
     // `key_no` is not named here on purpose: the column defaults to the fleet-wide sequence, so
     // every task gets the handle the owner names it by (`F-41`) whichever path creates it.
+    let mut tx = o.db.begin().await?;
     sqlx::query("insert into tasks (id, project, title, brief, agent_id, status, topic_id, model, effort) values ($1, $2, $3, $4, $5, 'queued', $6, $7, $8)")
         .bind(&id)
         .bind(&proj.slug)
@@ -500,8 +512,20 @@ pub async fn create_task(o: &Arc<Orchestrator>, req: CreateTask) -> Result<TaskR
         .bind(topic)
         .bind(&req.model)
         .bind(&req.effort)
-        .execute(&o.db)
+        .execute(&mut *tx)
         .await?;
+    for (source, conversation, _) in feeds {
+        sqlx::query(
+            "insert into task_feeds (task_id, source, conversation_id, shared_by)
+             values ($1, $2, $3, 'orchestrator') on conflict do nothing",
+        )
+        .bind(&id)
+        .bind(source)
+        .bind(conversation)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     let task = o.task(&id).await?.context("task vanished")?;
     let intro = format!(
         // The key leads, because it is what the owner will say back to name this task.
@@ -539,6 +563,17 @@ pub async fn create_task(o: &Arc<Orchestrator>, req: CreateTask) -> Result<TaskR
         && let Err(e) = crate::links::add(o, &task.id, t, "orchestrator").await
     {
         tracing::debug!("not linking {t:?} to {}: {e:#}", task.id);
+    }
+    if !feeds.is_empty() {
+        o.audit(
+            "orchestrator",
+            "feed.share",
+            json!({"task": task.id, "conversations": feeds.iter().map(|(s, c, _)| format!("{s}:{c}")).collect::<Vec<_>>()}),
+        )
+        .await;
+        let names: Vec<String> = feeds.iter().map(|(_, _, n)| n.clone()).collect();
+        o.post_task(&task, &crate::feeds::shared_note(&names), Notify::Silent)
+            .await;
     }
     dispatch(o, &task, None, None).await?;
     Ok(o.task(&id).await?.unwrap_or(task))

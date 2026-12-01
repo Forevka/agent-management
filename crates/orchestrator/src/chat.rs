@@ -186,6 +186,8 @@ pub mod fake {
         next: Mutex<i64>,
         /// Whether `delete_topic` is allowed, so a test can play a bot without the right.
         pub may_delete_topics: Mutex<bool>,
+        /// Whether `send` fails, so a test can play Telegram refusing a message.
+        pub sends_fail: Mutex<bool>,
     }
 
     impl Default for FakeChat {
@@ -194,6 +196,7 @@ pub mod fake {
                 ops: Mutex::default(),
                 next: Mutex::default(),
                 may_delete_topics: Mutex::new(true),
+                sends_fail: Mutex::new(false),
             }
         }
     }
@@ -300,6 +303,9 @@ pub mod fake {
             _r: Option<i64>,
             notify: Notify,
         ) -> Result<i64> {
+            if *self.sends_fail.lock().unwrap() {
+                anyhow::bail!("telegram api error 400: Bad Request: chat not found");
+            }
             let id = self.id();
             self.ops.lock().unwrap().push(Op::Send {
                 id,

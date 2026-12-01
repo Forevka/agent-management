@@ -7,6 +7,66 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **An agent whose bot is not in the group still reaches you.** A bot created with the 🤖 button
+  is in no group until you add it, and Telegram refuses everything it sends there ("chat not
+  found"). Until now that was lost: questions, plan cards and permission prompts never reached
+  Telegram (you only saw them on the web), and posts and milestones vanished, though the agent
+  was told "posted". This happened to every task of **bioins-dev 2** since 20 November, and to
+  **bioins-dev 4**'s new bot today.
+  - Such a message now goes out as the orchestrator instead. So does one from a bot whose
+    token was revoked.
+  - You get one silent note per bot (at most once a day) naming it and saying what fixes it:
+    add it to the group as an admin, or give it a new token. The bot is tried again every 30
+    minutes, or at once when you add it again on the Agents page.
+  - Adopting a new bot now says to add it to the group instead of "it will speak for itself
+    from its next run".
+  - **To do:** add bioins-dev 2's and bioins-dev 4's bots to the group as admins.
+- **`fleet agent post` says when the post did not go out,** instead of "posted".
+- **A plan waiting on you no longer drops after 30 minutes.** Claude Code 2.1.268 aborts an MCP
+  call that is silent for 30 minutes (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`), separately from the
+  week `MCP_TOOL_TIMEOUT` already allowed. A plan waits silently on you, so plans were dropped:
+  F-1064's this morning (you approved them after its session had given up), F-1182's twice, and
+  fleet-src-11's on 30 November. Agent sessions now get a week for both. This needs the nodes'
+  automatic update.
+- **A question shows what it asks.** Its one-line summary on the board, the task panel and in
+  the orchestrator's view used to be the tool's name, "AskUserQuestion". It is now the question
+  itself, a plan's title, or "Wants to use Bash".
+- **An agent can read a Slack conversation shared with its task, and propose a reply there.**
+  An agent reads only its project's channels, and no project has any mapped, so no agent ever
+  read a Slack message, least of all a direct message.
+  - The orchestrator now shares a conversation with a task: `create-task --feed <conversation>`,
+    or `fleet agent feed share <conversation> --task F-7` for an existing one. The conversation
+    is named by id, name (the person, for a direct message) or a message ref.
+  - The task's agent then reads it, and `fleet agent propose-reply` puts a reply there on a
+    card for you. Only into a conversation it can read, and nothing is sent until you tap Send.
+  - The task's topic says what was shared with it, so you see what an agent was given to read.
+  - The card names the conversation, the agent and the task. It belongs to no task, so the agent
+    finishing leaves it for you. A newer proposal of the same task to the same conversation and
+    thread replaces it.
+  - An agent asking about a conversation it may not read is told only that, never whether the
+    conversation exists or whose it is.
+  - The orchestrator's own `propose-reply` now also takes a conversation's name.
+  - Migration `0040_task_feeds.sql` adds one empty table.
+- **Agents are told what is not theirs, instead of "unknown tool".**
+  - An agent can list its own project's tasks (`fleet agent tasks --search`), and another
+    task's attachments in its project (`attachments --task F-7`, which used to answer about its
+    own task).
+  - An agent naming another task when it links, attaches or sets a wait is refused. It used to
+    act on its own task without a word.
+  - The orchestrator's tools (projects, agents, proposing tasks) are refused by name.
+  - `tell orchestrator` explains that the orchestrator reads posts, attachments and the summary.
+- **A message from the orchestrator no longer asks for a reply it cannot take.** The orchestrator's
+  `tell` ended with "Reply with ask_agent to Orchestrator", and an agent cannot message it. On 1
+  December seven tasks spent turns trying, after the orchestrator passed on your no-Docker rule.
+  Its messages now say that no reply is needed, and that what the agent has to say goes in its
+  topic or summary. A message from another agent names the real command (`fleet agent tell`).
+- The orchestrator's prompt and skill say what a worker can and cannot do, so its briefs stop
+  sending agents to commands they don't have. **Use `/brain_reset`** once the VPS node has
+  updated (`fleet agent create-task --feed` and `feed share` are node commands), for the brain to
+  know it.
+
+## v0.2.35 — 2026-12-01
+
 - **The board shows each task's estimate.** A task working on a ticket shows that ticket's story
   points on its card, beside the sessions and the cost. Hover over them for the whole estimate
   (complexity, effort, the forecast of tokens and agent time, who gave it and why), followed by

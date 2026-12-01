@@ -246,26 +246,123 @@ async fn security_headers(mut resp: Response) -> Response {
 // ---------------------------------------------------------------- shared with the API
 
 /// One line describing what an item is about, for a list or a Telegram card.
+///
+/// An item made from a Claude tool call says what the call asks (its question, its plan's title,
+/// the tool it wants), from the owner's redacted copy. Never the tool's name alone: a card that
+/// read "AskUserQuestion" left the owner asking the brain what it wanted (Q-104, 2026-12-01).
 pub(crate) fn item_summary(i: &HumanItemRow) -> String {
     let p = &i.payload.0;
-    p["question"]
-        .as_str()
-        .or(p["title"].as_str())
-        .or(p["summary"].as_str())
-        .or(p["text"].as_str())
-        .or(p["tool_name"].as_str())
-        .map(str::to_owned)
-        .or_else(|| {
-            human::shown(p)["questions"][0]["question"]
-                .as_str()
-                .map(str::to_owned)
-        })
-        .unwrap_or_default()
+    let line = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(str::to_owned)
+    };
+    let call = human::shown(p);
+    let tool = p["tool_name"].as_str().unwrap_or("a tool");
+    match i.kind.as_str() {
+        "question" => {
+            let qs = call["questions"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            match (qs.first().and_then(|q| line(&q["question"])), qs.len()) {
+                (Some(q), 1) => q,
+                (Some(q), n) => format!("{q} (and {} more)", n - 1),
+                (None, _) => format!("Questions from {tool}"),
+            }
+        }
+        "plan" => match line(&call["plan"]) {
+            Some(title) => format!("Plan: {}", title.trim_start_matches('#').trim()),
+            None => "A plan to review".into(),
+        },
+        "permission" => format!("Wants to use {tool}"),
+        _ => p["question"]
+            .as_str()
+            .or(p["title"].as_str())
+            .or(p["summary"].as_str())
+            .or(p["text"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(kind: &str, payload: serde_json::Value) -> HumanItemRow {
+        HumanItemRow {
+            id: 1,
+            project: None,
+            task_id: None,
+            agent_id: None,
+            kind: kind.into(),
+            blocking: true,
+            payload: sqlx::types::Json(payload),
+            state: "open".into(),
+            answer: None,
+            tg_chat: None,
+            tg_msg: None,
+            node_id: None,
+            call_id: None,
+            created_at: chrono::Utc::now(),
+            tg_msgs: vec![],
+        }
+    }
+
+    /// A Claude tool call is summed up by what it asks, from the owner's redacted copy: never by
+    /// the tool's name, which is all the board showed of Q-104.
+    #[test]
+    fn an_item_from_a_tool_call_says_what_it_asks() {
+        use serde_json::json;
+        let question = |qs: serde_json::Value| {
+            item(
+                "question",
+                json!({"tool_name": "AskUserQuestion", "plan": null,
+                       "input": {"questions": [{"question": "raw, with s3cret"}]},
+                       "display": {"questions": qs}}),
+            )
+        };
+        assert_eq!(
+            item_summary(&question(
+                json!([{"question": "\nThe feed is empty. How should I go on?"}])
+            )),
+            "The feed is empty. How should I go on?"
+        );
+        assert_eq!(
+            item_summary(&question(
+                json!([{"question": "First?"}, {"question": "Second?"}])
+            )),
+            "First? (and 1 more)"
+        );
+        assert_eq!(
+            item_summary(&question(json!([]))),
+            "Questions from AskUserQuestion"
+        );
+        let plan = item(
+            "plan",
+            json!({"tool_name": "ExitPlanMode", "input": {"plan": "# raw"},
+                   "display": {"plan": "# BIOINS-6049: reply to Tal\n\n## Context"}}),
+        );
+        assert_eq!(item_summary(&plan), "Plan: BIOINS-6049: reply to Tal");
+        let permission = item(
+            "permission",
+            json!({"tool_name": "Bash", "input": {"command": "ls"}}),
+        );
+        assert_eq!(item_summary(&permission), "Wants to use Bash");
+        // What an agent or the orchestrator wrote for the owner is already a summary.
+        assert_eq!(
+            item_summary(&item("ask", json!({"question": "Push?", "options": []}))),
+            "Push?"
+        );
+        assert_eq!(
+            item_summary(&item(
+                "task_proposal",
+                json!({"title": "Fix it", "brief": "..."})
+            )),
+            "Fix it"
+        );
+    }
 
     #[test]
     fn a_link_target_is_a_page_of_this_site_and_nothing_else() {

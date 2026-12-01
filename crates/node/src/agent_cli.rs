@@ -99,7 +99,7 @@ pub enum AgentCmd {
     },
     /// List the task's attachments.
     Attachments {
-        /// The task, by id or key (the orchestrator only).
+        /// The task, by id or key: an agent may name any task of its own project.
         #[arg(long)]
         task: Option<String>,
     },
@@ -125,7 +125,8 @@ pub enum AgentCmd {
         #[arg(long)]
         schedule: Option<String>,
     },
-    /// External feeds (Slack) mapped to your project. Untrusted content.
+    /// External feeds (Slack): your project's channels and the conversations shared with your
+    /// task. Untrusted content.
     #[command(subcommand)]
     Feed(FeedCmd),
     /// Long-term memory (Hindsight), in banks under your own prefix.
@@ -152,15 +153,8 @@ pub enum AgentCmd {
         #[arg(long, conflicts_with = "query")]
         id: Option<i64>,
     },
-    // Orchestrator (brain) only.
-    /// List projects, their nodes and open tasks.
-    Projects,
-    /// List agents.
-    Agents {
-        #[arg(long)]
-        project: Option<String>,
-    },
-    /// List tasks, newest first. Archived tasks are left out unless searched for.
+    /// List tasks, newest first. Archived tasks are left out unless searched for. An agent sees
+    /// its own project's.
     Tasks {
         #[arg(long)]
         project: Option<String>,
@@ -176,6 +170,31 @@ pub enum AgentCmd {
         archived: bool,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+    },
+    /// Propose a Slack reply; posted as the human only after they approve the exact text. An
+    /// agent proposes only into a conversation it can read (`fleet agent feed read`).
+    ProposeReply {
+        /// The conversation: its id (C0123ABC, D0123ABC) or its name (#general, or the person
+        /// for a direct message).
+        #[arg(long)]
+        channel: String,
+        /// The thread to answer in (the message's ts).
+        #[arg(long)]
+        thread: Option<String>,
+        /// The exact reply ("-" reads it from stdin).
+        #[arg(long)]
+        text: String,
+        /// A line for the human: what it answers, and why.
+        #[arg(long)]
+        context: Option<String>,
+    },
+    // Orchestrator (brain) only.
+    /// List projects, their nodes and open tasks.
+    Projects,
+    /// List agents.
+    Agents {
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Create a task and start an agent on it.
     CreateTask(CreateTaskArgs),
@@ -194,17 +213,6 @@ pub enum AgentCmd {
         brief: String,
         #[arg(long)]
         source: Option<String>,
-    },
-    /// Propose a Slack reply; posted as the human only after they approve the exact text.
-    ProposeReply {
-        #[arg(long)]
-        channel: String,
-        #[arg(long)]
-        thread: Option<String>,
-        #[arg(long)]
-        text: String,
-        #[arg(long)]
-        context: Option<String>,
     },
     /// Reply to the human in Telegram's General topic.
     Reply { text: String },
@@ -446,6 +454,11 @@ pub struct CreateTaskArgs {
     /// The task's own effort: low, medium, high, xhigh or max (else the agent's default).
     #[arg(long)]
     pub effort: Option<String>,
+    /// A conversation its agent may read besides the project's channels, and propose replies
+    /// into: an id (D0123ABC), a name (#general, or the person of a direct message) or a message
+    /// ref in it. Repeat for more.
+    #[arg(long = "feed")]
+    pub feeds: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -870,6 +883,19 @@ pub enum FeedCmd {
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
+    /// Let a task's agent read a conversation, and propose replies into it (the orchestrator
+    /// only).
+    Share {
+        /// The conversation: an id (D0123ABC), a name (#general, or the person of a direct
+        /// message) or a message ref in it.
+        conversation: String,
+        /// The task, by id or key.
+        #[arg(long)]
+        task: String,
+        /// Take it away again.
+        #[arg(long)]
+        remove: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -961,6 +987,14 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         AgentCmd::Feed(FeedCmd::Search { query, limit }) => {
             ("feed_search", json!({"query": query, "limit": limit}))
         }
+        AgentCmd::Feed(FeedCmd::Share {
+            conversation,
+            task,
+            remove,
+        }) => (
+            "feed_share",
+            json!({"conversation": conversation, "task_id": task, "remove": remove}),
+        ),
         AgentCmd::Workflow(WorkflowCmd::List) => ("workflow_list", json!({})),
         AgentCmd::Retro(RetroCmd::Propose {
             area,
@@ -1121,7 +1155,7 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             };
             (
                 "create_task",
-                json!({"project": a.project, "title": a.title, "brief": stdin_if_dash(a.brief)?, "ticket": a.ticket, "agent": a.agent, "new_agent": new_agent, "model": a.model, "effort": a.effort}),
+                json!({"project": a.project, "title": a.title, "brief": stdin_if_dash(a.brief)?, "ticket": a.ticket, "agent": a.agent, "new_agent": new_agent, "model": a.model, "effort": a.effort, "feeds": a.feeds}),
             )
         }
         AgentCmd::SendToTask { task, text } => (
@@ -1727,6 +1761,80 @@ mod tests {
         // A path is uploaded in pieces by `run`, never sent as one call.
         let v = T::try_parse_from(["t", "attach", "out.sql", "--title", "x"]).unwrap();
         assert!(to_call(v.cmd).is_err());
+    }
+
+    /// Conversations shared with a task, and the replies proposed into them.
+    #[test]
+    fn feeds_shared_with_a_task_map_to_tools() {
+        assert_eq!(
+            call(&[
+                "create-task",
+                "--project",
+                "bioins",
+                "--title",
+                "Reply to Tal",
+                "--brief",
+                "b",
+                "--agent",
+                "bioins-dev",
+                "--feed",
+                "D0CKEJWJAUR",
+                "--feed",
+                "#maestro",
+            ])
+            .1["feeds"],
+            json!(["D0CKEJWJAUR", "#maestro"])
+        );
+        assert_eq!(
+            call(&[
+                "create-task",
+                "--project",
+                "p",
+                "--title",
+                "t",
+                "--brief",
+                "b",
+                "--agent",
+                "a"
+            ])
+            .1["feeds"],
+            json!([])
+        );
+        assert_eq!(
+            call(&["feed", "share", "Tal", "--task", "F-1182"]),
+            (
+                "feed_share",
+                json!({"conversation": "Tal", "task_id": "F-1182", "remove": false})
+            )
+        );
+        assert_eq!(
+            call(&[
+                "feed",
+                "share",
+                "D0CKEJWJAUR",
+                "--task",
+                "F-1182",
+                "--remove"
+            ])
+            .1["remove"],
+            json!(true)
+        );
+        assert_eq!(
+            call(&[
+                "propose-reply",
+                "--channel",
+                "Tal",
+                "--text",
+                "Hey Tal",
+                "--thread",
+                "1796.1"
+            ]),
+            (
+                "propose_slack_reply",
+                json!({"channel_id": "Tal", "thread_id": "1796.1", "text": "Hey Tal",
+                       "context": null})
+            )
+        );
     }
 
     #[test]

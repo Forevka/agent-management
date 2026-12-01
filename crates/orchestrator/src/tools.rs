@@ -12,7 +12,7 @@ use crate::{
     chat::{From, Notify, clip, esc},
     core::Orchestrator,
     human::{self, NewItem},
-    model::{AgentRow, BRAIN_AGENT, NewAgent, RETRO_AGENT, SECRETARY_AGENT, TaskRow},
+    model::{AgentRow, BRAIN_AGENT, HumanItemRow, NewAgent, RETRO_AGENT, SECRETARY_AGENT, TaskRow},
     secretary, tasks, wakeups, workflows,
 };
 
@@ -112,15 +112,11 @@ pub async fn handle(
     // with nothing to read, so a turn that only did those owes them an answer (see `working`,
     // and `core`'s handling of a turn's `result`). A question, a plan or a permission counts
     // too, through `human::create`.
-    // A planner's two tools end its session: nobody waits for anything more from it.
+    // A planner's two tools end its session: nobody waits for anything more from it. (A post
+    // counts once it went out: see its arm.)
     if matches!(
         call.tool.as_str(),
-        "post"
-            | "complete"
-            | "workflow_finish"
-            | "reply_owner"
-            | "estimate_submit"
-            | "estimate_review"
+        "complete" | "workflow_finish" | "reply_owner" | "estimate_submit" | "estimate_review"
     ) {
         o.working.answered(&task.id);
     }
@@ -239,6 +235,20 @@ pub async fn handle(
         "ask_agent" => {
             let target_name = args["agent"].as_str().context("agent required")?;
             let text = args["message"].as_str().context("message required")?;
+            // The orchestrator is not told things with `tell`: it reads the task's topic and the
+            // summary. Said plainly, since an agent asked to "send it to the orchestrator" tries
+            // the obvious names (`orchestrator`, `brain`) and otherwise gets two refusals that
+            // explain nothing (2026-12-01).
+            if !is_brain
+                && (target_name.eq_ignore_ascii_case(BRAIN_AGENT)
+                    || target_name.eq_ignore_ascii_case("brain"))
+            {
+                bail!(
+                    "the orchestrator is not messaged with tell: it reads what you post in your \
+                     topic (`fleet agent post`), attach (`fleet agent attach`), and your \
+                     `complete` summary"
+                );
+            }
             let target = tasks::find_agent(o, target_name)
                 .await?
                 .with_context(|| format!("no agent named {target_name}"))?;
@@ -289,10 +299,22 @@ pub async fn handle(
                 .bind(text)
                 .execute(&o.db)
                 .await?;
-            let framed = format!(
-                "[Message from {} ({}, task {})] {text}\nReply with ask_agent to {}.",
-                agent.name, agent.role, task.id, agent.name
-            );
+            // How to answer, in the command the agent actually runs. The orchestrator is not
+            // answered that way (see above): its messages said "Reply with ask_agent to
+            // Orchestrator", and seven tasks spent turns on 2026-12-01 trying to, and failing.
+            let framed = if is_brain {
+                format!(
+                    "[Message from the orchestrator] {text}\nNo reply by message is possible or \
+                     needed: the orchestrator reads what you post in your topic (`fleet agent \
+                     post`) and your `complete` summary, so say anything it should know there."
+                )
+            } else {
+                format!(
+                    "[Message from {} ({}, task {})] {text}\nReply with `fleet agent tell \"{}\" \
+                     \"...\"`.",
+                    agent.name, agent.role, task.id, agent.name
+                )
+            };
             tasks::deliver(o, &target_task, framed).await?;
             // Agents talking to each other is the fleet's own chatter, not the owner's work
             // log: it goes to agent-communication, as the sender's bot, so one topic reads as
@@ -333,7 +355,14 @@ pub async fn handle(
             // update urgent would make the owner mute the group.
             let loud = args["notify"].as_bool().unwrap_or(false) && o.allow_loud_post(&task.id);
             let notify = if loud { Notify::Sound } else { Notify::Silent };
-            o.post_task(&task, &esc(&clip(text, 1500)), notify).await;
+            // Said when it did not go out: an agent told "posted" tells the owner to look in the
+            // topic for text that never reached it (which is what happened on 2026-12-01).
+            ensure!(
+                o.post_task_ok(&task, &esc(&clip(text, 1500)), notify).await,
+                "the post did not reach Telegram, so the human has not seen it; say it with \
+                 `fleet agent ask`, attach it (`fleet agent attach`), or put it in your summary"
+            );
+            o.working.answered(&task.id);
             ok(if args["notify"].as_bool().unwrap_or(false) && !loud {
                 "posted silently: this task already notified the owner in the last 10 minutes"
                     .into()
@@ -524,22 +553,29 @@ pub async fn handle(
             ok(memory(o, &agent, &task.project, &call.tool, &args).await?)
         }
         // The brain, the secretary and the retrospective see every conversation; other agents
-        // their project's. The retrospective keeps the people records from what colleagues
-        // wrote, and its project (the fleet's own) maps no channel, so without this it saw none.
-        "feed_read" => ok(crate::feeds::read(
-            o,
-            &task.project,
-            is_brain || is_secretary || is_retro,
-            &args,
-        )
-        .await?),
-        "feed_search" => ok(crate::feeds::search(
-            o,
-            &task.project,
-            is_brain || is_secretary || is_retro,
-            &args,
-        )
-        .await?),
+        // their project's channels and what the orchestrator shared with their task (a direct
+        // message is never mapped to a project, so that is the only way an agent reads one). The
+        // retrospective keeps the people records from what colleagues wrote, and its project
+        // (the fleet's own) maps no channel, so without this it saw none.
+        "feed_read" | "feed_search" => {
+            let scope = if is_brain || is_secretary || is_retro {
+                crate::feeds::Scope::All
+            } else {
+                crate::feeds::Scope::Task {
+                    project: &task.project,
+                    task_id: &task.id,
+                }
+            };
+            ok(if call.tool == "feed_read" {
+                crate::feeds::read(o, scope, &args).await?
+            } else {
+                crate::feeds::search(o, scope, &args).await?
+            })
+        }
+        // A reply for the owner to send as themselves, proposed by the agent that drafted it:
+        // only into a conversation it can read (above), and still nothing goes out until the
+        // owner taps Send on the exact text. The brain's own proposals are further down.
+        "propose_slack_reply" if !is_brain => ok(propose_reply(o, &task, &agent, &args).await?),
         // Who a colleague is, before writing to them: every agent's, read-only. The records are
         // the retrospective's to write (`retro_person`, gated below with its other tools).
         "people" => ok(crate::people::tool(o, &args).await?),
@@ -593,10 +629,7 @@ pub async fn handle(
                 .as_str()
                 .context("ref required: a ticket (BIOINS-5068), a merge request (!940), a pull request (#482), or a URL")?;
             // The brain may say which task; an agent only ever links its own.
-            let target = args["task_id"]
-                .as_str()
-                .filter(|_| is_brain)
-                .unwrap_or(task.id.as_str());
+            let target = &acted_on(o, is_brain, &args, &task, "you link").await?;
             let who = if is_brain { "orchestrator" } else { &agent.id };
             if call.tool == "link_remove" {
                 let gone = crate::links::remove(o, target, reference, who).await?;
@@ -617,10 +650,7 @@ pub async fn handle(
         // reply (see `external`). The agent is the one that knows, for its own task; the brain may
         // say it of any. Said with a note, so the owner's board names who and what for.
         "external_set" | "external_clear" => {
-            let target = args["task_id"]
-                .as_str()
-                .filter(|_| is_brain)
-                .unwrap_or(task.id.as_str());
+            let target = &acted_on(o, is_brain, &args, &task, "you speak for").await?;
             let who = if is_brain { "orchestrator" } else { &agent.id };
             if call.tool == "external_clear" {
                 let (t, was) = crate::external::clear(o, target, who).await?;
@@ -674,10 +704,14 @@ pub async fn handle(
         // `attach_finish`), which `fleet agent attach <path>` drives.
         "attach_url" | "attach_begin" | "attach_chunk" | "attach_finish" | "attach_remove"
         | "attachments" => {
-            let target = args["task_id"]
-                .as_str()
-                .filter(|_| is_brain)
-                .unwrap_or(task.id.as_str());
+            // Listing another task's attachments is reading: an agent may, within its project
+            // (a brief that says "see F-7's attachments" is the usual reason). Changing them is
+            // for its own task only.
+            let target = &if call.tool == "attachments" && !is_brain {
+                readable_task(o, &args, &task).await?
+            } else {
+                acted_on(o, is_brain, &args, &task, "you attach to and detach from").await?
+            };
             let who = if is_brain { "orchestrator" } else { &agent.id };
             let upload = || args["upload"].as_i64().context("upload required");
             match call.tool.as_str() {
@@ -875,7 +909,15 @@ pub async fn handle(
             crate::roadmap::tick_soon(o);
             ok(crate::estimates::said(&row))
         }
-        _ if !is_brain => bail!("unknown tool {}", call.tool),
+        // Everything below is the orchestrator's, except reading the task list, which an agent
+        // may do for its own project (a brief that says "find F-7's report" is the usual
+        // reason). Said as what it is, not as an unknown tool: an agent that read about a command
+        // in `--help` should learn it is not its own, rather than that it does not exist.
+        _ if !is_brain && call.tool != "list_tasks" => bail!(
+            "{} is only available to the orchestrator; ask the human (`fleet agent ask`) if you \
+             need it done",
+            call.tool
+        ),
         "list_projects" => ok(serde_json::to_string_pretty(
             &admin::projects_json(o).await?,
         )?),
@@ -947,7 +989,13 @@ pub async fn handle(
             let (rows, total) = crate::search::tasks(
                 o,
                 &crate::search::Filter {
-                    project: text("project"),
+                    // An agent's own project, whatever it names: one project's agents do not
+                    // read another's work.
+                    project: if is_brain {
+                        text("project")
+                    } else {
+                        Some(task.project.clone())
+                    },
                     status: text("status"),
                     agent: None,
                     q: text("search"),
@@ -1041,7 +1089,16 @@ pub async fn handle(
             };
             let (model, effort) = (opt("model")?, opt("effort")?);
             o.cfg.check_allowed(model.as_deref(), effort.as_deref())?;
-            let t = tasks::create_task(
+            // The conversations its agent may read besides its project's channels (a colleague's
+            // direct message it is to answer, say), checked before anything is created.
+            let mut feeds = vec![];
+            for c in args["feeds"].as_array().into_iter().flatten() {
+                let c = c
+                    .as_str()
+                    .context("feeds must be a list of conversations")?;
+                feeds.push(crate::feeds::find_conversation(o, c).await?);
+            }
+            let t = tasks::create_task_with(
                 o,
                 tasks::CreateTask {
                     project: args["project"].as_str().context("project required")?.into(),
@@ -1053,9 +1110,32 @@ pub async fn handle(
                     model,
                     effort,
                 },
+                &feeds,
             )
             .await?;
             ok(format!("Created {} (status {}).", t.id, t.status))
+        }
+        // A conversation an existing task's agent may read (and propose replies into), or no
+        // longer may. The brain reads them all and decides what a task needs to see.
+        "feed_share" => {
+            let id = args["task_id"].as_str().context("task_id required")?;
+            ensure!(
+                !crate::model::is_builtin_task(id),
+                "{id} is not a task to share a conversation with"
+            );
+            let t = o.task(id).await?.with_context(|| format!("no task {id}"))?;
+            ensure!(
+                !t.is_estimate(),
+                "{id} is a planner's estimate session: it reads the ticket and the code only"
+            );
+            let conversation = args["conversation"]
+                .as_str()
+                .context("conversation required")?;
+            ok(if args["remove"].as_bool().unwrap_or(false) {
+                crate::feeds::unshare(o, &t, conversation, "orchestrator").await?
+            } else {
+                crate::feeds::share(o, &t, conversation, "orchestrator").await?
+            })
         }
         "send_to_task" => {
             let id = args["task_id"].as_str().context("task_id required")?;
@@ -1099,12 +1179,32 @@ pub async fn handle(
             } else {
                 "slack_reply"
             };
+            let mut payload = args.clone();
             let project = match kind {
                 "task_proposal" => args["project"].as_str().map(Into::into),
                 _ => {
+                    // A name ("Tal", "#general") or a ref is resolved to the conversation's id,
+                    // which is what Send posts to; a raw id the fleet has not seen a message in
+                    // yet is taken as it is, as before.
+                    let channel = args["channel_id"]
+                        .as_str()
+                        .context("channel required: the conversation's id or name")?;
+                    match crate::feeds::find_conversation(o, channel).await {
+                        Ok((source, id, name)) => {
+                            ensure!(
+                                source == "slack",
+                                "replies are proposed in Slack conversations; {name} is a {} one",
+                                crate::feeds::source_name(&source)
+                            );
+                            payload["channel_id"] = json!(id);
+                            payload["destination"] = json!(name);
+                        }
+                        Err(_) if admin::looks_like_slack_id(channel) => {}
+                        Err(e) => return Err(e),
+                    }
                     crate::feeds::channel_project(
                         o,
-                        args["channel_id"].as_str().unwrap_or_default(),
+                        payload["channel_id"].as_str().unwrap_or_default(),
                     )
                     .await?
                 }
@@ -1117,7 +1217,7 @@ pub async fn handle(
                     agent_id: None,
                     kind,
                     blocking: true,
-                    payload: args.clone(),
+                    payload,
                     node_id: None,
                     call_id: None,
                 },
@@ -1149,6 +1249,150 @@ pub async fn handle(
         }
         other => bail!("unknown tool {other}"),
     }
+}
+
+/// The task a call changes: the agent's own, which it may name (by id or key); only the brain
+/// names another. An agent naming another task is refused rather than quietly pointed at its
+/// own, which answered "F-1182 has no attachments" to a question about F-7 (2026-12-01).
+async fn acted_on(
+    o: &Orchestrator,
+    is_brain: bool,
+    args: &Value,
+    own: &TaskRow,
+    what: &str,
+) -> Result<String> {
+    let Some(named) = args["task_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(own.id.clone());
+    };
+    if is_brain {
+        return Ok(named.to_owned());
+    }
+    match o.task(named).await? {
+        Some(t) if t.id == own.id => Ok(t.id),
+        _ => bail!(
+            "{named} is not your task: {what} your own task only ({})",
+            own.key()
+        ),
+    }
+}
+
+/// The task whose attachments an agent lists: its own, or another task of its own project.
+async fn readable_task(o: &Orchestrator, args: &Value, own: &TaskRow) -> Result<String> {
+    let Some(named) = args["task_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(own.id.clone());
+    };
+    match o.task(named).await? {
+        Some(t)
+            if t.project == own.project
+                && !crate::model::is_builtin_task(&t.id)
+                && !t.is_estimate() =>
+        {
+            Ok(t.id)
+        }
+        _ => bail!("{named} is not a task of your project ({})", own.project),
+    }
+}
+
+/// An agent's proposed reply: into a conversation it may read (its project's channels, and what
+/// the orchestrator shared with its task), for the owner to send as themselves or not.
+///
+/// The item belongs to no task, deliberately: a task's open items close when it completes
+/// (`human::close_all`), and the agent that drafts a reply usually completes right after
+/// proposing it, while the owner may decide later. Which task and agent it came from is kept in
+/// the payload and shown on the card. A newer proposal of the same task to the same conversation
+/// and thread replaces an open one; a reply to someone else stands beside it.
+async fn propose_reply(
+    o: &Arc<Orchestrator>,
+    task: &TaskRow,
+    agent: &AgentRow,
+    args: &Value,
+) -> Result<String> {
+    let channel = args["channel_id"]
+        .as_str()
+        .context("channel required: the conversation's id or name")?;
+    // One answer for a conversation it may not read, whether or not the fleet knows it: the
+    // refusal must not tell an agent which conversations exist, or whose a direct message is.
+    let mut readable = None;
+    if let Ok((source, conversation, name)) = crate::feeds::find_conversation(o, channel).await
+        && crate::feeds::readable(o, task, &source, &conversation).await?
+    {
+        readable = Some((source, conversation, name));
+    }
+    let Some((source, conversation, name)) = readable else {
+        bail!(
+            "{channel:?} is not a conversation you can read: you may propose a reply only where \
+             you can read (your project's channels, and what the orchestrator shared with this \
+             task). Ask the human if it should be shared."
+        );
+    };
+    ensure!(
+        source == "slack",
+        "replies are proposed in Slack conversations; {name} is a {} one",
+        crate::feeds::source_name(&source)
+    );
+    let text = args["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .context("text required: the exact reply")?;
+    let row = human::create(
+        o,
+        NewItem {
+            task: None,
+            project: Some(task.project.clone()),
+            agent_id: Some(agent.id.clone()),
+            kind: "slack_reply",
+            blocking: true,
+            payload: json!({
+                "channel_id": conversation,
+                "thread_id": args["thread_id"],
+                "text": text,
+                "context": args["context"],
+                "destination": name,
+                "task_id": task.id,
+                "task": task.key(),
+                "proposed_by": agent.name,
+            }),
+            node_id: None,
+            call_id: None,
+        },
+    )
+    .await?;
+    // Only once the new card exists: a failed proposal leaves the earlier one standing.
+    let replaced: Vec<HumanItemRow> = sqlx::query_as(
+        "update human_items set state = 'cancelled',
+                answer = coalesce(answer, '{}'::jsonb) || '{\"cancelled\": \"the agent proposed another\"}'::jsonb
+          where kind = 'slack_reply' and state = 'open' and id <> $1
+            and payload->>'task_id' = $2 and payload->>'channel_id' = $3
+            and payload->>'thread_id' is not distinct from $4
+          returning *",
+    )
+    .bind(row.id)
+    .bind(&task.id)
+    .bind(&conversation)
+    .bind(args["thread_id"].as_str())
+    .fetch_all(&o.db)
+    .await?;
+    let replaced_ids: Vec<String> = replaced.iter().map(|r| format!("Q-{}", r.id)).collect();
+    human::retire_copies(o, replaced, "cancelled: the agent proposed another");
+    let replaces = if replaced_ids.is_empty() {
+        String::new()
+    } else {
+        format!(" It replaces {}.", replaced_ids.join(", "))
+    };
+    Ok(format!(
+        "Proposed as Q-{}: the human sends it to {name} as themselves, or not. Nothing is sent \
+         until they do, and you are not told; carry on, or complete if this was the last step.{replaces}",
+        row.id
+    ))
 }
 
 /// A Claude permission prompt: plan approval, AskUserQuestion, or a tool needing approval.

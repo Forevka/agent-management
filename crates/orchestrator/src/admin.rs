@@ -1541,9 +1541,17 @@ pub async fn adopt_managed_bot(o: &Orchestrator, bot_user_id: i64, token: &str) 
     .bind(crate::model::PLANNER_ROLE)
     .fetch_optional(&o.db)
     .await?;
+    // A bot Telegram just created is in no group, and Telegram lets no bot add another: only the
+    // owner can put it here. Until they do, whatever its agent sends goes out as the orchestrator
+    // (see `tg::ShutOut`), so this is the one step left, and it has to be said.
+    let add_it = format!(
+        "Add @{username} to this group as an admin: a new bot is in no group, and until it is \
+         here the orchestrator speaks for it."
+    );
     let Some((id, name, role, project)) = agent else {
         return Ok(format!(
-            "Thanks — @{username} is in the pool and waiting for the next agent that needs one."
+            "Thanks — @{username} is in the pool and waiting for the next agent that needs one. \
+             {add_it}"
         ));
     };
     sqlx::query("update bots set agent_id = $2 where id = $1")
@@ -1568,7 +1576,7 @@ pub async fn adopt_managed_bot(o: &Orchestrator, bot_user_id: i64, token: &str) 
     )
     .await;
     Ok(format!(
-        "Thanks — @{username} is now {name}, the {role} on {proj}. It will speak for itself from its next run."
+        "Thanks — @{username} is now {name}, the {role} on {proj}. {add_it}"
     ))
 }
 
@@ -1579,7 +1587,7 @@ const SECRETS_REACH: &str =
     "⚠️ The orchestrator can direct this project's agents, and so can reach these values.";
 
 /// Whether `s` already looks like a raw Slack id (`C0123ABCD`), not a name to resolve.
-fn looks_like_slack_id(s: &str) -> bool {
+pub(crate) fn looks_like_slack_id(s: &str) -> bool {
     s.len() <= 32 && !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 

@@ -34,6 +34,14 @@ const MAX_LINE: usize = 512 * 1024;
 /// MCP tool calls normally time out quickly; the permission tool waits for a human, possibly
 /// for hours, so the agent's MCP client must wait far longer (one week, in ms).
 const MCP_TOOL_TIMEOUT_MS: &str = "604800000";
+/// Claude also aborts an MCP call that sends nothing for a while, separately from
+/// `MCP_TOOL_TIMEOUT`: 30 minutes by default, and a plan waiting on the owner sends nothing until
+/// they answer. Checked against the real CLI (2.1.268): the call fails with "sent no response or
+/// progress for 1800s"; with this set to 5 s a silent call is cut at 30 s (the CLI's floor), and
+/// with a week a 100 s one completes. Without it plans were dropped on 2026-12-01. It lifts the
+/// limit for the kit's servers too, as `MCP_TOOL_TIMEOUT` already does; a session hung on one is
+/// the orchestrator's to stop (`stuck`).
+const MCP_TOOL_IDLE_TIMEOUT_ENV: &str = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
 /// Claude loads only the servers of `--mcp-config` (see [`build_args`]).
 pub(crate) const STRICT_MCP: &str = "--strict-mcp-config";
 /// Claude writes each token as it comes (`stream_event` lines; checked against the real CLI,
@@ -353,6 +361,7 @@ pub fn start(
             secrets::task_dir(data_dir, &secrets_key),
         )
         .env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT_MS)
+        .env(MCP_TOOL_IDLE_TIMEOUT_ENV, MCP_TOOL_TIMEOUT_MS)
         .envs(
             node.claude_config_env()
                 .map(|d| ("CLAUDE_CONFIG_DIR", d.into_os_string())),

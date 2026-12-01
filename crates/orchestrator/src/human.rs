@@ -6,7 +6,9 @@
 //! - `plan`, `question`, `permission`: Claude permission prompts (ExitPlanMode,
 //!   AskUserQuestion, other tools). The agent's tool call is blocked until answered; the
 //!   answer is sent back to the node as the tool result.
-//! - `task_proposal`, `slack_reply`: suggestions from the brain, applied only on approval.
+//! - `task_proposal`, `slack_reply`: suggestions from the brain, applied only on approval. A
+//!   `slack_reply` may also come from an agent, into a conversation its task can read; it belongs
+//!   to no task (so the task completing leaves it open) and names the task in its payload.
 //! - `reply`: a reply the secretary drafted when the owner asked for one, shown in the Inbox.
 //!   Send posts it through its source (once), a reply to the card replaces the text, Cancel
 //!   drops it. Nothing is posted without Send.
@@ -246,9 +248,20 @@ pub(crate) async fn announce(
         ),
         "slack_reply" => (
             format!(
-                "✉️ <b>Q-{}</b> Proposed Slack reply (sent <b>as you</b>) in <code>{}</code>:\n<blockquote>{}</blockquote>{}",
+                "✉️ <b>Q-{}</b> Proposed Slack reply (sent <b>as you</b>) in <code>{}</code>{}:\n<blockquote>{}</blockquote>{}",
                 row.id,
-                esc(p["channel_id"].as_str().unwrap_or_default()),
+                // The conversation's name when the proposer resolved one (a direct message reads
+                // as the person), else its id.
+                esc(p["destination"]
+                    .as_str()
+                    .or(p["channel_id"].as_str())
+                    .unwrap_or_default()),
+                // An agent's proposal says whose and for which task; the brain's says nothing.
+                match (p["proposed_by"].as_str(), p["task"].as_str()) {
+                    (Some(who), Some(task)) =>
+                        format!(", by {} for <b>{}</b>", esc(who), esc(task)),
+                    _ => String::new(),
+                },
                 esc(p["text"].as_str().unwrap_or_default()),
                 p["context"]
                     .as_str()
