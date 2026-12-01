@@ -699,23 +699,31 @@ mod tests {
         });
     }
 
-    /// On a node `FLEET_RELAY` and `FLEET_DATA_DIR` are always set, so a bare `fleet agent` is a
-    /// missing command to clap, whose error would list every command: a session gets its own
-    /// help instead.
+    /// What a session is told for a bare `fleet agent`, as `parse` would say it: the session's
+    /// own help, whichever way clap gets there. With nothing given, clap shows the (filtered)
+    /// help itself; with a global option given (on a node `FLEET_RELAY` and `FLEET_DATA_DIR`
+    /// always come from the environment, and this test may run on one), it is a missing command,
+    /// whose clap error would list every command, so `session_help` answers instead.
     #[test]
     fn a_bare_agent_command_in_a_session_answers_with_its_own_help() {
         with_room(|| {
-            let mut cmd = fleet_node::agent_cli::for_role(Cli::command(), Some("implementor"));
-            let args: Vec<std::ffi::OsString> = ["fleet", "--relay", "none", "agent"]
-                .into_iter()
-                .map(Into::into)
-                .collect();
-            let e = cmd.try_get_matches_from_mut(args.clone()).unwrap_err();
-            let help =
-                fleet_node::agent_cli::session_help(&mut cmd, Some("implementor"), &e, &args)
-                    .unwrap();
-            assert!(help.contains("Your commands (role: implementor)"), "{help}");
-            assert!(!help.contains("create-task"), "{help}");
+            for args in [
+                &["fleet", "agent"][..],
+                &["fleet", "--relay", "none", "agent"],
+                &["fleet", "agent", "--relay", "none"],
+            ] {
+                let mut cmd = fleet_node::agent_cli::for_role(Cli::command(), Some("implementor"));
+                let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+                let e = cmd.try_get_matches_from_mut(args.clone()).unwrap_err();
+                let said =
+                    fleet_node::agent_cli::session_help(&mut cmd, Some("implementor"), &e, &args)
+                        .unwrap_or_else(|| e.to_string());
+                assert!(
+                    said.contains("Your commands (role: implementor)"),
+                    "{args:?}: {said}"
+                );
+                assert!(!said.contains("create-task"), "{args:?}: {said}");
+            }
         });
     }
 }
