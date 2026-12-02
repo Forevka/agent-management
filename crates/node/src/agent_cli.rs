@@ -689,6 +689,16 @@ pub enum JiraCmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Move a ticket to another status, when the work on it has moved (triage's call).
+    Move {
+        issue: String,
+        /// The transition or the status to move to ("In Review").
+        #[arg(long)]
+        to: String,
+        /// The project whose Jira it is.
+        #[arg(long)]
+        project: String,
+    },
     /// Propose changed fields of an issue; applied only once the owner approves.
     Update {
         issue: String,
@@ -1166,6 +1176,10 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             json!({"kind": kind, "note": note.map(stdin_if_dash).transpose()?, "task_id": task}),
         ),
         AgentCmd::Jira(JiraCmd::Check { project }) => ("jira_check", json!({"project": project})),
+        AgentCmd::Jira(JiraCmd::Move { issue, to, project }) => (
+            "triage_jira_move",
+            json!({"issue": issue, "to": to, "project": project}),
+        ),
         AgentCmd::Jira(JiraCmd::Comment {
             issue,
             body,
@@ -1914,6 +1928,7 @@ fn shown(role: &str, path: &str) -> bool {
         "tasks",
         "jira issue",
         "jira search",
+        "jira move",
         "feed read",
         "feed search",
         "people",
@@ -2014,6 +2029,7 @@ fn shown(role: &str, path: &str) -> bool {
         "estimate submit",
         "estimate review",
         "deliver",
+        "jira move",
     ];
     match role {
         SECRETARY_ROLE => READS.contains(&path) || SECRETARY.contains(&path),
@@ -2411,6 +2427,7 @@ mod tests {
             crate::skill::SECRETARY_ROLE,
             crate::skill::RETRO_ROLE,
             crate::skill::PLANNER_ROLE,
+            crate::skill::TRIAGE_ROLE,
         ];
         let orphans: Vec<&String> = all
             .iter()

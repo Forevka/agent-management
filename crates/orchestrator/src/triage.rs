@@ -35,13 +35,14 @@ use crate::{
 };
 
 /// Its own tools; everything else it may call is a read ([`READS`]).
-pub const TOOLS: [&str; 6] = [
+pub const TOOLS: [&str; 7] = [
     "triage_settle",
     "triage_return",
     "triage_pass",
     "triage_item",
     "triage_card",
     "triage_remind",
+    "triage_jira_move",
 ];
 
 /// What it may read: the items' tasks, their tickets, the feeds, the people, its own memory.
@@ -552,6 +553,7 @@ async fn packet(o: &Orchestrator, row: &HumanItemRow) -> Result<String> {
 pub async fn tool(o: &Arc<Orchestrator>, name: &str, args: &Value) -> Result<String> {
     match name {
         "triage_card" => return card(o, args).await,
+        "triage_jira_move" => return jira_move(o, args).await,
         "triage_remind" => {
             let raw = args["id"].as_str().context("id required (C-3)")?.trim();
             let id: i64 = raw
@@ -660,6 +662,31 @@ pub fn permission_denial() -> Value {
         "behavior": "deny",
         "message": "Triage only uses `fleet agent` commands; nothing else is allowed and the owner is not asked."
     })
+}
+
+/// Moves a ticket in Jira: triage's call when work on it moves (the roadmap tells it, see
+/// `roadmap::move_in_jira`). Within the named project's key, at once, audited as the owner's
+/// by way of triage.
+async fn jira_move(o: &Orchestrator, args: &Value) -> Result<String> {
+    let project = args["project"].as_str().context("project required")?.trim();
+    let issue = args["issue"].as_str().context("issue required")?.trim();
+    let to = args["to"]
+        .as_str()
+        .context("to required: the transition or status")?
+        .trim();
+    ensure!(
+        !to.is_empty(),
+        "say where to: the transition or status name"
+    );
+    let j = crate::jira::for_project(o, project).await?;
+    j.transition(issue, to).await?;
+    o.audit(
+        "owner (via triage)",
+        "jira.transition",
+        json!({"project": project, "issue": issue, "to": to}),
+    )
+    .await;
+    Ok(format!("{issue} moved to {to}."))
 }
 
 /// Whether a task is over: done, stopped or failed. Triage never starts one again.

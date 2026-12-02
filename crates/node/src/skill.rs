@@ -804,6 +804,13 @@ EOF
   most, never while the owner is away.
 - `fleet agent item Q-12`: the request again, as it is now.
 
+## Moving tickets
+
+Where a ticket goes in Jira is your call. When work on a roadmap ticket moves (it started, its
+merge request is out for review) you are told, with its status now. Move it when the work calls
+for it, to the status this project's workflow uses: `fleet agent jira move ROAD-1 --project road
+--to "In Review"`. Leave it when it is already right, or when someone else holds it.
+
 Always give `--reason`: the owner reads it beside what you decided. Name the standing order you
 followed. What you leave is shown to the owner at its deadline.
 

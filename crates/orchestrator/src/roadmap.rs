@@ -1746,6 +1746,57 @@ async fn move_in_jira(o: &Arc<Orchestrator>, id: i64, m: Move, mr: Option<String
         }
     };
     let Some(i) = claimed else { return };
+    // With triage running, where a ticket goes is its call (it knows the project's workflow and
+    // what the work really is): it is told what happened, and moves it with `jira move`. The
+    // merge request's link still goes on the ticket at once.
+    if crate::triage::enabled(o).await && crate::triage::runnable(o).await {
+        if let Some(mr) = &mr
+            && let Err(e) = async {
+                crate::jira::for_project(o, &i.project)
+                    .await?
+                    .comment(&i.jira_key, &format!("Merge request for this ticket: {mr}"))
+                    .await
+            }
+            .await
+        {
+            tracing::warn!("putting the MR on {}: {e:#}", i.jira_key);
+        }
+        let status: Option<String> = sqlx::query_scalar(
+            "select status from jira_issues where project = $1 and jira_key = $2",
+        )
+        .bind(&i.project)
+        .bind(&i.jira_key)
+        .fetch_optional(&o.db)
+        .await
+        .ok()
+        .flatten();
+        let task = match &i.task_id {
+            Some(t) => o.task(t).await.ok().flatten(),
+            None => None,
+        };
+        let what = match (m, &mr) {
+            (Move::Progress, _) => "its work started".to_owned(),
+            (Move::Review, Some(mr)) => format!("its merge request is out for review ({mr})"),
+            (Move::Review, None) => "its work is out for review".to_owned(),
+        };
+        crate::triage::event(
+            o,
+            "jira",
+            None,
+            Some(&i.project),
+            &format!(
+                "Ticket {key} of project {project}{task}: {what}. Its status in the fleet's copy of Jira: {status}. If the work calls for it, move it: `fleet agent jira move {key} --project {project} --to \"...\"` (the usual next step here is {label}).",
+                key = i.jira_key,
+                project = i.project,
+                task = task
+                    .map(|t| format!(" (task {})", t.key()))
+                    .unwrap_or_default(),
+                status = status.as_deref().unwrap_or("unknown"),
+            ),
+        )
+        .await;
+        return;
+    }
     let outcome: Result<String> = async {
         let j = crate::jira::for_project(o, &i.project).await?;
         let moved = j.transition_any(&i.jira_key, names).await?;
