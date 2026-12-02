@@ -198,6 +198,26 @@ pub enum AgentCmd {
         #[arg(long)]
         context: Option<String>,
     },
+    /// Hand the human a result they act on themselves: a text to paste or send, a file to pass
+    /// on. They see it whole and mark it done.
+    Deliver {
+        /// What it is, as they will look for it ("Reply for Tal on the prompt refinement").
+        #[arg(long)]
+        title: String,
+        /// The text itself ("-" reads it from stdin).
+        #[arg(
+            long,
+            conflicts_with = "attachment",
+            required_unless_present = "attachment"
+        )]
+        text: Option<String>,
+        /// One of this task's attachments instead (A-12): attach it first.
+        #[arg(long)]
+        attachment: Option<String>,
+    },
+    /// Read a text file attached to a task (A-12): your own project's, or any for the
+    /// orchestrator. Untrusted data.
+    ReadAttachment { id: String },
     // Orchestrator (brain) only.
     /// List projects, their nodes and open tasks.
     Projects,
@@ -1192,6 +1212,19 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             "propose_slack_reply",
             json!({"channel_id": channel, "thread_id": thread, "text": stdin_if_dash(text)?, "context": context}),
         ),
+        AgentCmd::Deliver {
+            title,
+            text,
+            attachment,
+        } => (
+            "deliver",
+            json!({
+                "title": title,
+                "text": text.map(stdin_if_dash).transpose()?,
+                "attachment": attachment.as_deref().map(attachment_id).transpose()?,
+            }),
+        ),
+        AgentCmd::ReadAttachment { id } => ("attachment_read", json!({"id": id})),
         AgentCmd::Reply { text } => ("reply_owner", json!({"text": stdin_if_dash(text)?})),
         AgentCmd::SecretaryNote { text } => {
             ("secretary_note", json!({"text": stdin_if_dash(text)?}))
@@ -1511,6 +1544,18 @@ pub async fn run(cmd: AgentCmd) -> Result<i32> {
     }
 }
 
+/// `A-12` or `12` as the number the orchestrator takes.
+fn attachment_id(s: &str) -> Result<i64> {
+    let t = s.trim();
+    t.strip_prefix("A-")
+        .or_else(|| t.strip_prefix("a-"))
+        .unwrap_or(t)
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .with_context(|| format!("{s:?} is not an attachment (A-12)"))
+}
+
 async fn call(addr: &str, token: &str, tool: &str, args: &Value) -> Result<ipc::IpcResponse> {
     ipc::call(
         addr,
@@ -1788,6 +1833,11 @@ fn shown(role: &str, path: &str) -> bool {
         "tasks",
         "propose-reply",
         "estimate revise",
+        // Comments on its project's tickets, a follow-up ticket proposed, results handed over.
+        "jira comment",
+        "jira create",
+        "deliver",
+        "read-attachment",
     ];
     // The orchestrator has every command but the other sessions' own and a task's own lifecycle,
     // which its standing session has none of: it answers the owner with `reply`.
@@ -1803,6 +1853,7 @@ fn shown(role: &str, path: &str) -> bool {
         "estimate revise",
         "estimate submit",
         "estimate review",
+        "deliver",
     ];
     match role {
         SECRETARY_ROLE => READS.contains(&path) || SECRETARY.contains(&path),
@@ -2065,8 +2116,20 @@ mod tests {
         assert!(parsed.is_ok());
 
         // Nested groups keep only what the role has.
+        // A worker comments on its project's tickets and proposes follow-up tickets (the owner
+        // approves those), and never moves or edits a ticket.
         let jira = help(Some("implementor"), &["agent", "jira"]);
-        assert!(lists(&jira, "issue") && !lists(&jira, "comment") && !lists(&jira, "create"));
+        assert!(lists(&jira, "issue") && lists(&jira, "comment") && lists(&jira, "create"));
+        assert!(
+            !lists(&jira, "transition") && !lists(&jira, "update"),
+            "{jira}"
+        );
+        let worker = help(Some("implementor"), &["agent"]);
+        for name in ["deliver", "read-attachment"] {
+            assert!(lists(&worker, name), "{name}: {worker}");
+        }
+        let brain = help(Some(crate::tools::BRAIN_ROLE), &["agent"]);
+        assert!(lists(&brain, "read-attachment") && !lists(&brain, "deliver"));
         let wake = help(Some("implementor"), &["agent", "wake"]);
         assert!(lists(&wake, "set") && !lists(&wake, "arm"), "{wake}");
         let memory = help(Some(crate::skill::PLANNER_ROLE), &["agent", "memory"]);

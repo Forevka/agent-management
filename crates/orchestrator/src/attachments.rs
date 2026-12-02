@@ -726,6 +726,71 @@ pub async fn read_chunk(o: &Orchestrator, id: i64, idx: i64) -> Result<Vec<u8>> 
     .await?)
 }
 
+/// The most of a text attachment one read returns: a draft, a report, a ticket text.
+pub const MAX_TEXT_READ: usize = 64 * 1024;
+
+/// A file attachment's text, for an agent or the brain to read without the owner carrying it
+/// over by hand (Q-119): UTF-8, or UTF-16 with its byte-order mark (what Windows PowerShell 5.1
+/// writes), the first `MAX_TEXT_READ` bytes, and whether it was cut. Anything else is refused as
+/// not text. Secrets never get here: `finish` refused any file holding one.
+pub async fn read_text(o: &Orchestrator, a: &AttachmentRow) -> Result<(String, bool)> {
+    ensure!(
+        a.kind == "file" && a.complete,
+        "A-{} is not a file attachment",
+        a.id
+    );
+    let size = a.size.unwrap_or(0).max(0) as usize;
+    let mut bytes = Vec::with_capacity(size.min(MAX_TEXT_READ + 4));
+    let mut idx = 0;
+    while bytes.len() < MAX_TEXT_READ + 4 && idx < chunk_count(a) {
+        bytes.extend(read_chunk(o, a.id, idx).await?);
+        idx += 1;
+    }
+    let cut = size > MAX_TEXT_READ;
+    let text = decode_text(&bytes, MAX_TEXT_READ).with_context(|| {
+        format!(
+            "A-{} is not a text file; download it from its task's page",
+            a.id
+        )
+    })?;
+    Ok((text, cut))
+}
+
+/// The text in `bytes`, at most `max` bytes of it, cut at a character: None for what is not text
+/// (a NUL, or bytes that are no encoding).
+fn decode_text(bytes: &[u8], max: usize) -> Option<String> {
+    let utf16 = |body: &[u8], le: bool| -> String {
+        let units = body.chunks_exact(2).take(max / 2).map(|p| {
+            if le {
+                u16::from_le_bytes([p[0], p[1]])
+            } else {
+                u16::from_be_bytes([p[0], p[1]])
+            }
+        });
+        // A cut may split a surrogate pair: that one character shows as a replacement.
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    };
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        _ => {
+            let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            let body = &body[..body.len().min(max)];
+            match std::str::from_utf8(body) {
+                Ok(s) => s.to_owned(),
+                // Cut in the middle of a character: what came before it.
+                Err(e) if e.error_len().is_none() => std::str::from_utf8(&body[..e.valid_up_to()])
+                    .ok()?
+                    .to_owned(),
+                Err(_) => return None,
+            }
+        }
+    };
+    (!text.contains('\0')).then_some(text)
+}
+
 /// Throws away uploads past their deadline, however recently a piece arrived.
 pub async fn sweep_stale(o: &Orchestrator) -> Result<u64> {
     Ok(sqlx::query(
@@ -769,6 +834,30 @@ async fn announce(o: &Orchestrator, task: &TaskRow, a: &AttachmentRow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ticket draft an agent wrote is read as it was written, in either encoding Windows
+    /// produces, and a binary is not passed off as text.
+    #[test]
+    fn a_text_attachment_reads_as_text() {
+        let draft = "Summary: [BE] файли каталогу\n";
+        assert_eq!(decode_text(draft.as_bytes(), 1000).as_deref(), Some(draft));
+        let bom: Vec<u8> = [0xEF, 0xBB, 0xBF]
+            .iter()
+            .chain(draft.as_bytes())
+            .copied()
+            .collect();
+        assert_eq!(decode_text(&bom, 1000).as_deref(), Some(draft));
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(draft.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(decode_text(&utf16, 1000).as_deref(), Some(draft));
+        // Cut in the middle of a two-byte letter: what came before it.
+        let cut = decode_text(draft.as_bytes(), "Summary: [BE] ф".len() - 1).unwrap();
+        assert_eq!(cut, "Summary: [BE] ");
+        assert_eq!(decode_text(&[0x89, b'P', b'N', b'G', 0, 0], 1000), None);
+        assert_eq!(decode_text(b"a\0b", 1000), None);
+    }
 
     #[test]
     fn titles_links_and_names_are_checked() {

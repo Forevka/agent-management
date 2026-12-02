@@ -24,8 +24,19 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   })
   if (res.status === 401) throw new Unauthorized('sign in again')
   const text = await res.text()
-  const body = text ? JSON.parse(text) : {}
-  if (!res.ok) throw new ApiError(body.error ?? `request failed (${res.status})`, res.status)
+  // Every answer of ours is JSON, but not everything between here and the handler is ours: a
+  // path the router refuses, or a proxy's error page, answers in plain text. Its words are the
+  // error then, not a parse failure about an unexpected token.
+  let body: Record<string, unknown> = {}
+  try {
+    body = text ? JSON.parse(text) : {}
+  } catch {
+    if (!res.ok) throw new ApiError(text.slice(0, 300) || `request failed (${res.status})`, res.status)
+    throw new ApiError(`the server's answer was not JSON (${res.status})`, res.status)
+  }
+  if (!res.ok) {
+    throw new ApiError(typeof body.error === 'string' ? body.error : `request failed (${res.status})`, res.status)
+  }
   return body as T
 }
 

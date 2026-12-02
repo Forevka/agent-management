@@ -2177,25 +2177,172 @@ async fn jira_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         "{}",
         out.result
     );
-    // Writing to the tracker stays the brain's, and is refused by name rather than as an
-    // unknown tool: an agent that tries learns what to do instead.
-    for tool in ["jira_comment", "jira_transition"] {
-        let e = call_as(
-            o,
-            &agent,
-            &worker.id,
-            tool,
-            json!({"issue": "BIOINS-5702", "body": "x", "to": "Done"}),
+    // Moving a ticket stays the brain's, and is refused by name rather than as an unknown tool:
+    // an agent that tries learns what to do instead.
+    let e = call_as(
+        o,
+        &agent,
+        &worker.id,
+        "jira_transition",
+        json!({"issue": "BIOINS-5702", "to": "Done"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("the orchestrator's call"), "{e}");
+
+    // An agent comments on its own project's tickets itself, at once and on the record: the fleet
+    // says what it did where the team looks, as it does on its merge requests (Q-119: a refused
+    // comment had the owner carrying the text to the brain by hand). The project it names is
+    // ignored, as for its reads.
+    Mock::given(method("POST"))
+        .and(path("/rest/api/2/issue/BIOINS-5702/comment"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "42964"})))
+        .mount(&jira)
+        .await;
+    call_as(
+        o,
+        &agent,
+        &worker.id,
+        "jira_comment",
+        json!({"project": "other", "issue": "BIOINS-5702", "body": "Owner approved sandbox reads."}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let posted: Vec<Value> = jira
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/rest/api/2/issue/BIOINS-5702/comment")
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .collect();
+    assert_eq!(posted.len(), 1);
+    assert!(
+        posted[0]
+            .to_string()
+            .contains("Owner approved sandbox reads."),
+        "{}",
+        posted[0]
+    );
+    let audited: String = sqlx::query_scalar(
+        "select actor from audit_log where action = 'jira.comment' order by id desc limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(audited.starts_with("owner (via agent "), "{audited}");
+    // An agent proposes its own follow-up ticket: the owner's card names it, and the new key goes
+    // back to its task rather than to the brain.
+    let out = call_as(
+        o,
+        &agent,
+        &worker.id,
+        "admin_propose",
+        json!({"action": "jira_create", "note": "oleksii asked for a follow-up",
+               "params": {"summary": "Catalog routes", "description": "Follow-up.", "issue_type": "Task"}}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out.result.contains("[Your proposal Q-"), "{}", out.result);
+    let ticket: HumanItemRow = sqlx::query_as(
+        "select * from human_items where kind = 'admin_change' order by id desc limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(ticket.about_task.as_deref(), Some(worker.id.as_str()));
+    assert_eq!(ticket.project.as_deref(), Some("demo"));
+    assert_eq!(ticket.payload.0["action"]["project"], "demo");
+    let name: String = sqlx::query_scalar("select name from agents where id = $1")
+        .bind(&agent)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(ticket.payload.0["proposed_by"], name.as_str());
+    // Its task has finished by now: the outcome does not start it again (that would undo a stop,
+    // or spend usage on a done task), it goes to the brain with the task named.
+    let status = o.task(&worker.id).await.unwrap().unwrap().status;
+    assert!(
+        ["done", "stopped", "failed"].contains(&status.as_str()),
+        "{status}"
+    );
+    owner_answer(o, ticket.id, Answer::Dismiss).await.unwrap();
+    let woken: i64 = sqlx::query_scalar(
+        "select (select count(*) from messages where task_id = $1 and text like $2)
+              + (select count(*) from task_events where task_id = $1 and kind = 'in' and data like $2)",
+    )
+    .bind(&worker.id)
+    .bind(format!("[Your proposal Q-{}]%", ticket.id))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(woken, 0, "a finished task is not woken for it");
+    assert_eq!(o.task(&worker.id).await.unwrap().unwrap().status, status);
+    wait_for("the brain hears it", || async {
+        (brain_heard(
+            db,
+            &format!("[Admin change Q-{}, proposed by the agent of", ticket.id),
         )
         .await
-        .unwrap_err();
-        assert!(
-            e.to_string().contains("only available to the orchestrator"),
-            "{tool}: {e}"
-        );
-    }
+            > 0)
+        .then_some(())
+    })
+    .await;
 }
 
+/// A result an agent hands the owner (`deliverables`): an item of no task, about the agent's
+/// task, with the text whole on the web; marked done, and refused for an attachment of another
+/// task. An attachment's text is readable by the brain and within the project.
+async fn deliverable_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
+    let worker = o.task("demo-BS-1").await.unwrap().unwrap();
+    let agent = worker.agent_id.clone().unwrap();
+    let out = call_as(
+        o,
+        &agent,
+        &worker.id,
+        "deliver",
+        json!({"title": "Reply for Tal", "text": "Hi Tal, the prompt now..."}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out.result.contains("Handed over as Q-"), "{}", out.result);
+    let handed: HumanItemRow = sqlx::query_as(
+        "select * from human_items where kind = 'deliverable' order by id desc limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        handed.task_id, None,
+        "the task finishing leaves it with the owner"
+    );
+    assert_eq!(handed.about_task.as_deref(), Some(worker.id.as_str()));
+    assert!(!handed.blocking, "nothing waits on it");
+    // Its page answers to the fleet's own code too (`/items/Q-119`, as a person types it).
+    let page = api_get(o, &format!("/api/items/Q-{}", handed.id)).await;
+    assert_eq!(
+        page["payload"]["text"], "Hi Tal, the prompt now...",
+        "{page:#}"
+    );
+    let said = owner_answer(o, handed.id, Answer::Accept).await.unwrap();
+    assert!(said.contains("done"), "{said}");
+    let e = call_as(
+        o,
+        &agent,
+        &worker.id,
+        "deliver",
+        json!({"title": "Someone else's", "attachment": 999_999}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("not an attachment of this task"),
+        "{e}"
+    );
+}
 /// The roadmap (see `roadmap`): tickets of the owner's sprint become the fleet's sprint items,
 /// the brain estimates them, nothing starts before the owner approves, then each starts on its
 /// own as a task linked to its ticket, and the ticket moves to In Progress and, once the task
@@ -14538,9 +14685,47 @@ async fn lifecycle() {
         .await;
     }
 
-    // Other agents cannot administer the fleet, whatever they claim.
+    // Other agents cannot administer the fleet, whatever they claim: an agent's proposal is a
+    // Jira ticket of its own project, and nothing else.
+    let call = |tool: &str, args: Value| fleet_proto::ToolCall {
+        call_id: format!("x-{tool}"),
+        agent_id: task.agent_id.clone().unwrap(),
+        task_id: task.id.clone(),
+        tool: tool.into(),
+        args: args.to_string(),
+    };
+    let refused = crate::tools::handle(
+        &o,
+        node_key,
+        call(
+            "admin_propose",
+            json!({"action": "project_create", "params": {"slug": "evil"}}),
+        ),
+    )
+    .await;
+    assert!(
+        refused.err().is_some_and(|e| e
+            .to_string()
+            .contains("only a Jira ticket of its own project")),
+        "an agent proposes no fleet change"
+    );
+    let refused = crate::tools::handle(
+        &o,
+        node_key,
+        call(
+            "admin_propose",
+            json!({"action": "jira_create", "params": {"project": "other", "summary": "x"}}),
+        ),
+    )
+    .await;
+    assert!(
+        refused
+            .err()
+            .is_some_and(|e| e.to_string().contains("belongs to your task's project")),
+        "nor a ticket of another project"
+    );
     // Nor write a habit's log: what the owner reads about "did it run?" is the brain's account.
-    for tool in ["admin_read", "admin_propose", "web_link", "habit_report"] {
+    for tool in ["admin_read", "web_link", "habit_report"] {
         let refused = crate::tools::handle(
             &o,
             node_key,
@@ -14967,6 +15152,7 @@ async fn lifecycle() {
     // 20. Jira per project; waiting without a session; fleet chatter has its own topic; a Slack
     //     channel can be mapped by name; and a todo can nudge an existing workflow.
     Box::pin(jira_flow(&o, &db)).await;
+    Box::pin(deliverable_flow(&o, &db)).await;
     Box::pin(wakeup_flow(&o, &db)).await;
     Box::pin(agent_chatter_flow(&o, &db, &chat)).await;
     Box::pin(channel_by_name_flow(&o, &db)).await;

@@ -250,6 +250,7 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             "permission" => "Permission",
             "ask" | "question" => "Question",
             "slack_reply" => "Reply to send",
+            crate::deliverables::DELIVERABLE => "Result for you",
             "admin_change" => "Change to approve",
             "sprint_plan" => "Sprint plan",
             _ => "Waiting on you",

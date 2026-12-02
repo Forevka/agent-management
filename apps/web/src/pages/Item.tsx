@@ -74,7 +74,38 @@ function Questions({ item, answers, set }: { item: ItemT; answers: Answers; set:
 
 /// The kinds this page has a form for. Anything else still has to be readable, so it falls back
 /// to its payload as text: an item the owner cannot see is an item they cannot answer.
-const WITH_FORM = ['plan', 'question', 'permission', 'ask', 'admin_change', 'task_proposal', 'slack_reply', 'reply', 'sprint_plan']
+const WITH_FORM = [
+  'plan',
+  'question',
+  'permission',
+  'ask',
+  'admin_change',
+  'task_proposal',
+  'slack_reply',
+  'reply',
+  'sprint_plan',
+  'deliverable',
+]
+
+/// Copies a text the owner is handed (a deliverable), saying so on the button. Without
+/// a clipboard (an insecure page, a denied permission) it says that instead, and the text is still
+/// on the page to select.
+function CopyText({ text }: { text: string }) {
+  const [said, setSaid] = useState<string | null>(null)
+  return (
+    <Button
+      variant="secondary"
+      onClick={() =>
+        void navigator.clipboard
+          .writeText(text)
+          .then(() => setSaid('Copied'))
+          .catch(() => setSaid('Select the text to copy it'))
+      }
+    >
+      {said ?? 'Copy'}
+    </Button>
+  )
+}
 
 export default function Item() {
   const { id = '' } = useParams()
@@ -244,8 +275,12 @@ export default function Item() {
                     title={str(p.summary)}
                     description={
                       typeof p.note === 'string'
-                        ? `The orchestrator’s note, in its own words: ${p.note}`
-                        : undefined
+                        ? typeof p.proposed_by === 'string'
+                          ? `Proposed by ${p.proposed_by} for ${str(p.task)}. Its note, in its own words: ${p.note}`
+                          : `The orchestrator’s note, in its own words: ${p.note}`
+                        : typeof p.proposed_by === 'string'
+                          ? `Proposed by ${p.proposed_by} for ${str(p.task)}.`
+                          : undefined
                     }
                   />
                   <CardContent>
@@ -311,6 +346,39 @@ export default function Item() {
                       <Button variant="secondary" onClick={() => void send('dismiss')} loading={busy === 'dismiss'}>
                         Dismiss
                       </Button>
+                    </Row>
+                  </CardFooter>
+                </Card>
+              )}
+
+              {it.kind === 'deliverable' && (
+                <Card>
+                  <CardHeader
+                    title={str(p.title)}
+                    description={`For you to act on.${
+                      typeof p.proposed_by === 'string' && typeof p.task === 'string'
+                        ? ` Handed over by ${p.proposed_by} for ${p.task}.`
+                        : ''
+                    }${typeof p.attachment === 'number' ? ` The file is A-${p.attachment}, on the task's page.` : ''}`}
+                  />
+                  {typeof p.text === 'string' && p.text && (
+                    <CardContent>
+                      <Pre>{p.text}</Pre>
+                    </CardContent>
+                  )}
+                  <CardFooter>
+                    <Row gap="2">
+                      {it.state === 'open' && (
+                        <>
+                          <Button onClick={() => void send('accept')} loading={busy === 'accept'}>
+                            Done
+                          </Button>
+                          <Button variant="secondary" onClick={() => void send('dismiss')} loading={busy === 'dismiss'}>
+                            Not needed
+                          </Button>
+                        </>
+                      )}
+                      {typeof p.text === 'string' && p.text && <CopyText text={p.text} />}
                     </Row>
                   </CardFooter>
                 </Card>

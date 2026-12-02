@@ -274,17 +274,28 @@ pub(crate) async fn announce(
             ]],
         ),
         "reply" => reply_card(row),
+        crate::deliverables::DELIVERABLE => deliverable_card(row),
         "sprint_plan" => crate::roadmap::card(p, row.id, link_placeholder(row.id)),
         "admin_change" => (
             format!(
-                "🛠 <b>Q-{}</b> The orchestrator asks to change the fleet:\n<b>{}</b>{}\n<i>Tap a button, or reply yes / no. Any other reply rejects it, with your words as the reason.</i>",
+                "🛠 <b>Q-{}</b> {} asks to change the fleet:\n<b>{}</b>{}\n<i>Tap a button, or reply yes / no. Any other reply rejects it, with your words as the reason.</i>",
                 row.id,
+                // An agent may propose a ticket of its own project (`admin::propose_for_task`).
+                match (p["proposed_by"].as_str(), p["task"].as_str()) {
+                    (Some(who), Some(task)) => format!("{} (for <b>{}</b>)", esc(who), esc(task)),
+                    _ => "The orchestrator".to_owned(),
+                },
                 esc(p["summary"].as_str().unwrap_or_default()),
-                // The summary is ours; the note is the brain's own words, so it is labelled.
+                // The summary is ours; the note is the proposer's own words, so it is labelled.
                 p["note"]
                     .as_str()
                     .map(|n| format!(
-                        "\n<i>Orchestrator's note (its own words):</i> {}",
+                        "\n<i>{}'s note (its own words):</i> {}",
+                        if p["proposed_by"].is_string() {
+                            "The agent"
+                        } else {
+                            "Orchestrator"
+                        },
                         esc(&clip(n, 500))
                     ))
                     .unwrap_or_default()
@@ -353,6 +364,53 @@ pub(crate) async fn announce(
         }
     }
     Ok(())
+}
+
+/// The most characters of a handed-over text a card shows; the rest is on the web, with Copy.
+const SHOWN_ON_CARD: usize = 3000;
+
+/// A deliverable's card (`deliverables`): what it is, who handed it over for which task, the
+/// text itself (or the attachment it is), and Done / Not needed. Everything but our own words is
+/// an agent's, escaped.
+fn deliverable_card(row: &HumanItemRow) -> (String, Keyboard) {
+    let p = &row.payload.0;
+    let s = |k: &str| p[k].as_str().unwrap_or_default();
+    let by = match (p["proposed_by"].as_str(), p["task"].as_str()) {
+        (Some(who), Some(task)) => format!(", from {} for <b>{}</b>", esc(who), esc(task)),
+        _ => String::new(),
+    };
+    let body = match p["attachment"].as_i64() {
+        Some(a) => format!("\nAttached to the task as A-{a}."),
+        None => {
+            // Clipped before escaping, counting characters, so neither an entity nor a letter is
+            // cut; the whole text is on the web page, with Copy.
+            let text = s("text");
+            let shown = if text.chars().count() <= SHOWN_ON_CARD {
+                esc(text)
+            } else {
+                format!(
+                    "{}\n<i>(cut here: the whole text is on the web)</i>",
+                    esc(&clip(text, SHOWN_ON_CARD))
+                )
+            };
+            format!("\n<blockquote expandable>{shown}</blockquote>")
+        }
+    };
+    let kb: Keyboard = vec![
+        vec![
+            Button::callback("Done", format!("x|{}|y", row.id)),
+            Button::callback("Not needed", format!("x|{}|n", row.id)),
+        ],
+        vec![Button::url("Open on the web", link_placeholder(row.id))],
+    ];
+    (
+        format!(
+            "📦 <b>Q-{}</b> For you{by}: <b>{}</b>{body}",
+            row.id,
+            esc(s("title"))
+        ),
+        kb,
+    )
 }
 
 /// A reply draft's card: where it goes (sent as the owner), what it answers, the text, and Send /
@@ -830,6 +888,13 @@ async fn apply(o: &Arc<Orchestrator>, row: &HumanItemRow, ans: Answer) -> Result
             let summary = crate::roadmap::answer_card(o, p, false).await?;
             Ok((summary, json!({"approved": false})))
         }
+        // A result handed over (`deliverables`): nothing to do but say whether it was used.
+        (crate::deliverables::DELIVERABLE, Answer::Accept) => {
+            Ok(("done".into(), json!({"done": true})))
+        }
+        (crate::deliverables::DELIVERABLE, Answer::Dismiss) => {
+            Ok(("not needed".into(), json!({"done": false})))
+        }
         ("task_proposal" | "slack_reply", Answer::Dismiss) => {
             Ok(("dismissed".into(), json!({"dismissed": true})))
         }
@@ -844,7 +909,7 @@ async fn apply(o: &Arc<Orchestrator>, row: &HumanItemRow, ans: Answer) -> Result
                     "expired: proposals are only good for {}h; ask again if it is still needed",
                     crate::admin::PROPOSAL_TTL_HOURS
                 );
-                tell_brain(o, row.id, &summary);
+                admin_outcome(o, row, &summary).await;
                 return Ok((summary, json!({"expired": true})));
             }
             // A typed reply: a plain yes or no decides, anything else rejects with the owner's
@@ -868,14 +933,14 @@ async fn apply(o: &Arc<Orchestrator>, row: &HumanItemRow, ans: Answer) -> Result
             };
             if approve {
                 let (summary, stored) = crate::admin::run_approved(o, row).await?;
-                tell_brain(o, row.id, &summary);
+                admin_outcome(o, row, &summary).await;
                 return Ok((summary, stored));
             }
             let summary = match &reason {
                 Some(r) => format!("rejected: {r}"),
                 None => "rejected by the owner".into(),
             };
-            tell_brain(o, row.id, &summary);
+            admin_outcome(o, row, &summary).await;
             Ok((summary, json!({"approved": false, "note": reason})))
         }
         (kind, _) => bail!("that answer does not fit a {kind} item"),
@@ -1100,6 +1165,48 @@ fn tell_brain(o: &Orchestrator, id: i64, outcome: &str) {
     o.tell_brain(format!("[Admin change Q-{id}] {outcome}"));
 }
 
+/// How an admin change went, told to whoever proposed it: an agent's task while it is still open
+/// (it waits for the new ticket's key to link it), else the brain. A task that finished, stopped
+/// or failed is not woken for it — a delivery would start it again, against the owner's stop — so
+/// the brain hears it, with the task named, and decides whether it matters.
+async fn admin_outcome(o: &Arc<Orchestrator>, row: &HumanItemRow, outcome: &str) {
+    use crate::model::status;
+    if let Some(task_id) = &row.about_task {
+        let task = match o.task(task_id).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("reading {task_id} for Q-{}: {e:#}", row.id);
+                None
+            }
+        };
+        match task {
+            Some(task)
+                if ![status::DONE, status::STOPPED, status::FAILED]
+                    .contains(&task.status.as_str()) =>
+            {
+                match tasks::deliver(o, &task, format!("[Your proposal Q-{}] {outcome}", row.id))
+                    .await
+                {
+                    Ok(_) => return,
+                    Err(e) => tracing::warn!("telling {task_id} how Q-{} went: {e:#}", row.id),
+                }
+            }
+            Some(task) => {
+                o.tell_brain(format!(
+                    "[Admin change Q-{}, proposed by the agent of {} ({}), which is {}] {outcome}",
+                    row.id,
+                    task.key(),
+                    task.id,
+                    task.status
+                ));
+                return;
+            }
+            None => {}
+        }
+    }
+    tell_brain(o, row.id, outcome);
+}
+
 pub(crate) async fn pick_implementor(o: &Orchestrator, project: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "select a.id from agents a where a.project = $1 and a.role = 'implementor'
@@ -1218,4 +1325,30 @@ pub async fn open_items(o: &Orchestrator) -> Result<Vec<HumanItemRow>> {
 /// Marks a task waiting/running consistently when its agent asks something non-blocking.
 pub fn is_waiting(task: &TaskRow) -> bool {
     task.status == status::WAITING
+}
+
+#[cfg(test)]
+mod tests {
+    /// A reply in the owner's name in a conversation (Slack, Google Chat) is sent only on their
+    /// press: the call that sends one appears here, in `apply`, which runs on their answer, and
+    /// nowhere else, so no new path can send without one.
+    #[test]
+    fn replies_in_the_owners_name_wait_for_their_press() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Built here, so this test's own text does not count.
+        let call = format!(".{}(", "post_reply");
+        let mut callers = vec![];
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // Where it is defined, and the end-to-end test's fakes.
+            if name.ends_with(".rs")
+                && !["feeds.rs", "e2e.rs"].contains(&name.as_str())
+                && std::fs::read_to_string(&path).unwrap().contains(&call)
+            {
+                callers.push(name);
+            }
+        }
+        assert_eq!(callers, ["human.rs"]);
+    }
 }

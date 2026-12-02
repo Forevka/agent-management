@@ -1306,8 +1306,9 @@ async fn follow(
 
 // ---------------------------------------------------------------- the human queue
 
-async fn item(State(o): State<O>, h: HeaderMap, Path(id): Path<i64>) -> Api {
+async fn item(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
     guard!(o, h);
+    let id = item_id(&id)?;
     let it = human::item(&o, id).await?;
     // A plan page gathers the task's other open items, the way the Telegram card does: the
     // questions belonging to a plan are answered together with it.
@@ -1347,15 +1348,35 @@ async fn item(State(o): State<O>, h: HeaderMap, Path(id): Path<i64>) -> Api {
     Ok(Json(v))
 }
 
+/// An item's id as a page's URL has it: `119`, or `Q-119` as the fleet writes it everywhere else
+/// (a person types that, and links quote it). Anything else is a JSON error like every other:
+/// a path the extractor refused would answer in plain text, which the page cannot read.
+fn item_id(raw: &str) -> std::result::Result<i64, ApiError> {
+    let t = raw.trim();
+    t.strip_prefix("Q-")
+        .or_else(|| t.strip_prefix("q-"))
+        .unwrap_or(t)
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("{raw:?} is not an item: they look like Q-119"),
+            )
+        })
+}
+
 /// Answering an item. Every branch hands the decision to `human::answer`, which is what
 /// Telegram's buttons call, so an approval means exactly the same thing from either side.
 async fn item_answer(
     State(o): State<O>,
     h: HeaderMap,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Json(a): Json<Act>,
 ) -> Api {
     guard!(o, h, write);
+    let id = item_id(&id)?;
     let it = human::item(&o, id).await?;
     let mut done: Vec<String> = Vec::new();
     // Questions submitted alongside a plan decision, keyed by the question item's id.
@@ -1385,12 +1406,24 @@ async fn item_answer(
         }),
         ("permission", "allow") => Some(Answer::Allow),
         ("permission", "deny") => Some(Answer::Deny),
-        ("task_proposal" | "slack_reply" | "reply" | "admin_change" | "sprint_plan", "accept") => {
-            Some(Answer::Accept)
-        }
-        ("task_proposal" | "slack_reply" | "reply" | "admin_change" | "sprint_plan", "dismiss") => {
-            Some(Answer::Dismiss)
-        }
+        (
+            "task_proposal"
+            | "slack_reply"
+            | "reply"
+            | "admin_change"
+            | "sprint_plan"
+            | crate::deliverables::DELIVERABLE,
+            "accept",
+        ) => Some(Answer::Accept),
+        (
+            "task_proposal"
+            | "slack_reply"
+            | "reply"
+            | "admin_change"
+            | "sprint_plan"
+            | crate::deliverables::DELIVERABLE,
+            "dismiss",
+        ) => Some(Answer::Dismiss),
         // Only the questions above were asked for.
         (_, "questions") => None,
         (kind, op) => {

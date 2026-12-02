@@ -2820,6 +2820,47 @@ async fn folder_bound(o: &Orchestrator, project: &str, folder_id: i64) -> Result
 /// The brain's `admin_propose`: `{"action": "...", "params": {...}, "note": "..."}`. Queues the
 /// change for the owner; nothing changes until they approve.
 pub async fn propose(o: &Orchestrator, args: &Value) -> Result<String> {
+    propose_as(o, args, None).await
+}
+
+/// An agent's `admin_propose`: a Jira ticket in its own task's project, and nothing else. The
+/// owner approves it as they would the brain's, on a card that names the agent and its task, and
+/// the outcome (the new key) goes back to that task. Without it, an agent that found follow-up
+/// work had to get its draft to the brain, which reads neither its topic nor its files, through
+/// the owner (Q-119).
+pub async fn propose_for_task(
+    o: &Orchestrator,
+    task: &crate::model::TaskRow,
+    agent: &crate::model::AgentRow,
+    args: &Value,
+) -> Result<String> {
+    ensure!(
+        args["action"] == "jira_create",
+        "an agent may propose only a Jira ticket of its own project (`fleet agent jira create`); for anything else, ask (`fleet agent ask`)"
+    );
+    // Indexing a JSON value for writing panics on anything but an object.
+    ensure!(
+        args.is_object() && (args["params"].is_object() || args["params"].is_null()),
+        "params must be an object"
+    );
+    let mut args = args.clone();
+    match args["params"]["project"].as_str() {
+        Some(p) if !p.is_empty() && p != task.project => {
+            bail!(
+                "a ticket you propose belongs to your task's project, {}",
+                task.project
+            )
+        }
+        _ => args["params"]["project"] = json!(task.project),
+    }
+    propose_as(o, &args, Some((task, agent))).await
+}
+
+async fn propose_as(
+    o: &Orchestrator,
+    args: &Value,
+    agent: Option<(&crate::model::TaskRow, &crate::model::AgentRow)>,
+) -> Result<String> {
     let name = args["action"].as_str().context("action required")?;
     let mut fields = args
         .get("params")
@@ -2843,20 +2884,39 @@ pub async fn propose(o: &Orchestrator, args: &Value) -> Result<String> {
         .filter(|n| !n.is_empty())
         .map(|n| clip(n, 1000));
     let precondition = snapshot(o, &action).await?;
+    let mut payload =
+        json!({"action": action, "summary": summary, "note": note, "precondition": precondition});
+    if let Some((task, a)) = agent {
+        payload["proposed_by"] = json!(a.name);
+        payload["task"] = json!(task.key());
+    }
     let row = human::create(
         o,
         NewItem {
             task: None,
-            project: Some(o.cfg.brain_project.clone()),
-            agent_id: Some(BRAIN_AGENT.into()),
+            project: Some(match agent {
+                Some((task, _)) => task.project.clone(),
+                None => o.cfg.brain_project.clone(),
+            }),
+            agent_id: Some(match agent {
+                Some((_, a)) => a.id.clone(),
+                None => BRAIN_AGENT.into(),
+            }),
             kind: "admin_change",
             blocking: true,
-            payload: json!({"action": action, "summary": summary, "note": note, "precondition": precondition}),
+            payload,
             node_id: None,
             call_id: None,
         },
     )
     .await?;
+    if let Some((task, _)) = agent {
+        sqlx::query("update human_items set about_task = $2 where id = $1")
+            .bind(row.id)
+            .bind(&task.id)
+            .execute(&o.db)
+            .await?;
+    }
     // An item the owner was never shown would wait forever: withdraw it and say so.
     let shown: Option<i64> = sqlx::query_scalar("select tg_msg from human_items where id = $1")
         .bind(row.id)
@@ -2872,8 +2932,13 @@ pub async fn propose(o: &Orchestrator, args: &Value) -> Result<String> {
         );
     }
     Ok(format!(
-        "Proposed as Q-{id}: {summary}\nNothing changes until the owner approves. The outcome arrives as a message starting with [Admin change Q-{id}].",
-        id = row.id
+        "Proposed as Q-{id}: {summary}\nNothing changes until the owner approves. The outcome arrives as a message starting with [{whose} Q-{id}].",
+        id = row.id,
+        whose = if agent.is_some() {
+            "Your proposal"
+        } else {
+            "Admin change"
+        }
     ))
 }
 

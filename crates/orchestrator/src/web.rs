@@ -307,6 +307,7 @@ mod tests {
             call_id: None,
             created_at: chrono::Utc::now(),
             tg_msgs: vec![],
+            about_task: None,
         }
     }
 

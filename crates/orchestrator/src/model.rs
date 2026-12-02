@@ -252,6 +252,9 @@ pub struct HumanItemRow {
     pub created_at: DateTime<Utc>,
     /// Further messages showing the item besides `tg_msg` (its pointer in the task topic).
     pub tg_msgs: Vec<i64>,
+    /// The task an agent's proposal is about, for one that belongs to no task (`task_id` null),
+    /// so that the task finishing leaves the owner's decision open (`speech`).
+    pub about_task: Option<String>,
 }
 
 /// Task states. Kept as text in the database so they read well in SQL.

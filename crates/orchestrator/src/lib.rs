@@ -18,6 +18,7 @@ pub mod capture;
 pub mod chat;
 pub mod config;
 pub mod core;
+pub mod deliverables;
 pub mod disk;
 pub mod estimates;
 pub mod external;
