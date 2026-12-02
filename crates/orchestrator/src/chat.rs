@@ -71,9 +71,11 @@ pub trait Chat: Send + Sync + 'static {
     async fn rename_topic(&self, topic: i64, name: &str) -> Result<()>;
     async fn close_topic(&self, topic: i64) -> Result<()>;
     async fn reopen_topic(&self, topic: i64) -> Result<()>;
-    /// Deletes a topic and everything written in it. Used only for a finished task's own topic
-    /// (see `Orchestrator::prune_topics`), never for a standing one.
+    /// Deletes a topic and everything written in it. Used only for a task's own topic and the
+    /// topics retired at the switch-over (see `switchover`), never for one still in use.
     async fn delete_topic(&self, topic: i64) -> Result<Deleted>;
+    /// Deletes one message, as the orchestrator's bot (an admin may delete anyone's).
+    async fn delete_message(&self, message_id: i64) -> Result<()>;
     /// Sends HTML text; returns the message id.
     async fn send(
         &self,
@@ -183,6 +185,7 @@ pub mod fake {
         Close(i64),
         Reopen(i64),
         Delete(i64),
+        DeleteMessage(i64),
         Send {
             id: i64,
             from: From,
@@ -311,6 +314,10 @@ pub mod fake {
         }
         async fn reopen_topic(&self, topic: i64) -> Result<()> {
             self.ops.lock().unwrap().push(Op::Reopen(topic));
+            Ok(())
+        }
+        async fn delete_message(&self, id: i64) -> Result<()> {
+            self.ops.lock().unwrap().push(Op::DeleteMessage(id));
             Ok(())
         }
         async fn delete_topic(&self, topic: i64) -> Result<Deleted> {

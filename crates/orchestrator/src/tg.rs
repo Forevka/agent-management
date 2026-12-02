@@ -220,6 +220,13 @@ impl Chat for TelegramChat {
             .reopen_forum_topic(self.chat_id, topic)
             .await?)
     }
+    async fn delete_message(&self, message_id: i64) -> Result<()> {
+        Ok(self
+            .orchestrator
+            .bot()
+            .delete_message(self.chat_id, message_id)
+            .await?)
+    }
     async fn delete_topic(&self, topic: i64) -> Result<Deleted> {
         match self
             .orchestrator

@@ -146,11 +146,30 @@ pub(crate) async fn create_with(
     Ok(row)
 }
 
-/// Posts the item in the project's human topic (and a pointer in the task topic).
+/// Posts the item in its project's "needs you" (a reply draft in the Inbox).
 pub(crate) async fn announce(
     o: &Orchestrator,
     row: &HumanItemRow,
     task: Option<&TaskRow>,
+) -> Result<()> {
+    announce_with(o, row, task, false).await
+}
+
+/// [`announce`], without a sound whatever the item: for a card the owner has seen before, posted
+/// again (`switchover`).
+pub(crate) async fn announce_quietly(
+    o: &Orchestrator,
+    row: &HumanItemRow,
+    task: Option<&TaskRow>,
+) -> Result<()> {
+    announce_with(o, row, task, true).await
+}
+
+async fn announce_with(
+    o: &Orchestrator,
+    row: &HumanItemRow,
+    task: Option<&TaskRow>,
+    quiet: bool,
 ) -> Result<()> {
     let from = match task {
         Some(t) => o.task_sender(t).await,
@@ -332,7 +351,7 @@ pub(crate) async fn announce(
     };
     // What needs the owner sounds ("needs you"), and so does the draft they are waiting for;
     // an FYI item does not.
-    let notify = if row.blocking || row.kind == "reply" {
+    let notify = if !quiet && (row.blocking || row.kind == "reply") {
         Notify::Sound
     } else {
         Notify::Silent

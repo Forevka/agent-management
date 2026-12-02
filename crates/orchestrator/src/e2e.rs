@@ -11639,6 +11639,19 @@ async fn switchover_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCh
         r.tg_msgs.is_empty(),
         "its copy in the task's topic is forgotten"
     );
+    assert!(
+        chat.ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, Op::DeleteMessage(m) if *m == old_card)),
+        "the old card goes, so its buttons cannot be pressed for nothing"
+    );
+    assert_eq!(
+        notify_of_msg(chat, r.tg_msg),
+        Some(Notify::Silent),
+        "posted again quietly"
+    );
     assert!(chat.ops.lock().unwrap().iter().any(|op| matches!(
         op,
         Op::Send { id, topic, html, .. }

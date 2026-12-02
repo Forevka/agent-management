@@ -153,6 +153,9 @@ impl Chat for Quiet {
     async fn delete_topic(&self, topic: i64) -> Result<Deleted> {
         self.inner.delete_topic(topic).await
     }
+    async fn delete_message(&self, message_id: i64) -> Result<()> {
+        self.inner.delete_message(message_id).await
+    }
     async fn send(
         &self,
         from: From,

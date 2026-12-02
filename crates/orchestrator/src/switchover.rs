@@ -1,5 +1,6 @@
 //! The one-time move to the cut-down Telegram (General, each project's "needs you", the Inbox):
-//! what is still open in a topic that goes away is put where it now belongs, then every task's
+//! what is still open in a topic that goes away, or on a card an agent's bot posted (agents' bots
+//! are retired), is posted again by the orchestrator where it now belongs, then every task's
 //! topic, the "fyi" topics, the Slack mirror topics and the retired standing topics are deleted,
 //! and the owner is told once, silently, in General.
 //!
@@ -157,12 +158,14 @@ async fn move_open(o: &Arc<Orchestrator>) -> Result<i64> {
         .execute(&o.db)
         .await?;
     // Non-blocking requests went to their project's "fyi", and a sprint plan (which has no
-    // project) to Roadmap. A reply draft is in the Inbox, and anything else with no project in
-    // General: both stay.
+    // project) to Roadmap. A task's request may have been posted by its agent's bot, whose
+    // buttons nothing reads any more: posted again by the orchestrator. A reply draft is in the
+    // Inbox, and anything else with no task and no project in General: both stay.
     let rows: Vec<HumanItemRow> = sqlx::query_as(
         "select * from human_items
-          where state = 'open' and tg_msg is not null
-            and ((project is not null and not blocking and kind <> 'reply')
+          where state = 'open' and tg_msg is not null and kind <> 'reply'
+            and (task_id is not null
+                 or (project is not null and not blocking)
                  or kind = 'sprint_plan')
           order by id",
     )
@@ -178,9 +181,16 @@ async fn move_open(o: &Arc<Orchestrator>) -> Result<i64> {
             Some(t) => o.task(t).await?,
             None => None,
         };
-        match crate::human::announce(o, &row, task.as_ref()).await {
+        // Silently: the owner has seen it before. The old card goes, where it is not gone with
+        // its topic anyway, so its buttons cannot be pressed for nothing.
+        match crate::human::announce_quietly(o, &row, task.as_ref()).await {
             Ok(()) => moved += 1,
             Err(e) => tracing::warn!("moving Q-{} to its needs you failed: {e:#}", row.id),
+        }
+        if let Some(old) = row.tg_msg
+            && let Err(e) = o.chat.delete_message(old).await
+        {
+            tracing::info!("deleting Q-{}'s old card failed: {e:#}", row.id);
         }
     }
     let proposals: Vec<crate::retro::Proposal> = sqlx::query_as(
