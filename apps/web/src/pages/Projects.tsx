@@ -73,9 +73,11 @@ export default function Projects() {
                         </Text>
                       )}
                       <Row gap="2">
-                        {counts && counts.running > 0 && (
-                          <Badge tone="success" live>
-                            {counts.running} live
+                        {/* Agents at work, not sessions open: Claude keeps a session open, idle,
+                            for a while after it answers. */}
+                        {counts && (counts.working ?? counts.running) > 0 && (
+                          <Badge tone="success" live title="agents at work right now">
+                            {counts.working ?? counts.running} working
                           </Badge>
                         )}
                         {/* Only the overview's counts: the list's own `open_tasks` counts stopped

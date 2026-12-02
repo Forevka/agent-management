@@ -7,6 +7,25 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **An agent that has finished its turn no longer shows as working.** Claude keeps a session open
+  for a while after it answers, until the node closes it, and the board, the task pages and
+  Telegram's `/tasks` counted that open session as an agent at work: a spinning dot counting up
+  from the run's start, a pulsing "live" badge, ▶ in `/tasks`. Now only a session in the middle of
+  a turn counts as working: from a message in, or from Claude starting a turn of its own (a message
+  that came while it worked is taken after its answer), until the turn's answer.
+  - An open session that has answered reads as idle, counted from its answer. The count no longer
+    starts again when the node closes the session.
+  - Its task goes to the column it would be in with the session closed: Waiting with its next
+    check when its agent armed a wakeup, External approval when it has a merge request out (the
+    inferred "On CR" also counts from the answer).
+  - A card at work counts from the turn its agent is working on, not from the run's start.
+  - The Projects page counts agents at work ("2 working"), not open sessions.
+  - The silent-run check (`FLEET_RUN_SILENT_*`) now also watches such a turn: one that went quiet
+    after taking a message that came mid-turn used to count as idle and was never flagged.
+  - The web API's task shapes carry `working` beside `running`.
+
+## v0.2.38 — 2026-12-02
+
 - **`fleet agent help` shows each session its own commands.** In an agent session it lists only
   what that role may use, and `fleet agent help <command>` explains one. A worker no longer sees
   the orchestrator's commands, the brain no longer sees a task's own, and the secretary, the

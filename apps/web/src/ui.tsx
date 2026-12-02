@@ -129,29 +129,35 @@ const TASK_TONES: Record<string, 'neutral' | 'info' | 'success' | 'warning' | 'd
   archived: 'neutral',
 }
 
-/// A task's status and whether a session is live are two different things, and the orchestrator's
-/// word for the first is "running" either way: a task whose agent finished its turn keeps
-/// `status = running` (it is in progress and resumable) with no session behind it. Showing that
-/// as "running" says something untrue, so an in-progress task with nothing live reads as **idle**
-/// — the work is open, nothing is happening this second. A live session gets the pulsing dot,
-/// which is the one place in this app something blinks.
-export function StatusBadge({ status, running }: { status: string; running?: boolean }) {
-  const resting = !running && (status === 'running' || status === 'planning')
+/// A task's status and whether its agent is at work are two different things, and the
+/// orchestrator's word for the first is "running" either way: a task whose agent finished its turn
+/// keeps `status = running` (it is in progress and resumable), with no session behind it or with
+/// one Claude keeps open, idle, until the node closes it. Showing that as "running" says something
+/// untrue, so an in-progress task nobody is working on this second reads as **idle**. An agent at
+/// work gets the pulsing dot, which is the one place in this app something blinks.
+///
+/// `working` is whether the live session is in the middle of a turn; left out, a live session
+/// counts as one at work.
+export function StatusBadge({ status, running, working }: { status: string; running?: boolean; working?: boolean }) {
+  const busy = !!running && working !== false
+  const resting = !busy && (status === 'running' || status === 'planning')
   return (
     <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
       <Badge
         tone={resting ? 'neutral' : (TASK_TONES[status] ?? 'neutral')}
         dot
         title={
-          resting
-            ? `${status}, but no session is live: the work is open and a message resumes it`
-            : undefined
+          !resting
+            ? undefined
+            : running
+              ? `${status}, but its agent finished its turn: the session is still open, and a message goes straight to it`
+              : `${status}, but no session is live: the work is open and a message resumes it`
         }
       >
         {resting ? 'idle' : status}
       </Badge>
-      {running && (
-        <Badge tone="success" live title="a session is running right now">
+      {busy && (
+        <Badge tone="success" live title="its agent is working right now">
           live
         </Badge>
       )}

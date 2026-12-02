@@ -920,19 +920,31 @@ async fn command(
             }
         }
         "/tasks" => {
-            let rows: Vec<(String, String, String, bool)> =
-                sqlx::query_as("select id, title, status, running from tasks where id not in ('brain', 'secretary', 'retro') and kind is distinct from 'estimate' and status not in ('done') order by updated_at desc limit 30")
+            #[allow(clippy::type_complexity)]
+            let rows: Vec<(String, String, String, bool, Option<chrono::DateTime<chrono::Utc>>)> =
+                sqlx::query_as("select id, title, status, running, dispatched_at from tasks where id not in ('brain', 'secretary', 'retro') and kind is distinct from 'estimate' and status not in ('done') order by updated_at desc limit 30")
                     .fetch_all(&o.db)
                     .await?;
             if rows.is_empty() {
                 "No open tasks.".into()
             } else {
-                // A task in progress whose agent finished its turn keeps the status `running`
-                // with no session behind it: saying "running" there is not true (see the web
-                // UI's StatusBadge, which reads the same way).
+                // A task in progress whose agent finished its turn keeps the status `running`,
+                // with no session behind it or with one Claude keeps open, idle, until the node
+                // closes it: saying "running" there is not true (see the web UI's StatusBadge,
+                // which reads the same way).
+                let live: Vec<String> = rows
+                    .iter()
+                    .filter(|r| r.3)
+                    .map(|r| r.0.clone())
+                    .collect();
+                let turns = crate::stuck::turns(o, &live).await?;
                 rows.iter()
-                    .map(|(id, t, s, live)| {
-                        let shown = match (s.as_str(), live) {
+                    .map(|(id, t, s, live, dispatched)| {
+                        let working = matches!(
+                            crate::stuck::doing(*live, *dispatched, turns.get(id)),
+                            crate::stuck::Doing::Working(_)
+                        );
+                        let shown = match (s.as_str(), working) {
                             ("running" | "planning", false) => "idle",
                             (other, _) => other,
                         };
@@ -940,7 +952,7 @@ async fn command(
                             "<b>{}</b> [{}]{} {}",
                             esc(id),
                             esc(shown),
-                            if *live { " ▶" } else { "" },
+                            if working { " ▶" } else { "" },
                             esc(t)
                         )
                     })

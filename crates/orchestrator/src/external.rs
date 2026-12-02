@@ -22,7 +22,12 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use crate::{chat::clip, core::Orchestrator, model::TaskRow};
+use crate::{
+    chat::clip,
+    core::Orchestrator,
+    model::TaskRow,
+    stuck::{Doing, Turn},
+};
 
 /// Each kind, its label, and when it applies. The label is short enough for a card and generic
 /// enough to fit any team; the note carries the specifics.
@@ -200,7 +205,15 @@ pub async fn clear(o: &Orchestrator, task_ref: &str, by: &str) -> Result<(TaskRo
 /// The waits in force for many tasks at once, as each card and page shows them: what someone set,
 /// or else a review inferred from a linked merge or pull request that no agent is working on.
 /// Tasks waiting on nobody are not in the map.
-pub async fn of_tasks(o: &Orchestrator, ids: &[String]) -> Result<HashMap<String, Value>> {
+///
+/// `turns` is where each task's turn stands (`stuck::turns`), read by the caller once for
+/// everything it shows, so the card's column and its review agree. A task missing from it counts
+/// as at work while its session is live, and as idle since its last change otherwise.
+pub(crate) async fn of_tasks(
+    o: &Orchestrator,
+    ids: &[String],
+    turns: &HashMap<String, Turn<DateTime<Utc>>>,
+) -> Result<HashMap<String, Value>> {
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
         String,
@@ -210,28 +223,45 @@ pub async fn of_tasks(o: &Orchestrator, ids: &[String]) -> Result<HashMap<String
         Option<DateTime<Utc>>,
         DateTime<Utc>,
         Option<String>,
+        bool,
+        Option<DateTime<Utc>>,
     )> = sqlx::query_as(
         // Only an open task waits, and only on what was said since it last finished. The
         // inference is the state an agent following its MR leaves between checks: the task is
-        // still its (`running`), no session is live, and a review is linked.
+        // still its (`running`), nobody is at work on it, and a review is linked.
         "select t.id, w.kind, w.note, w.set_by, w.since, t.updated_at,
                 (select string_agg(l.ref, ', ' order by l.id) from task_links l
-                  where l.task_id = t.id and l.kind in ('mr', 'pr'))
+                  where l.task_id = t.id and l.kind in ('mr', 'pr')),
+                t.running, t.dispatched_at
            from tasks t
            left join task_waits w on w.task_id = t.id
                                  and w.since > coalesce(t.finished_at, '-infinity')
           where t.id = any($1)
             and t.status not in ('done', 'stopped', 'failed')
             and (w.kind is not null
-                 or (t.status = 'running' and not t.running
+                 or (t.status = 'running'
                      and exists (select 1 from task_links l
                                   where l.task_id = t.id and l.kind in ('mr', 'pr'))))",
     )
     .bind(ids)
     .fetch_all(&o.db)
     .await?;
+    // A review is inferred only while nobody is at work on the task. A live session that has
+    // answered is not: Claude keeps a session open, idle, for a while after its turn, and that is
+    // the agent letting go of the task as much as its session closing is. It waits since that
+    // answer, before and after its session closes.
     Ok(rows
         .into_iter()
+        .filter_map(
+            |(id, kind, note, by, since, touched, reviews, running, dispatched)| {
+                let touched = match crate::stuck::doing(running, dispatched, turns.get(&id)) {
+                    Doing::Working(_) if kind.is_none() => return None,
+                    Doing::Idle(Some(answered)) => answered,
+                    _ => touched,
+                };
+                Some((id, kind, note, by, since, touched, reviews))
+            },
+        )
         .map(|(id, kind, note, by, since, touched, reviews)| {
             let v = match kind {
                 Some(kind) => json!({

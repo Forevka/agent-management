@@ -35,6 +35,7 @@ use crate::{
     human::{self, Answer},
     model::{AgentRow, HumanItemRow, NodeRow, RuleRow, TaskRow, TodoRow},
     secretary,
+    stuck::{Doing, Turn},
 };
 
 type O = Arc<Orchestrator>;
@@ -193,6 +194,59 @@ fn task_json(t: &TaskRow) -> Value {
     })
 }
 
+type Turns = std::collections::HashMap<String, Turn<chrono::DateTime<chrono::Utc>>>;
+
+/// What a task's agent is doing (see `stuck::doing`).
+fn doing(t: &TaskRow, turns: &Turns) -> Doing {
+    crate::stuck::doing(t.running, t.dispatched_at, turns.get(&t.id))
+}
+
+/// Whether a task's agent is at work this moment: its session is live and in the middle of a
+/// turn. Claude keeps a session open after it answers, idle until the node closes it, so `running`
+/// (a live session) alone says an agent is busy that finished its turn minutes ago.
+fn working(t: &TaskRow, turns: &Turns) -> bool {
+    matches!(doing(t, turns), Doing::Working(_))
+}
+
+/// Where the turn of each of these tasks with a live session stands (see `stuck::turns`): enough
+/// to say which are at work.
+async fn live_turns(o: &Orchestrator, rows: &[TaskRow]) -> Result<Turns> {
+    let live: Vec<String> = rows
+        .iter()
+        .filter(|t| t.running)
+        .map(|t| t.id.clone())
+        .collect();
+    crate::stuck::turns(o, &live).await
+}
+
+/// The same for every task in progress, live or not, which is what a card needs to say how long
+/// its agent has been idle since its last answer, before and after its session closes, and what
+/// the inferred review waits since (`external::of_tasks`).
+async fn open_turns(o: &Orchestrator, rows: &[TaskRow]) -> Result<Turns> {
+    let open: Vec<String> = rows
+        .iter()
+        .filter(|t| t.running || t.status == crate::model::status::RUNNING)
+        .map(|t| t.id.clone())
+        .collect();
+    crate::stuck::turns(o, &open).await
+}
+
+/// Tasks as `task_json` shows them, each with whether its agent is at work (`working`).
+async fn tasks_json(o: &Orchestrator, rows: &[TaskRow]) -> Result<Vec<Value>> {
+    Ok(tasks_json_with(rows, &live_turns(o, rows).await?))
+}
+
+/// The same, from turns already read (they must cover every live one of `rows`).
+fn tasks_json_with(rows: &[TaskRow], turns: &Turns) -> Vec<Value> {
+    rows.iter()
+        .map(|t| {
+            let mut v = task_json(t);
+            v["working"] = json!(working(t, turns));
+            v
+        })
+        .collect()
+}
+
 fn node_json(n: &NodeRow) -> Value {
     // Deliberately not `auth_secret`: it never leaves the vault side of the process. The UI
     // only needs to know whether one is set.
@@ -275,6 +329,20 @@ async fn overview(State(o): State<O>, h: HeaderMap) -> Api {
     )
     .fetch_all(&o.db)
     .await?;
+    // How many agents are at work in each, which is not how many sessions are open: Claude keeps a
+    // session open, idle, for a while after it answers.
+    let live: Vec<TaskRow> = sqlx::query_as(
+        "select * from tasks where running and id <> all($1) and kind is distinct from 'estimate'",
+    )
+    .bind(crate::model::BUILTIN_TASKS)
+    .fetch_all(&o.db)
+    .await?;
+    let turns = live_turns(&o, &live).await?;
+    let working_in = |slug: &str| {
+        live.iter()
+            .filter(|t| t.project == slug && working(t, &turns))
+            .count()
+    };
     let (todos, sessions_today): (i64, i64) = sqlx::query_as(
         "select (select count(*) from todos where status = 'open'),
                 (select count(*) from runs where started_at > now() - interval '24 hours')",
@@ -283,11 +351,13 @@ async fn overview(State(o): State<O>, h: HeaderMap) -> Api {
     .await?;
     Ok(Json(json!({
         "items": items.iter().map(item_json).collect::<Vec<_>>(),
-        "tasks": tasks.iter().map(task_json).collect::<Vec<_>>(),
+        // Every live one of them is in `live`, whose turns are read already.
+        "tasks": tasks_json_with(&tasks, &turns),
         "nodes": nodes.iter().map(node_json).collect::<Vec<_>>(),
         // With each project's colour: the web UI marks everything of a project with it.
         "projects": per_project.iter().map(|(slug, name, color, open, running, total)| json!({
             "slug": slug, "name": name, "open": open, "running": running, "total": total,
+            "working": working_in(slug),
             "color": crate::admin::project_color(slug, color.as_deref()),
         })).collect::<Vec<_>>(),
         "todos_open": todos,
@@ -381,12 +451,17 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
     let attachments = crate::attachments::of_tasks(&o, &ids).await?;
     // The ticket each works on, with its estimate and what the work has taken so far.
     let tickets = crate::estimates::TaskTickets::load(&o, &ids).await?;
+    // Whether each agent is at work, or idle since its last answer; read once, so the card's
+    // column and its review below agree.
+    let turns = open_turns(&o, &rows).await?;
     // Whom each waits on outside the fleet, for the External approval column.
-    let mut waits = crate::external::of_tasks(&o, &ids).await?;
+    let mut waits = crate::external::of_tasks(&o, &ids, &turns).await?;
     let cards: Vec<Value> = rows
         .iter()
         .map(|t| {
             let mut v = task_json(t);
+            let doing = doing(t, &turns);
+            v["working"] = json!(matches!(doing, Doing::Working(_)));
             v["links"] = json!(
                 links
                     .iter()
@@ -421,12 +496,14 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
             v["ticket"] = tickets.json(&t.id);
             v["external"] = waits.remove(&t.id).unwrap_or(Value::Null);
             v["brief"] = json!(crate::chat::clip(&t.brief, 240));
-            // When the state on the card began, so it can count up: a run's own start while it
-            // runs, and otherwise the last thing that happened to it.
-            v["since"] = json!(if t.running {
-                t.dispatched_at.unwrap_or(t.updated_at)
-            } else {
-                t.updated_at
+            // When the state on the card began, so it can count up: the turn its agent is
+            // working through, the last answer of an agent in progress that is idle (whether its
+            // session is still open or has closed, so the count does not start again when it
+            // closes), and otherwise the last thing that happened to the task.
+            v["since"] = json!(match doing {
+                Doing::Working(at) => at.unwrap_or(t.updated_at),
+                Doing::Idle(Some(at)) if t.status == crate::model::status::RUNNING => at,
+                Doing::Idle(_) => t.updated_at,
             });
             v["needs_you"] = match open
                 .iter()
@@ -494,10 +571,12 @@ async fn tasks(State(o): State<O>, h: HeaderMap, Query(q): Query<TaskQuery>) -> 
     .bind(&ids)
     .fetch_all(&o.db)
     .await?;
+    let turns = live_turns(&o, &rows).await?;
     let tasks: Vec<Value> = rows
         .iter()
         .map(|t| {
             let mut v = task_json(t);
+            v["working"] = json!(working(t, &turns));
             let n = counts
                 .iter()
                 .find(|(id, _)| *id == t.id)
@@ -603,6 +682,8 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
             .fetch_all(&o.db)
             .await?;
     let mut v = task_json(&t);
+    let turns = open_turns(&o, std::slice::from_ref(&t)).await?;
+    v["working"] = json!(working(&t, &turns));
     v["brief"] = json!(t.brief);
     v["model"] = json!(t.model);
     v["effort"] = json!(t.effort);
@@ -638,7 +719,7 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
     v["ticket"] = crate::estimates::TaskTickets::load(&o, std::slice::from_ref(&t.id))
         .await?
         .json(&t.id);
-    v["external"] = crate::external::of_tasks(&o, std::slice::from_ref(&t.id))
+    v["external"] = crate::external::of_tasks(&o, std::slice::from_ref(&t.id), &turns)
         .await?
         .remove(&t.id)
         .unwrap_or(Value::Null);
@@ -696,6 +777,10 @@ async fn task_act(
             )
             .await?;
             let mut task = task_json(&e.task);
+            task["working"] = json!(working(
+                &e.task,
+                &live_turns(&o, std::slice::from_ref(&e.task)).await?
+            ));
             task["brief"] = json!(e.task.brief);
             task["model"] = json!(e.task.model);
             task["effort"] = json!(e.task.effort);
@@ -1392,8 +1477,8 @@ async fn project(State(o): State<O>, h: HeaderMap, Path(slug): Path<String>) -> 
         })).collect::<Vec<_>>(),
         // The nodes it is assigned to (cloned there on demand), and how it stands on each.
         "assigned": crate::node_projects::project_json(&o, &slug).await?,
-        "tasks": tasks.iter().map(task_json).collect::<Vec<_>>(),
-        "open": open_rows.iter().map(task_json).collect::<Vec<_>>(),
+        "tasks": tasks_json(&o, &tasks).await?,
+        "open": tasks_json(&o, &open_rows).await?,
         "sessions": sessions,
         "open_tasks": open,
     })))

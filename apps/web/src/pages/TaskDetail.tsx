@@ -507,7 +507,7 @@ export default function TaskDetail() {
                   <ArrowLeftIcon /> All tasks
                 </Link>
               }
-              meta={<StatusBadge status={d.task.status} running={d.task.running} />}
+              meta={<StatusBadge status={d.task.status} running={d.task.running} working={d.task.working} />}
               action={
                 BUILTIN.includes(d.task.id) ? (
                   <Link to={`/tasks/${encodeURIComponent(d.task.id)}/session`} className="fx-link">

@@ -102,7 +102,13 @@ export type Task = {
   project: string
   title: string
   status: string
+  /** A session is live: a Claude process is open for it. */
   running: boolean
+  /**
+   * Its agent is at work this moment: a live session in the middle of a turn. Claude keeps a
+   * session open after it answers, idle until the node closes it, so `running` alone is not this.
+   */
+  working?: boolean
   agent: string | null
   node: string | null
   session: string | null
@@ -267,7 +273,8 @@ export type Overview = {
   tasks: Task[]
   nodes: Node[]
   /** `color` is one of the project palette's names (`--fx-hue-<color>`). */
-  projects: { slug: string; name: string; open: number; running: number; total: number; color: string }[]
+  /** `running`: tasks with a session open; `working`: those whose agent is at work right now. */
+  projects: { slug: string; name: string; open: number; running: number; working?: number; total: number; color: string }[]
   todos_open: number
   sessions_today: number
   /** This orchestrator's release (`v0.2.17`; `0.1.0-dev` for a hand build). */

@@ -147,7 +147,7 @@ export function ProjectOverview() {
                 </Stack>
               ),
             },
-            { key: 'status', header: 'Status', cell: (t) => <StatusBadge status={t.status} running={t.running} /> },
+            { key: 'status', header: 'Status', cell: (t) => <StatusBadge status={t.status} running={t.running} working={t.working} /> },
             { key: 'agent', header: 'Agent', secondary: true, cell: (t) => <Text size="1">{t.agent ?? '—'}</Text> },
             { key: 'touched', header: 'Touched', align: 'end', cell: (t) => <When at={t.updated_at} /> },
           ]}

@@ -34,19 +34,25 @@ import { FINISHED } from './TaskDetail'
  */
 
 /**
+ * Whether its agent is at work this moment: a live session in the middle of a turn. Claude keeps a
+ * session open for a while after it answers, and that session is idle, not working.
+ */
+const working = (t: BoardTask) => t.running && t.working !== false
+
+/**
  * A task whose agent is asleep until a wakeup it armed: open work nobody is spending anything on,
  * such as an agent following its merge request between checks. Its status stays `running` (the
  * task is not finished), so without this it would sit under Running looking abandoned.
  */
-const asleep = (t: BoardTask) => t.status === 'running' && !t.running && t.wakeup !== null
+const asleep = (t: BoardTask) => t.status === 'running' && !working(t) && t.wakeup !== null
 
 /**
  * A task out of the fleet's hands and the owner's, waiting on someone else: a teammate's review, a
- * business analyst, a reply. Not while a session is live (an agent is working on it), and not
- * while it is queued or planning, which say more about where it is.
+ * business analyst, a reply. Not while its agent is at work on it, and not while it is queued or
+ * planning, which say more about where it is.
  */
 const outside = (t: BoardTask) =>
-  t.external != null && !t.running && (t.status === 'running' || t.status === 'waiting')
+  t.external != null && !working(t) && (t.status === 'running' || t.status === 'waiting')
 
 /** A column, and which tasks fall into it. A task lands in the first one that takes it. */
 const COLUMNS: {
@@ -75,7 +81,7 @@ const COLUMNS: {
     tone: 'success',
     always: true,
     empty: 'No agent is working.',
-    // A live session always counts as running, whatever its task waits on between sessions.
+    // An agent at work always counts as running, whatever its task waits on between turns.
     takes: (t) => t.status === 'running' && !asleep(t) && !outside(t),
   },
   {
@@ -318,7 +324,7 @@ function CardState({ task: t }: { task: BoardTask }) {
   if (t.status === 'failed') return <><BoardDot tone="danger" />Failed · <When at={t.since} /></>
   if (t.status === 'stopped') return <><BoardDot />Stopped · <When at={t.since} /></>
   if (t.status === 'done') return <><BoardDot tone="success" />Done · <When at={t.since} /></>
-  if (t.running) return <><BoardDot tone="success" spin /><Elapsed since={t.since} /></>
+  if (working(t)) return <><BoardDot tone="success" spin /><Elapsed since={t.since} /></>
   // Waiting on someone outside the fleet: who, in a word anyone on the team reads at a glance,
   // and for how long. The note (whom, what for) is on hover and on the task's page.
   if (outside(t) && t.external) {
@@ -408,7 +414,7 @@ function BoardList({ tasks }: { tasks: BoardTask[] }) {
             ) : outside(t) && t.external ? (
               <ExternalBadge external={t.external} />
             ) : (
-              <StatusBadge status={t.status} running={t.running} />
+              <StatusBadge status={t.status} running={t.running} working={t.working} />
             ),
         },
         { key: 'agent', header: 'Agent', secondary: true, cell: (t) => <Text size="1">{t.agent ?? '—'}</Text> },

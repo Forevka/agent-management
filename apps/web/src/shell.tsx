@@ -196,7 +196,8 @@ export function Shell() {
           items: tasks.map((t) => {
             const label = take(`${t.key} ${t.title}`, `${TASK}${t.id}`)
             if (t.id === taskId) activeTask = label
-            return { label, icon: t.running ? Loading03Icon : Task01Icon }
+            // Spinning only while its agent is at work, not while its session idles after a turn.
+            return { label, icon: t.running && t.working !== false ? Loading03Icon : Task01Icon }
           }),
           empty: 'No open tasks',
         })
@@ -230,7 +231,7 @@ export function Shell() {
           label: `${t.key} · ${t.title}`,
           hint: t.project,
           keywords: `${t.id} ${t.project} ${t.status}`,
-          icon: <Icon icon={t.running ? Loading03Icon : Task01Icon} size={16} />,
+          icon: <Icon icon={t.running && t.working !== false ? Loading03Icon : Task01Icon} size={16} />,
         })),
       },
     ]

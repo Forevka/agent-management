@@ -43,7 +43,7 @@ export function TaskPeek({ id, onKey }: { id: string; /** Its F-key once known, 
               <Stack gap="2">
                 <Row gap="2">
                   <Badge>{t.key || t.id}</Badge>
-                  <StatusBadge status={t.status === 'done' && t.archived_at ? 'archived' : t.status} running={t.running} />
+                  <StatusBadge status={t.status === 'done' && t.archived_at ? 'archived' : t.status} running={t.running} working={t.working} />
                 </Row>
                 <Text size="3" weight="medium" breakAll>
                   {t.title || t.id}

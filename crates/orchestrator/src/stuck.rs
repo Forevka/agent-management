@@ -3,8 +3,9 @@
 //! process wedged on something it cannot see), and it holds its node slot and its agent while it
 //! is.
 //!
-//! Housekeeping looks at every running task. When a turn is in progress (something was sent in
-//! after the last `result` came out) and nothing has come for `FLEET_RUN_SILENT_WARN_MINUTES`, the
+//! Housekeeping looks at every running task. When a turn is in progress (something was sent in, or
+//! Claude went to work, after the last `result` came out; see `turn`) and nothing has come for
+//! `FLEET_RUN_SILENT_WARN_MINUTES`, the
 //! owner is told once in the task's topic (and the session page shows it); after
 //! `FLEET_RUN_SILENT_STOP_MINUTES` the run is stopped, exactly as the owner's Stop would, and a
 //! message resumes the task later.
@@ -22,7 +23,7 @@
 //! half an hour of nothing is not a long build. A run that keeps writing (the same failing
 //! command again and again) is not caught here.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -45,20 +46,208 @@ fn ends_turn(kind: &str, data: &str) -> bool {
         && serde_json::from_str::<serde_json::Value>(data).is_ok_and(|v| v["type"] == "result")
 }
 
-/// Whether a turn is in progress, from a task's latest lines in and out, newest first: something
-/// was sent in after the last `result`. Other lines after a `result` (Claude's usage report, a
-/// background notice) do not reopen a turn; only a message in does.
-fn mid_turn<'a>(newest_first: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
-    for (kind, data) in newest_first {
+/// The type a line out of a session names first, from its first few characters. Every line Claude
+/// writes starts with its type (`{"type":"assistant",…`) except a `result`, whose type comes after
+/// its figures; that one is told by `ends_turn`.
+fn head_type(head: &str) -> Option<&str> {
+    let rest = head
+        .strip_prefix('{')?
+        .trim_start()
+        .strip_prefix("\"type\"")?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    rest.split_once('"').map(|(t, _)| t)
+}
+
+/// What one line in or out of a session says about its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    /// A message sent in.
+    In,
+    /// Claude at work: what it says and does (`assistant`), and what its tools answer (`user`).
+    Work,
+    /// The `result` that ends a turn.
+    Result,
+    /// About the session rather than a turn: usage reports, hooks, background tasks' notices.
+    Other,
+}
+
+impl Line {
+    /// `head` is the line's first characters; `data` the whole of it when it may be a `result`
+    /// (else empty).
+    fn of(kind: &str, head: &str, data: &str) -> Line {
         if kind == "in" {
-            return true;
-        }
-        if ends_turn(kind, data) {
-            return false;
+            Line::In
+        } else if ends_turn(kind, data) {
+            Line::Result
+        } else if matches!(head_type(head), Some("assistant" | "user")) {
+            Line::Work
+        } else {
+            Line::Other
         }
     }
-    // Nothing either way in the window: a long turn, or a run that has not said a word yet.
-    true
+}
+
+/// Where a session's turn stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turn<T> {
+    /// Something happened after the last `result` (a message in, or Claude at work): a turn is in
+    /// progress. With when it began, when that is known.
+    Open(Option<T>),
+    /// The last turn ended, at its `result`, and nothing has happened since: the session is idle.
+    Ended(T),
+}
+
+/// Where a turn stands, from a task's latest lines, newest first.
+///
+/// A message in opens a turn, and so does Claude at work: a message that arrives while the agent
+/// works is queued and taken as a turn of its own after the current one's `result` (see
+/// `working`), so the line that says the next turn has begun is Claude's, not the message's. Lines
+/// about the session (Claude's usage report, a hook, a background task's notice) neither open a
+/// turn nor end one.
+fn turn<T>(newest_first: impl IntoIterator<Item = (Line, T)>) -> Turn<T> {
+    // The oldest sign of work since the last `result`: when the turn in progress began.
+    let mut began = None;
+    for (line, at) in newest_first {
+        match line {
+            Line::Result => {
+                return match began {
+                    Some(began) => Turn::Open(Some(began)),
+                    None => Turn::Ended(at),
+                };
+            }
+            Line::In | Line::Work => began = Some(at),
+            Line::Other => {}
+        }
+    }
+    // No `result` in the window: a long turn, which began before the lines seen here, or a run
+    // that has not answered yet.
+    Turn::Open(None)
+}
+
+/// Whether a turn is in progress, from a task's latest lines in and out, newest first.
+#[cfg(test)]
+fn mid_turn<'a>(newest_first: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    matches!(
+        turn(
+            newest_first
+                .into_iter()
+                .map(|(k, d)| (Line::of(k, d, d), ()))
+        ),
+        Turn::Open(_)
+    )
+}
+
+/// Where the turn of each of these tasks' sessions stands, from their latest lines in and out; a
+/// task with no lines at all is in its first turn. Claude keeps a session open after it answers,
+/// idle until the node closes it, so a live session is not by itself an agent at work.
+///
+/// One query for all of them, which brings only each line's first characters (its type) and the
+/// whole of a line only when it may be a `result`: the rest is mostly tool output, which can be
+/// long. A line that starts by naming another type is not read past its start at all (Postgres
+/// decompresses only the start for `left`): only a `result` names its type later, and one that
+/// names it first is still read. A turn longer than the lines looked at is dated from its last
+/// message in, one more lookup for those only.
+pub(crate) async fn turns(
+    o: &Orchestrator,
+    ids: &[String],
+) -> Result<HashMap<String, Turn<DateTime<Utc>>>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String, DateTime<Utc>, String, String)> = sqlx::query_as(
+        "select e.task_id, e.kind, e.at,
+                case when e.kind = 'out' then left(e.data, 32) else '' end,
+                case when e.kind = 'out'
+                           and (left(e.data, 9) <> '{\"type\":\"'
+                                or left(e.data, 16) = '{\"type\":\"result\"')
+                           and e.data like '%\"result\"%'
+                     then e.data else '' end
+         from unnest($1::text[]) as t(id)
+         cross join lateral (
+             select task_id, id, kind, at, data from task_events
+             where task_id = t.id and kind in ('in', 'out')
+             order by id desc limit $2
+         ) e
+         order by e.task_id, e.id desc",
+    )
+    .bind(ids)
+    .bind(LOOK_BACK)
+    .fetch_all(&o.db)
+    .await?;
+    let mut out: HashMap<String, Turn<DateTime<Utc>>> = ids
+        .iter()
+        .map(|id| {
+            let lines = rows
+                .iter()
+                .filter(|r| r.0 == *id)
+                .map(|(_, kind, at, head, data)| (Line::of(kind, head, data), *at));
+            (id.clone(), turn(lines))
+        })
+        .collect();
+    // A turn longer than the window: its last message in is when it began, near enough (the
+    // owner's message it works on, or its run's first). Only the message's time is read, not
+    // the tool output in between.
+    let long: Vec<String> = out
+        .iter()
+        .filter(|(_, t)| matches!(t, Turn::Open(None)))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !long.is_empty() {
+        let began: Vec<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "select t.id, (select at from task_events
+                           where task_id = t.id and kind = 'in' order by id desc limit 1)
+             from unnest($1::text[]) as t(id)",
+        )
+        .bind(&long)
+        .fetch_all(&o.db)
+        .await?;
+        for (id, at) in began {
+            if let Some(at) = at {
+                out.insert(id, Turn::Open(Some(at)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What a task's agent is doing, as every view says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Doing {
+    /// At work: its session is live and in the middle of a turn, since then (when known).
+    Working(Option<DateTime<Utc>>),
+    /// Not at work, since its last answer (when known), whether its session has closed or Claude
+    /// keeps it open after the answer.
+    Idle(Option<DateTime<Utc>>),
+}
+
+/// What a task's agent is doing, from whether its session is live (`running`), when its run began
+/// (`dispatched`), and its turn (from `turns`; `None` when not looked up, which counts a live
+/// session as at work, as before turns were told apart).
+pub(crate) fn doing(
+    running: bool,
+    dispatched: Option<DateTime<Utc>>,
+    turn: Option<&Turn<DateTime<Utc>>>,
+) -> Doing {
+    if !running {
+        return Doing::Idle(match turn {
+            Some(Turn::Ended(at)) => Some(*at),
+            _ => None,
+        });
+    }
+    match turn {
+        // An answer older than the run is the previous run's: this one was started with a message
+        // and has not recorded it yet (it is recorded once the spawn is built).
+        Some(Turn::Ended(at)) if dispatched.is_none_or(|d| *at >= d) => Doing::Idle(Some(*at)),
+        // A message older than the run belongs to an earlier run that ended before answering.
+        Some(Turn::Open(Some(began))) => Doing::Working(Some(match dispatched {
+            Some(d) => (*began).max(d),
+            None => *began,
+        })),
+        _ => Doing::Working(dispatched),
+    }
 }
 
 /// Called from housekeeping.
@@ -93,16 +282,9 @@ pub async fn check(o: &Arc<Orchestrator>) -> Result<()> {
         if !(due_warn || due_stop) {
             continue;
         }
-        let lines: Vec<(String, String)> = sqlx::query_as(
-            "select kind, data from task_events where task_id = $1 and kind in ('in', 'out')
-             order by id desc limit $2",
-        )
-        .bind(&task_id)
-        .bind(LOOK_BACK)
-        .fetch_all(&o.db)
-        .await?;
         // Between turns: idle, not stuck.
-        if !mid_turn(lines.iter().map(|(k, d)| (k.as_str(), d.as_str()))) {
+        let turn = turns(o, std::slice::from_ref(&task_id)).await?;
+        if matches!(turn.get(&task_id), Some(Turn::Ended(_))) {
             continue;
         }
         let done = if due_stop {
@@ -254,5 +436,96 @@ mod tests {
         assert!(mid_turn([("out", tool), ("out", tool), ("in", "go")]));
         // Nothing yet at all.
         assert!(mid_turn([]));
+    }
+
+    #[test]
+    fn a_line_says_its_type_first_unless_it_is_a_result() {
+        assert_eq!(
+            head_type(r#"{"type":"assistant","message":{"mo"#),
+            Some("assistant")
+        );
+        assert_eq!(head_type(r#"{"type": "user", "message""#), Some("user"));
+        // The real CLI's `result` starts with its figures.
+        assert_eq!(head_type(r#"{"duration_api_ms":2968787,"st"#), None);
+        assert_eq!(head_type("plain text"), None);
+        let real_result = r#"{"duration_api_ms":1,"stop_reason":"end_turn","type":"result"}"#;
+        assert_eq!(Line::of("out", real_result, real_result), Line::Result);
+        // Only a line that may be a result brings its whole text; the others are their head.
+        assert_eq!(Line::of("out", r#"{"type":"user","mess"#, ""), Line::Work);
+        assert_eq!(
+            Line::of("out", r#"{"type":"system","subtype":"task_"#, ""),
+            Line::Other
+        );
+        assert_eq!(
+            Line::of("out", r#"{"type":"rate_limit_event","ra"#, ""),
+            Line::Other
+        );
+        assert_eq!(Line::of("in", "", ""), Line::In);
+    }
+
+    #[test]
+    fn a_turn_begins_at_its_first_sign_of_work_and_ends_at_its_result() {
+        use Line::{In, Other, Result, Work};
+        // Idle since its answer, whatever Claude reported about the session after it.
+        assert_eq!(
+            turn([(Other, 5), (Result, 4), (Work, 3), (Work, 2), (In, 1)]),
+            Turn::Ended(4)
+        );
+        // Written to again while it worked: Claude takes the message as a turn of its own after
+        // the first one's answer, so that turn is under way although its message came before.
+        assert_eq!(
+            turn([
+                (Work, 7),
+                (Work, 6),
+                (Result, 5),
+                (Work, 4),
+                (In, 3),
+                (Work, 2),
+                (In, 1)
+            ]),
+            Turn::Open(Some(6))
+        );
+        // Two messages taken in one turn: one turn, from the first.
+        assert_eq!(
+            turn([(Work, 6), (In, 5), (Work, 4), (In, 3), (Result, 2)]),
+            Turn::Open(Some(3))
+        );
+        // No answer in sight: when the turn began is not known from these lines.
+        assert_eq!(turn([(Work, 2), (In, 1)]), Turn::Open(None));
+    }
+
+    #[test]
+    fn an_agent_is_at_work_only_mid_turn_in_a_live_session() {
+        let t = |m: i64| DateTime::<Utc>::from_timestamp(m * 60, 0).unwrap();
+        // A closed session is idle, since its last answer when that is known.
+        assert_eq!(
+            doing(false, Some(t(1)), Some(&Turn::Ended(t(5)))),
+            Doing::Idle(Some(t(5)))
+        );
+        assert_eq!(
+            doing(false, None, Some(&Turn::Open(None))),
+            Doing::Idle(None)
+        );
+        // A live session that answered is idle too.
+        assert_eq!(
+            doing(true, Some(t(1)), Some(&Turn::Ended(t(5)))),
+            Doing::Idle(Some(t(5)))
+        );
+        // A new run whose message is not recorded yet: the answer is the last run's.
+        assert_eq!(
+            doing(true, Some(t(9)), Some(&Turn::Ended(t(5)))),
+            Doing::Working(Some(t(9)))
+        );
+        // At work since its turn began, never before its run did.
+        assert_eq!(
+            doing(true, Some(t(1)), Some(&Turn::Open(Some(t(7))))),
+            Doing::Working(Some(t(7)))
+        );
+        assert_eq!(
+            doing(true, Some(t(9)), Some(&Turn::Open(Some(t(7))))),
+            Doing::Working(Some(t(9)))
+        );
+        // Not looked up: a live session counts as at work.
+        assert_eq!(doing(true, Some(t(1)), None), Doing::Working(Some(t(1))));
     }
 }

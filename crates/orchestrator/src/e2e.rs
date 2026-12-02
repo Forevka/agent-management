@@ -3203,7 +3203,7 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
 /// orchestrator of any, the owner from the web; a task with a merge request out and no agent on
 /// it is on review without anyone saying so, until someone says otherwise; and a wait lapses
 /// when its task finishes, so a task resumed later starts with none.
-async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
+async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     // Tasks of demo's worker, so its calls are about its own: one open between sessions, as
     // between two checks of a merge request, one idle with nothing said, one finished.
     let worker = o.task("demo-BS-1").await.unwrap().unwrap();
@@ -3387,11 +3387,145 @@ async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .execute(db)
         .await
         .unwrap();
-    assert_eq!(board().await.1["external"], Value::Null);
-    sqlx::query("update tasks set running = false where id = 'demo-IDLE'")
+    let (_, idle) = board().await;
+    assert_eq!(idle["external"], Value::Null);
+    assert_eq!(
+        idle["working"], true,
+        "a run that has said nothing yet is at work: {idle}"
+    );
+    // A live session that has answered is not an agent at work: Claude keeps it open, idle, until
+    // the node closes it. The board says so, from when it answered, and the review it is
+    // following shows again; Telegram's /tasks agrees.
+    o.record("demo-IDLE", "in", "Check the merge request")
+        .await
+        .unwrap();
+    o.record(
+        "demo-IDLE",
+        "out",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Still on review."}]}}"#,
+    )
+    .await
+    .unwrap();
+    // The real CLI's `result` names its type after its figures (seen in production), unlike every
+    // other line it writes.
+    o.record(
+        "demo-IDLE",
+        "out",
+        r#"{"stop_reason":"end_turn","type":"result","result":"Still on review."}"#,
+    )
+    .await
+    .unwrap();
+    o.record(
+        "demo-IDLE",
+        "out",
+        r#"{"type":"rate_limit_event","rate_limit_info":{}}"#,
+    )
+    .await
+    .unwrap();
+    let at = |id: i64| async move {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "select at from task_events where id = $1",
+        )
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let line = |like: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(
+            "select max(id) from task_events where task_id = 'demo-IDLE' and data like $1",
+        )
+        .bind(like)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let time = |v: &Value| {
+        v.as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+    };
+    let answered = at(line("%end_turn%").await).await;
+    let (_, idle) = board().await;
+    assert_eq!(
+        (&idle["running"], &idle["working"]),
+        (&json!(true), &json!(false)),
+        "{idle}"
+    );
+    assert_eq!(
+        time(&idle["since"]),
+        answered,
+        "idle since it answered: {idle}"
+    );
+    assert_eq!(idle["external"]["inferred"], true, "{idle}");
+    assert_eq!(time(&idle["external"]["since"]), answered, "{idle}");
+    assert_eq!(api_get(o, uri).await["task"]["working"], false);
+    owner_command(o, 9301, "/tasks").await.unwrap();
+    let (_, listed, _) = last_sent(chat, "demo-IDLE</b>").expect("/tasks answers");
+    assert!(
+        listed.contains("<b>demo-IDLE</b> [idle] Idle"),
+        "an idle session is not shown working: {listed}"
+    );
+    // Written to again: at work, from that message, and no longer waiting on anyone.
+    o.record("demo-IDLE", "in", "Look again").await.unwrap();
+    let asked = at(line("Look again").await).await;
+    let (_, idle) = board().await;
+    assert_eq!(idle["working"], true, "{idle}");
+    assert_eq!(
+        time(&idle["since"]),
+        asked,
+        "at work since the message: {idle}"
+    );
+    assert_eq!(idle["external"], Value::Null, "{idle}");
+    assert_eq!(api_get(o, uri).await["task"]["working"], true);
+    // Written to once more while it works: Claude answers the first message and takes the second
+    // as a turn of its own, so it is at work again from that turn's first line, although no
+    // message came after the answer.
+    o.record("demo-IDLE", "in", "And the pipeline")
+        .await
+        .unwrap();
+    o.record(
+        "demo-IDLE",
+        "out",
+        r#"{"stop_reason":"end_turn","type":"result","result":"Looked again."}"#,
+    )
+    .await
+    .unwrap();
+    o.record(
+        "demo-IDLE",
+        "out",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Checking the pipeline."}]}}"#,
+    )
+    .await
+    .unwrap();
+    let resumed = at(line("%Checking the pipeline%").await).await;
+    let (_, idle) = board().await;
+    assert_eq!(idle["working"], true, "the queued turn is work: {idle}");
+    assert_eq!(time(&idle["since"]), resumed, "{idle}");
+    assert_eq!(idle["external"], Value::Null, "{idle}");
+    o.record(
+        "demo-IDLE",
+        "out",
+        r#"{"stop_reason":"end_turn","type":"result","result":"All green."}"#,
+    )
+    .await
+    .unwrap();
+    let last = at(line("%All green%").await).await;
+    assert_eq!(time(&board().await.1["since"]), last);
+    // Its session closes: idle since the same answer, so the count does not start again.
+    sqlx::query("update tasks set running = false, updated_at = now() where id = 'demo-IDLE'")
         .execute(db)
         .await
         .unwrap();
+    let (_, idle) = board().await;
+    assert_eq!(
+        (&idle["running"], &idle["working"]),
+        (&json!(false), &json!(false)),
+        "{idle}"
+    );
+    assert_eq!(time(&idle["since"]), last, "{idle}");
+    assert_eq!(time(&idle["external"]["since"]), last, "{idle}");
     // Not one of the fleet's own sessions.
     let (status, _) = api_post_status(
         o,
@@ -14514,7 +14648,7 @@ async fn lifecycle() {
     //        owner, started window by window, and moved along in Jira.
     Box::pin(roadmap_flow(&o, &db)).await;
     //        And what a task waits on outside the fleet: the board's External approval column.
-    Box::pin(external_flow(&o, &db)).await;
+    Box::pin(external_flow(&o, &db, &chat)).await;
     //        What an agent may read of the feeds and other tasks, and where it may propose a
     //        reply: its project's, and what the orchestrator shared with its task.
     Box::pin(task_feeds_flow(&o, &db, &chat)).await;

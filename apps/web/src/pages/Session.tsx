@@ -193,7 +193,7 @@ function SessionView({ id }: { id: string }) {
                 }
                 meta={
                   <Row gap="2">
-                    <StatusBadge status={t.status} running={t.running} />
+                    <StatusBadge status={t.status} running={t.running} working={t.working} />
                     <LiveBadge state={link} />
                     {t.node && (
                       <Text size="1" tone="muted">
