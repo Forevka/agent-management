@@ -5,6 +5,7 @@ import type { IconSvgElement } from '@hugeicons/react'
 import {
   AiBrain01Icon,
   BeachIcon,
+  Book02Icon,
   Calendar03Icon,
   Ticket01Icon,
   PlugSocketIcon,
@@ -75,6 +76,7 @@ const SETTINGS: Page[] = [
   { label: 'Integrations', path: '/integrations', icon: PlugSocketIcon },
   { label: 'Kit', path: '/kit', icon: PackageIcon, match: ['/kit/:id'] },
   { label: 'Secrets', path: '/secrets', icon: Key01Icon, match: ['/secrets/:id'] },
+  { label: 'Rules', path: '/rules', icon: Book02Icon },
   { label: 'Habits', path: '/habits', icon: RepeatIcon },
 ]
 

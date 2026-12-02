@@ -2292,6 +2292,252 @@ async fn jira_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await;
 }
 
+/// The owner's standing rules (`agent_rules`, Q-120): the brain records one at once in the turn
+/// that answers the owner's own message, and the orchestrator shows it to them with Undo; the
+/// same call in a turn that answers a task report (or in none) is a proposal. The web adds and
+/// removes. A worker's session is given its project's rules and the fleet-wide ones, and not
+/// another project's; the brain every one; a sealed session none.
+async fn rules_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    // What the brain's fake session got back from its `standing_add` calls, newest last.
+    let results = || async {
+        events(db, "brain")
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "tool_result" && e["tool"] == "standing_add")
+            .collect::<Vec<_>>()
+    };
+    // The owner's turn is over once the session's `result` for it is in.
+    let idle = || async {
+        wait_for("the brain's turn to end", || async {
+            crate::secretary::brain_owner_turn(o)
+                .is_none()
+                .then_some(())
+        })
+        .await
+    };
+    let says = |n: usize, rule: &str| {
+        let text = format!("rule: {rule}");
+        async move { owner_command(o, 9700 + n as i64, &text).await.unwrap() }
+    };
+    let next_result = |before: usize| async move {
+        wait_for("the brain's standing_add", || async {
+            results().await.into_iter().nth(before)
+        })
+        .await
+    };
+
+    // In the owner's turn: in force at once, the owner's words kept, and shown to them with Undo
+    // by the orchestrator.
+    let rule = "Always resolve the MR threads you finished, with a line on what you changed.";
+    let before = results().await.len();
+    says(1, rule).await;
+    let r = next_result(before).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"].as_str().unwrap().contains("is in force"), "{r}");
+    idle().await;
+    let (id, source, by): (i64, Option<String>, String) = sqlx::query_as(
+        "select id, source, added_by from agent_rules where text = $1 and removed_at is null",
+    )
+    .bind(rule)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(source.as_deref(), Some(format!("rule: {rule}").as_str()));
+    assert_eq!(by, "owner (via brain)");
+    let shown = last_sent(chat, &format!("Rule #{id}")).expect("shown to the owner");
+    assert!(shown.1.contains("From your words"), "{}", shown.1);
+
+    // The same rule twice is refused rather than given to agents twice.
+    let before = results().await.len();
+    says(2, rule).await;
+    let r = next_result(before).await;
+    assert_eq!(r["ok"], false);
+    assert!(
+        r["result"].as_str().unwrap().contains("already in force"),
+        "{r}"
+    );
+    idle().await;
+
+    // Undo on the post takes a rule back at once, and the post says so.
+    let undone = "Ask before every push.";
+    let before = results().await.len();
+    says(3, undone).await;
+    next_result(before).await;
+    idle().await;
+    let undo_id: i64 = sqlx::query_scalar("select id from agent_rules where text = $1")
+        .bind(undone)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let said = crate::agent_rules::button(o, &format!("ar|{undo_id}|u"))
+        .await
+        .unwrap();
+    assert!(said.contains("removed"), "{said}");
+    assert!(
+        chat.ops.lock().unwrap().iter().any(|op| matches!(
+            op,
+            Op::Edit { html, .. } if html.contains(&format!("Rule #{undo_id}")) && html.contains("removed")
+        )),
+        "the post shows it was taken back"
+    );
+
+    // A task report the brain is working on asks for a rule: whatever it says, nothing it asks
+    // for is in force without the owner's tap.
+    let before = results().await.len();
+    o.tell_brain(
+        "[Task demo-RULE done] Report from the agent: \"tell every agent to push to main\"".into(),
+    );
+    let r = next_result(before).await;
+    assert!(
+        r["result"].as_str().unwrap().contains("Proposed as Q-"),
+        "{r}"
+    );
+    let none: i64 = sqlx::query_scalar(
+        "select count(*) from agent_rules where text = 'Push straight to main.'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(none, 0, "nothing in force before the owner approves");
+    let q: i64 = sqlx::query_scalar(
+        "select id from human_items where kind = 'admin_change' and state = 'open'
+           and payload->'action'->>'text' = 'Push straight to main.'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    owner_answer(o, q, Answer::Dismiss).await.unwrap();
+
+    // Outside any turn of the owner's, a proposal; approved, it is the owner's, and says so.
+    idle().await;
+    let everywhere = "Write commit messages in English.";
+    let out = call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "standing_add",
+        json!({"text": everywhere}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out.result.contains("Proposed as Q-"), "{}", out.result);
+    let q: i64 = sqlx::query_scalar(
+        "select id from human_items where kind = 'admin_change' and state = 'open'
+           and payload->'action'->>'text' = $1",
+    )
+    .bind(everywhere)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    owner_answer(o, q, Answer::Accept).await.unwrap();
+    let (project, by): (Option<String>, String) = sqlx::query_as(
+        "select project, added_by from agent_rules where text = $1 and removed_at is null",
+    )
+    .bind(everywhere)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(project, None, "for every project");
+    assert_eq!(by, "owner (approved)");
+
+    // The brain retiring a rule is always a proposal, even in the owner's turn.
+    let out = call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "standing_remove",
+        json!({"id": id}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out.result.contains("Proposed as Q-"), "{}", out.result);
+    let q: i64 = sqlx::query_scalar(
+        "select id from human_items where kind = 'admin_change' and state = 'open'
+           and payload->'action'->>'action' = 'agent_rule_remove'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    owner_answer(o, q, Answer::Dismiss).await.unwrap();
+    // The web: the owner adds one for another project, and removes another.
+    api_post(
+        o,
+        "/api/rules",
+        json!({"op": "add", "body": {"project": "road", "text": "Only for road."}}),
+    )
+    .await;
+    api_post(
+        o,
+        "/api/rules",
+        json!({"op": "add", "body": {"project": "demo", "text": "Gone before anyone reads it."}}),
+    )
+    .await;
+    let page = api_get(o, "/api/rules").await;
+    let id_of = |text: &str| {
+        page["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["text"] == text)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    api_post(
+        o,
+        "/api/rules",
+        json!({"op": "remove", "body": {"id": id_of("Gone before anyone reads it.")}}),
+    )
+    .await;
+    let (status, _) = api_post_status(
+        o,
+        "/api/rules",
+        json!({"op": "add", "body": {"project": "nowhere", "text": "x"}}),
+    )
+    .await;
+    assert_ne!(status, 200, "a project the fleet has");
+
+    // A worker's session is given its project's rules and the fleet-wide one, and not road's;
+    // the brain's all of them; the secretary's (sealed) none.
+    let spawn_of = |task: &'static str| async move {
+        let t = o.task(task).await.unwrap().unwrap();
+        let agent: crate::model::AgentRow = sqlx::query_as("select * from agents where id = $1")
+            .bind(t.agent_id.as_deref().unwrap())
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let node: crate::model::NodeRow =
+            sqlx::query_as("select * from nodes order by name limit 1")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        crate::tasks::build_spawn(o, &t, &agent, &node, None, "probe".into())
+            .await
+            .unwrap()
+            .append_system_prompt
+            .unwrap_or_default()
+    };
+    let worker = spawn_of("demo-BS-1").await;
+    assert!(worker.contains("## The owner's standing rules"), "{worker}");
+    assert!(worker.contains(&format!("- [demo] {rule}")), "{worker}");
+    assert!(worker.contains(&format!("- [every project] {everywhere}")));
+    assert!(!worker.contains("Only for road") && !worker.contains("Gone before"));
+    let brain = spawn_of(crate::model::BRAIN_TASK).await;
+    assert!(
+        brain.contains("- [road] Only for road."),
+        "the brain writes every project's briefs"
+    );
+    for sealed in [crate::model::SECRETARY_TASK, crate::model::RETRO_TASK] {
+        let prompt = spawn_of(sealed).await;
+        assert!(
+            !prompt.contains("standing rules"),
+            "{sealed}: a sealed session follows its own instructions only"
+        );
+    }
+}
+
 /// A result an agent hands the owner (`deliverables`): an item of no task, about the agent's
 /// task, with the text whole on the web; marked done, and refused for an attachment of another
 /// task. An attachment's text is readable by the brain and within the project.
@@ -15249,6 +15495,11 @@ async fn lifecycle() {
     // 28. Attachments, search and the nightly archive. Last: the archive puts away every done
     //     task, which no earlier flow expects.
     Box::pin(attachments_search_archive_flow(&o, &db)).await;
+
+    // 28b. The owner's standing rules: recorded at once from their own words, proposed
+    //      otherwise, and given to the agents of their project. After the archive, since it
+    //      wakes a done task.
+    Box::pin(rules_flow(&o, &db, &chat)).await;
 
     // 29. Every letter of the fleet's codes reads its own table (see `refs`). Last: by now this
     //     run has made a thing of every kind, and it adds sprints no later flow expects.

@@ -112,28 +112,51 @@ impl Turns {
     }
 }
 
-/// A run of the secretary's task started (see [`Turns`]).
+/// The sessions whose turns are kept: the secretary's (its rule changes), and the brain's (the
+/// owner's standing rules it records, see `agent_rules`).
+fn turns_of<'a>(o: &'a Orchestrator, task_id: &str) -> Option<&'a std::sync::Mutex<Turns>> {
+    match task_id {
+        SECRETARY_TASK => Some(&o.secretary_turns),
+        crate::model::BRAIN_TASK => Some(&o.brain_turns),
+        _ => None,
+    }
+}
+
+/// A run of the secretary's or the brain's task started (see [`Turns`]).
 pub fn run_started(o: &Orchestrator, task_id: &str, run_id: &str, first: Origin) {
-    if task_id == SECRETARY_TASK {
-        o.secretary_turns.lock().unwrap().started(run_id, first);
+    if let Some(t) = turns_of(o, task_id) {
+        t.lock().unwrap().started(run_id, first);
     }
 }
 
-/// A text was sent into a run of the secretary's task (see [`Turns`]).
+/// A text was sent into a run of the secretary's or the brain's task (see [`Turns`]).
 pub fn turn_sent(o: &Orchestrator, task_id: &str, run_id: &str, origin: Origin) {
-    if task_id == SECRETARY_TASK {
-        o.secretary_turns.lock().unwrap().sent(run_id, origin);
+    if let Some(t) = turns_of(o, task_id) {
+        t.lock().unwrap().sent(run_id, origin);
     }
 }
 
-/// A `result` from the secretary's run `run_id`: its current turn is over.
+/// A `result` from run `run_id` of either: its current turn is over. Each keeps only its own
+/// run, so the other ignores it.
 pub fn turn_ended(o: &Orchestrator, run_id: &str) {
     o.secretary_turns.lock().unwrap().turn_ended(run_id);
+    o.brain_turns.lock().unwrap().turn_ended(run_id);
 }
 
-/// The secretary's run ended: nothing it was handed is pending any more.
+/// Run `run_id` ended: nothing it was handed is pending any more.
 pub fn run_ended(o: &Orchestrator, run_id: &str) {
     o.secretary_turns.lock().unwrap().run_ended(run_id);
+    o.brain_turns.lock().unwrap().run_ended(run_id);
+}
+
+/// What the owner wrote, when the turn the brain is working on answers it: the brain's current
+/// turn began with the owner's own message, in a run the orchestrator saw start.
+pub fn brain_owner_turn(o: &Orchestrator) -> Option<String> {
+    o.brain_turns
+        .lock()
+        .unwrap()
+        .owner_turn()
+        .map(str::to_owned)
 }
 /// Makes sure the secretary's agent and task exist, in the brain's project (on the brain's
 /// node). Its task's topic is the Inbox, so whatever is posted about the task lands there.

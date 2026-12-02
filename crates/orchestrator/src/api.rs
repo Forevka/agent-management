@@ -65,6 +65,7 @@ pub fn router() -> Router<O> {
         .route("/api/agents", get(agents).post(agents_act))
         .route("/api/inbox", get(inbox).post(inbox_act))
         .route("/api/habits", get(habits).post(habits_act))
+        .route("/api/rules", get(rules).post(rules_act))
         .route("/api/retro", get(retro).post(retro_act))
         .route("/api/roadmap", get(roadmap).post(roadmap_act))
         .route("/api/roadmap/ticket", get(roadmap_ticket))
@@ -2042,6 +2043,52 @@ async fn habits_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api
     };
     let note = crate::habits::button(&o, &format!("hb|{id}|{action}")).await?;
     Ok(Json(json!({"done": note})))
+}
+
+// ---------------------------------------------------------------- standing rules
+
+/// The owner's standing rules for agents (`agent_rules`): those in force, the recently removed,
+/// and the projects one can be for.
+async fn rules(State(o): State<O>, h: HeaderMap) -> Api {
+    guard!(o, h);
+    let rules = crate::agent_rules::all(&o).await?;
+    let projects: Vec<String> = sqlx::query_scalar("select slug from projects order by slug")
+        .fetch_all(&o.db)
+        .await?;
+    Ok(Json(json!({
+        "rules": rules.iter().map(crate::agent_rules::json).collect::<Vec<_>>(),
+        "projects": projects,
+        "max_text": crate::agent_rules::MAX_TEXT,
+    })))
+}
+
+/// The owner adds or removes a rule: at once, audited, as theirs.
+async fn rules_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
+    guard!(o, h, write);
+    match a.op.as_str() {
+        "add" => {
+            let r = crate::agent_rules::add(
+                &o,
+                a.body["project"].as_str(),
+                a.body["text"].as_str().context("text is required")?,
+                None,
+                "owner",
+            )
+            .await?;
+            Ok(Json(
+                json!({"done": [format!("rule #{} is in force", r.id)]}),
+            ))
+        }
+        "remove" => {
+            let id = a.body["id"].as_i64().context("id is required")?;
+            crate::agent_rules::remove(&o, id, "owner").await?;
+            Ok(Json(json!({"done": [format!("rule #{id} removed")]})))
+        }
+        other => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("unknown operation {other:?}"),
+        )),
+    }
 }
 
 // ---------------------------------------------------------------- integrations

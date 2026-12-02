@@ -238,6 +238,18 @@ pub enum AdminAction {
     },
     /// The owner is back: away ends and the catch-up is posted.
     AwayClear {},
+    /// A standing rule for agents (see `agent_rules`), for one project or (unset) every project.
+    /// The brain records one at once when the owner has just said it; this is the proposal for
+    /// the rest.
+    AgentRuleAdd {
+        #[serde(default)]
+        project: Option<String>,
+        text: String,
+    },
+    /// Retiring a standing rule.
+    AgentRuleRemove {
+        rule: i64,
+    },
 }
 
 /// An agent setting as given (None: unchanged; empty: back to the default), checked.
@@ -1087,6 +1099,29 @@ pub async fn execute(o: &Arc<Orchestrator>, actor: Actor, action: &AdminAction) 
             crate::away::set(o, actor.audit_name(), until).await
         }
         A::AwayClear {} => crate::away::clear(o, actor.audit_name()).await,
+        A::AgentRuleAdd { project, text } => {
+            // A proposal runs as the brain, but this one the owner approved on its card: said so,
+            // apart from a rule the brain recorded from the owner's words.
+            let by = match actor {
+                Actor::Owner => "owner",
+                Actor::Brain => "owner (approved)",
+            };
+            let r = crate::agent_rules::add(o, project.as_deref(), text, None, by).await?;
+            Ok(format!(
+                "rule #{} in force for {}",
+                r.id,
+                r.project.as_deref().unwrap_or("every project")
+            ))
+        }
+        A::AgentRuleRemove { rule } => {
+            // As for adding: what the owner approved on a card is the owner's.
+            let by = match actor {
+                Actor::Owner => "owner",
+                Actor::Brain => "owner (approved)",
+            };
+            crate::agent_rules::remove(o, *rule, by).await?;
+            Ok(format!("rule #{rule} removed"))
+        }
     }
 }
 
@@ -2580,6 +2615,28 @@ pub async fn prepare(o: &Orchestrator, action: AdminAction) -> Result<(AdminActi
                     .into(),
             )
         }
+        A::AgentRuleAdd { project, text } => {
+            let text = crate::agent_rules::check_text(&text)?;
+            let project = crate::agent_rules::check_project(o, project.as_deref()).await?;
+            let summary = format!(
+                "Add a standing rule for {}: {}. Every agent session there is given it in its instructions from now on; the Rules page removes it.",
+                project
+                    .as_deref()
+                    .map(|p| format!("project {p}"))
+                    .unwrap_or_else(|| "every project".into()),
+                q(&text)
+            );
+            (A::AgentRuleAdd { project, text }, summary)
+        }
+        A::AgentRuleRemove { rule } => {
+            let r = crate::agent_rules::get(o, rule).await?;
+            let summary = format!(
+                "Remove standing rule #{rule} ({}): {}.",
+                r.project.as_deref().unwrap_or("every project"),
+                q(&r.text)
+            );
+            (A::AgentRuleRemove { rule }, summary)
+        }
     })
 }
 
@@ -2792,6 +2849,17 @@ async fn snapshot(o: &Orchestrator, action: &AdminAction) -> Result<Value> {
         A::AwaySet { .. } => json!(o.away.get().map(|a| (a.since, a.until))),
         // Clearing does not depend on the end.
         A::AwayClear {} => json!(o.away.get().map(|a| a.since)),
+        // Adding checks for itself (cap, duplicates) when it runs; removing is approved against
+        // the rule still being in force.
+        A::AgentRuleAdd { .. } => Value::Null,
+        A::AgentRuleRemove { rule } => {
+            let row: Option<Option<chrono::DateTime<chrono::Utc>>> =
+                sqlx::query_scalar("select removed_at from agent_rules where id = $1")
+                    .bind(rule)
+                    .fetch_optional(&o.db)
+                    .await?;
+            json!(row)
+        }
     })
 }
 

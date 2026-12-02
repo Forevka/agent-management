@@ -610,6 +610,25 @@ export type Retro = {
   runs: { id: number; day: string; verdict: string | null; proposals: number }[]
 }
 
+/// One of the owner's standing rules for agents (`agent_rules`): for a project, or (null) every
+/// project. `source` is the owner's own words when the orchestrator recorded it from them.
+export type Rule = {
+  id: number
+  project: string | null
+  text: string
+  source: string | null
+  added_by: string
+  created_at: string
+  removed_at: string | null
+  removed_by: string | null
+}
+
+export type Rules = {
+  rules: Rule[]
+  projects: string[]
+  max_text: number
+}
+
 /// A habit: something the owner kept doing that the fleet now does for them. `what` is the
 /// server's own one-line rendering of it, so the page and Telegram say the same thing.
 export type Habits = {

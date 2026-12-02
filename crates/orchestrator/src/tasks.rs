@@ -1294,6 +1294,20 @@ pub(crate) async fn build_spawn(
     } else {
         prompts::agent_system_prompt(agent, task, &names, o.memory.is_some())
     };
+    // The owner's standing rules (`agent_rules`): every agent's session gets its project's and
+    // the fleet-wide ones, the brain's every one (it writes the briefs). Not the sealed sessions,
+    // which follow their own instructions only. Read at every start and resume, so a session
+    // closed while idle comes back with the rules as they are now.
+    let system = if is_secretary || is_retro || is_planner {
+        system
+    } else {
+        let scope = if is_brain {
+            crate::agent_rules::Scope::All
+        } else {
+            crate::agent_rules::Scope::Project(&task.project)
+        };
+        system + crate::agent_rules::instructions(o, scope).await?.as_str()
+    };
     let plan_first = plan_first(task, resume.as_deref());
     // What this run took: follow-ups that waited for it, then the new message, in order.
     let texts: Vec<String> =

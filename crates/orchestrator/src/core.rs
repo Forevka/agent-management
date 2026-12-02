@@ -50,6 +50,9 @@ pub struct Orchestrator {
     loud_posts: std::sync::Mutex<HashMap<String, tokio::time::Instant>>,
     /// What the secretary's current run is answering, turn by turn (see `secretary::Turns`).
     pub secretary_turns: std::sync::Mutex<crate::secretary::Turns>,
+    /// The brain's turns, kept the same way: a standing rule it records is the owner's only in
+    /// a turn that answers the owner (see `agent_rules`).
+    pub brain_turns: std::sync::Mutex<crate::secretary::Turns>,
     /// The fleet's own sessions that are stuck: when each is tried next, and the wait after that
     /// (see `tasks::retry_stuck_builtins`).
     pub builtin_retry: std::sync::Mutex<HashMap<String, crate::tasks::RetryState>>,
@@ -107,6 +110,7 @@ impl Orchestrator {
             working: crate::working::Working::new(chat_for_working),
             loud_posts: Default::default(),
             secretary_turns: Default::default(),
+            brain_turns: Default::default(),
             builtin_retry: Default::default(),
             builtin_runs: Default::default(),
             kit_captures: Default::default(),
@@ -563,7 +567,9 @@ impl Orchestrator {
                         self.post_task(task, &esc(&crate::chat::clip(&text, 1500)), Notify::Sound)
                             .await;
                     }
-                    if task_id == crate::model::SECRETARY_TASK {
+                    if task_id == crate::model::SECRETARY_TASK
+                        || task_id == crate::model::BRAIN_TASK
+                    {
                         crate::secretary::turn_ended(self, &run_id);
                     }
                 }

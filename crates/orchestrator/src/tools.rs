@@ -995,6 +995,70 @@ pub async fn handle(
         )
         .await?),
         "admin_propose" => ok(admin::propose(o, &args).await?),
+        // The owner's standing rules for agents (`agent_rules`): reading them is free; adding and
+        // retiring are below.
+        "standing_list" => {
+            let rules = crate::agent_rules::active(o, crate::agent_rules::Scope::All).await?;
+            ok(if rules.is_empty() {
+                "No standing rules are in force.".to_owned()
+            } else {
+                rules
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "#{} [{}] {}",
+                            r.id,
+                            r.project.as_deref().unwrap_or("every project"),
+                            r.text
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        // Recorded at once only in a turn that answers the owner's own message (the brain's turn
+        // bookkeeping, never what the brain says), and then shown to the owner by the
+        // orchestrator with Undo; otherwise a proposal. Retiring one is always a proposal: a rule
+        // like "never force-push" taken away by text the brain read is the worse mistake, and the
+        // owner retires one themselves at once (Undo, the web).
+        "standing_add" => match crate::secretary::brain_owner_turn(o) {
+            Some(words) => {
+                let r = crate::agent_rules::add(
+                    o,
+                    args["project"].as_str(),
+                    args["text"].as_str().context("text required")?,
+                    Some(&words),
+                    "owner (via brain)",
+                )
+                .await?;
+                if let Err(e) = crate::agent_rules::announce(o, &r).await {
+                    // Not shown, not kept: a rule the owner cannot see and undo is not theirs. It
+                    // was never in force meanwhile (`active` waits for the post), so a failed
+                    // removal leaves it inert, not live.
+                    if let Err(e) = crate::agent_rules::remove(o, r.id, "orchestrator").await {
+                        tracing::warn!("withdrawing rule #{} whose post failed: {e:#}", r.id);
+                    }
+                    bail!("the rule could not be shown to the owner, so it was not kept: {e:#}");
+                }
+                ok(format!(
+                    "Rule #{} is in force for {}, from the owner's message: every agent session there is given it from its next start. The owner was shown it with an Undo button; the Rules page lists it.",
+                    r.id,
+                    r.project.as_deref().unwrap_or("every project"),
+                ))
+            }
+            None => ok(admin::propose(
+                o,
+                &json!({"action": "agent_rule_add", "note": args["note"],
+                        "params": {"project": args["project"], "text": args["text"]}}),
+            )
+            .await?),
+        },
+        "standing_remove" => ok(admin::propose(
+            o,
+            &json!({"action": "agent_rule_remove", "note": args["note"],
+                    "params": {"rule": args["id"]}}),
+        )
+        .await?),
         // The roadmap (see `roadmap`): reading it and estimating are the brain's; approving what
         // starts is the owner's alone, so there is no tool for it.
         "roadmap" => ok(crate::roadmap::describe(o).await?),

@@ -9,6 +9,7 @@
 #![allow(clippy::type_complexity)]
 
 pub mod admin;
+pub mod agent_rules;
 pub mod api;
 pub mod archive;
 pub mod attachments;

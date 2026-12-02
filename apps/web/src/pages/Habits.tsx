@@ -160,9 +160,10 @@ export default function Habits() {
                 the task’s topic has a button that stops the task and pauses the habit.
               </Text>
               <Text as="p" size="2" tone="muted">
-                A standing duty you state yourself (“every day review two fresh MRs”, “always keep
-                the Jira status current”) is offered as a habit straight away, with your words, a
-                schedule and its project, instead of being kept in the orchestrator’s memory. Each
+                Recurring work you state yourself (“every day review two fresh MRs”) is offered as a
+                habit straight away, with your words, a schedule and its project, instead of being
+                kept in the orchestrator’s memory. How agents should always work (“always resolve
+                the MR threads you finished”) is not a habit but a rule, on the Rules page. Each
                 habit keeps a log: when it was last checked, when it last acted, what it stood aside
                 from and why, and the orchestrator’s report of what it did with each request and
                 what it passed over. So “did something go wrong?” is answered here.

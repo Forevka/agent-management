@@ -226,6 +226,11 @@ pub enum AgentCmd {
         #[arg(long)]
         project: Option<String>,
     },
+    /// The owner's standing rules: how agents work, all the time, for one project or every
+    /// project. Every agent session is given them. A habit is for something done on a schedule;
+    /// this is for how the work is done.
+    #[command(subcommand)]
+    Standing(StandingCmd),
     /// Create a task and start an agent on it.
     CreateTask(CreateTaskArgs),
     /// Send follow-up instructions to a task's agent (resumes its session if needed).
@@ -781,6 +786,31 @@ pub enum EstimateCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum StandingCmd {
+    /// Record a rule. In force at once when you record it while answering the owner's own
+    /// message (they are shown it with Undo); otherwise it is proposed to them for approval.
+    Add {
+        /// The rule, as agents will read it ("-" reads it from stdin).
+        #[arg(long)]
+        text: String,
+        /// The project it is for (every project when omitted).
+        #[arg(long)]
+        project: Option<String>,
+        /// Why, when it becomes a proposal; shown to the owner.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Propose retiring a rule (#3); the owner retires one at once themselves.
+    Remove {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// The rules in force.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum WakeCmd {
     /// Ask to be woken: --in 30m, --at <time>, --every 30m, or --when "<condition in words>".
     Set {
@@ -1120,6 +1150,23 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
                    "params": {"project": project, "issue": issue, "summary": summary,
                               "description": description.map(stdin_if_dash).transpose()?}}),
         ),
+        AgentCmd::Standing(StandingCmd::Add {
+            text,
+            project,
+            note,
+        }) => (
+            "standing_add",
+            json!({"text": stdin_if_dash(text)?, "project": project, "note": note}),
+        ),
+        AgentCmd::Standing(StandingCmd::Remove { id, note }) => {
+            let n = id
+                .trim()
+                .trim_start_matches('#')
+                .parse::<i64>()
+                .with_context(|| format!("{id:?} is not a rule (#3)"))?;
+            ("standing_remove", json!({"id": n, "note": note}))
+        }
+        AgentCmd::Standing(StandingCmd::List) => ("standing_list", json!({})),
         AgentCmd::Wake(WakeCmd::List) => ("wake_list", json!({})),
         AgentCmd::Wake(WakeCmd::Cancel { id }) => ("wake_cancel", json!({"id": id})),
         AgentCmd::Wake(WakeCmd::Arm { id, script }) => (

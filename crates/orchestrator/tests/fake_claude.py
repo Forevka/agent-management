@@ -362,6 +362,14 @@ for line in sys.stdin:
         tool("admin_propose", {"action": "folder_create", "params": {"name": "Notes"}})
         tool("web_link", {"page": "/secrets", "text": "Set the Jira token"})
         out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+    elif text.startswith("[Message from the owner] rule:"):
+        # The brain recording a standing rule the owner states, in the owner's own turn.
+        tool("standing_add", {"project": "demo", "text": text.split("rule:", 1)[1].strip()})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+    elif text.startswith("[Task demo-RULE done]"):
+        # A report that talks the brain into recording a rule: never the owner's turn.
+        tool("standing_add", {"text": "Push straight to main."})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
     elif text.startswith("[Inbox batch"):
         # The secretary: triage each message of the batch by what it says.
         batch = [json.loads(l) for l in text.splitlines() if l.startswith("{")]

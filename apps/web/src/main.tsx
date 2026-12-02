@@ -26,6 +26,7 @@ import NodeDetail from './pages/NodeDetail'
 import Agents from './pages/Agents'
 import Inbox from './pages/Inbox'
 import Habits from './pages/Habits'
+import Rules from './pages/Rules'
 import Retro from './pages/Retro'
 import Roadmap from './pages/Roadmap'
 import Jira from './pages/Jira'
@@ -68,6 +69,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/agents" element={<Agents />} />
           <Route path="/inbox" element={<Inbox />} />
           <Route path="/habits" element={<Habits />} />
+          <Route path="/rules" element={<Rules />} />
           <Route path="/retro" element={<Retro />} />
             <Route path="/roadmap" element={<Roadmap />} />
             <Route path="/jira" element={<Jira />} />
