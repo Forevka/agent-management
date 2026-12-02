@@ -315,19 +315,17 @@ pub async fn handle(
                 );
             }
             let target_task: TaskRow = sqlx::query_as(
-                "select * from tasks where agent_id = $1 order by (status in ('running','planning','waiting')) desc, updated_at desc limit 1",
+                // An open task before one that is over, whatever came last: a message goes where
+                // the agent still works.
+                "select * from tasks where agent_id = $1
+                  order by (status not in ('done', 'stopped', 'failed')) desc,
+                           (status in ('running','planning','waiting')) desc, updated_at desc
+                  limit 1",
             )
             .bind(&target.id)
             .fetch_optional(&o.db)
             .await?
             .with_context(|| format!("{} has no task to receive messages in", target.name))?;
-            sqlx::query("insert into messages (task_id, from_agent, to_agent, text) values ($1, $2, $3, $4)")
-                .bind(&task.id)
-                .bind(&agent.id)
-                .bind(&target.id)
-                .bind(text)
-                .execute(&o.db)
-                .await?;
             // How to answer, in the command the agent actually runs. The orchestrator is not
             // answered that way (see above): its messages said "Reply with ask_agent to
             // Orchestrator", and seven tasks spent turns on 2026-12-01 trying to, and failing.
@@ -344,8 +342,48 @@ pub async fn handle(
                     agent.name, agent.role, task.id, agent.name
                 )
             };
+            // A message never wakes a task that is over: stopping one is the owner's decision,
+            // and a rule passed by message once resumed a stopped task on someone else's ticket
+            // (P-12, 2026-12-01). It is kept on that task's page instead; only the owner, or the
+            // orchestrator's `send-to-task`, starts it again.
+            // Over is over, even while its last turn still runs (`complete` ends the session
+            // after that turn): a message then would come back undelivered and resume it.
+            if tasks::is_finished(&target_task) {
+                o.note(
+                    &target_task,
+                    "note",
+                    &esc(&format!(
+                        "Held, not delivered (the task is {}): {}",
+                        target_task.status,
+                        crate::chat::clip(&framed, 1500)
+                    )),
+                )
+                .await;
+                return ok(format!(
+                    "Not delivered: {}'s latest task, {}, is {}, and a message does not start it \
+                     again. It is kept on that task's page.{}",
+                    target.name,
+                    target_task.key(),
+                    target_task.status,
+                    if is_brain {
+                        format!(
+                            " To have it carry on, `fleet agent send-to-task {} \"...\"` resumes it.",
+                            target_task.key()
+                        )
+                    } else {
+                        " If it matters now, ask the human.".to_owned()
+                    }
+                ));
+            }
             // Agents talking to each other is the fleet's own chatter: it is kept (`messages`,
             // and each session's transcript), never put in front of the owner.
+            sqlx::query("insert into messages (task_id, from_agent, to_agent, text) values ($1, $2, $3, $4)")
+                .bind(&task.id)
+                .bind(&agent.id)
+                .bind(&target.id)
+                .bind(text)
+                .execute(&o.db)
+                .await?;
             tasks::deliver(o, &target_task, framed).await?;
             ok(format!("Delivered to {}.", target.name))
         }

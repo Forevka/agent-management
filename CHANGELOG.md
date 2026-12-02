@@ -7,6 +7,19 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **A stuck secretary is started afresh on its own.** When three batches handed to it bring no
+  decision, todo or reply draft for half an hour, its session is replaced, it is given your notes
+  again (they lived only in the old session; its rules are kept anyway), and the messages of the
+  last two days it dropped are handed to it again. You are told in the Inbox, with a sound, at most
+  once every six hours. The secretary had been stuck this way since 2026-11-27 (P-11): this
+  release revives it.
+- **A message from one agent to another no longer wakes a task that is over** (P-12). When the
+  agent's latest task is done, stopped or failed, the message is kept on that task's page, not
+  delivered, and the sender is told; only you, or the orchestrator's `send-to-task`, start it
+  again.
+
+## v0.2.41 — 2026-12-02
+
 - **Telegram is three places now: General, each project's “needs you”, and the 📋 Inbox.** Tasks
   have no topics any more: a task's work is on its page.
   - What an agent posts (`fleet agent post`), and the fleet's own notes about a task (started,

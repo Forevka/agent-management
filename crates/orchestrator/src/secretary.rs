@@ -367,14 +367,18 @@ pub(crate) async fn post_about(
 pub async fn note_from_brain(o: &Arc<Orchestrator>, text: &str) -> Result<()> {
     let text = clip(text.trim(), 2000);
     ensure!(!text.is_empty(), "the note is empty");
-    deliver(
-        o,
-        Origin::Note,
-        format!("[Note from the orchestrator, relaying the owner] {text}"),
-    )
-    .await?;
+    // Kept on its own (`owner_note`), so a fresh session can be given exactly the owner's notes
+    // again (see [`liveness`]): the transcript joins texts a run took at once.
+    o.record(SECRETARY_TASK, OWNER_NOTE, &text).await?;
+    deliver(o, Origin::Note, format!("{NOTE_PREFIX} {text}")).await?;
     Ok(())
 }
+
+/// How a note the brain relays begins.
+const NOTE_PREFIX: &str = "[Note from the orchestrator, relaying the owner]";
+
+/// The `task_events` kind a relayed note is kept as, word for word.
+const OWNER_NOTE: &str = "owner_note";
 
 /// id, source, conversation id, conversation name, kind, message id, thread, author, text,
 /// subject, ts, mentions the owner, the conversation's attention setting (when known), the
@@ -668,6 +672,12 @@ pub async fn run(o: Arc<Orchestrator>) {
         }
         // The fleet's own sessions that are stuck with texts waiting (see the function).
         tasks::retry_stuck_builtins(&o).await;
+        // Every five minutes: whether what it is handed still leads to decisions.
+        if n.is_multiple_of(60)
+            && let Err(e) = liveness(&o).await
+        {
+            tracing::warn!("checking that the secretary is alive failed: {e:#}");
+        }
         if digest
             && n.is_multiple_of(12)
             && let Err(e) = digest_if_due(&o).await
@@ -678,6 +688,175 @@ pub async fn run(o: Arc<Orchestrator>) {
     }
 }
 
+/// How many batches may go without anything coming of them (no decision, todo or reply draft since
+/// they were handed over), and how old the oldest of them must be, before the secretary is taken
+/// for stuck: a long first turn still decides as it goes.
+const STUCK_BATCHES: i64 = 3;
+const STUCK_MINUTES: i64 = 30;
+/// A fresh session at most this often, so one that cannot work either (its node, its model) is
+/// not restarted over and over: the owner hears of each restart.
+const RESTART_EVERY_HOURS: i64 = 6;
+const RESTARTED_KEY: &str = "secretary_restarted_at";
+/// How far back what it dropped is handed again: older messages are past acting on, and the
+/// capture check has told the owner about the ones from people.
+const REPLAY_HOURS: i64 = 48;
+/// The owner's notes given again to a fresh session: the newest, up to this many characters.
+const NOTES_MAX_CHARS: usize = 8000;
+
+/// Whether the secretary is alive: what it is handed must lead to decisions. Batches that brought
+/// none mean a stuck session, not a quiet day (on 2026-11-27 one decided its tools were denied and
+/// declined every batch for days, while the fleet looked healthy). It is started afresh, given
+/// the owner's notes again (they lived only in the old session; its rules are in the database and
+/// go with every batch), and handed again what it dropped, and the owner is told, with a sound:
+/// the secretary is the fleet's only intake.
+pub(crate) async fn liveness(o: &Arc<Orchestrator>) -> Result<()> {
+    // Its node away or out of usage: batches pile up for a reason that is not the session, and
+    // a fresh one would not do better.
+    let Some(task) = o.task(SECRETARY_TASK).await? else {
+        return Ok(());
+    };
+    if let Some(node) = &task.node_id {
+        let row: Option<crate::model::NodeRow> =
+            sqlx::query_as("select * from nodes where id = $1")
+                .bind(node)
+                .fetch_optional(&o.db)
+                .await?;
+        let connected = node.parse().is_ok_and(|p| o.server.is_connected(p));
+        if !connected || row.as_ref().is_some_and(crate::usage::held) {
+            return Ok(());
+        }
+    }
+    let restarted = o
+        .kv_get(RESTARTED_KEY)
+        .await?
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<DateTime<Utc>>().ok()));
+    if restarted.is_some_and(|t| Utc::now() - t < chrono::Duration::hours(RESTART_EVERY_HOURS)) {
+        return Ok(());
+    }
+    // Only batches since its last sign of work, or since its last fresh start (the owner's
+    // /secretary_reset counts too): those before it went to a session that is gone.
+    let (unanswered, oldest, last): (i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
+        sqlx::query_as(
+            "with last as (
+               select greatest(
+                 (select max(at) from secretary_triage),
+                 (select max(created_at) from todos),
+                 (select max(created_at) from human_items where kind = 'reply'),
+                 $1::timestamptz) as at)
+             select count(*), min(b.at), (select at from last)
+               from secretary_batches b
+              where b.messages > 0 and b.at > coalesce((select at from last), '-infinity')",
+        )
+        .bind(restarted)
+        .fetch_one(&o.db)
+        .await?;
+    if unanswered < STUCK_BATCHES
+        || oldest.is_none_or(|t| Utc::now() - t < chrono::Duration::minutes(STUCK_MINUTES))
+    {
+        return Ok(());
+    }
+    let (replayed, notes) = {
+        // No batch in between: the fresh session gets the notes first, then what it dropped.
+        let lock = o.task_lock("secretary:batch");
+        let _held = lock.lock().await;
+        mark_restarted(o).await?;
+        tasks::reset_builtin(o, SECRETARY_TASK).await?;
+        let replayed = sqlx::query(
+            "update feed_messages set secretary = 'pending'
+              where secretary = 'sent'
+                and created_at > greatest(coalesce($1, '-infinity'), now() - make_interval(hours => $2::int))",
+        )
+        .bind(last)
+        .bind(REPLAY_HOURS as i32)
+        .execute(&o.db)
+        .await?
+        .rows_affected();
+        // Best effort from here: the session is fresh and the messages are pending again
+        // whatever happens, and the owner must hear of it.
+        let notes = match regive_notes(o).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("giving the secretary its notes again failed: {e:#}");
+                0
+            }
+        };
+        (replayed, notes)
+    };
+    o.audit(
+        "orchestrator",
+        "secretary.restart",
+        serde_json::json!({"unanswered_batches": unanswered, "last_decision": last,
+                           "replayed": replayed, "notes": notes}),
+    )
+    .await;
+    let since = last
+        .map(|t| format!("since {}", t.format("%Y-%m-%d %H:%M UTC")))
+        .unwrap_or_else(|| "at all".to_owned());
+    post(
+        o,
+        &format!(
+            "🔁 The secretary had stopped triaging: {unanswered} batches brought no decision \
+             {since}. I started it afresh, gave it your notes again ({notes}), and handed it again \
+             the {replayed} messages of the last {REPLAY_HOURS} hours it dropped. Its rules are kept."
+        ),
+        vec![],
+        Notify::Sound,
+    )
+    .await?;
+    Ok(())
+}
+
+/// A fresh session starts now: [`liveness`] counts only batches after it, and does not start
+/// another for a while. The owner's /secretary_reset says so too.
+pub(crate) async fn mark_restarted(o: &Orchestrator) -> Result<()> {
+    o.kv_set(RESTARTED_KEY, serde_json::json!(Utc::now().to_rfc3339()))
+        .await
+}
+
+/// Gives a fresh session the owner's notes again (the newest that fit, oldest first), framed as
+/// what they are: background already acted on, not requests to act on now. Its rules come with
+/// them, as with every batch, so a note does not become a second rule. Returns how many.
+async fn regive_notes(o: &Arc<Orchestrator>) -> Result<usize> {
+    let notes: Vec<String> = sqlx::query_scalar(
+        "select data from task_events where task_id = $1 and kind = $2 order by id desc limit 50",
+    )
+    .bind(SECRETARY_TASK)
+    .bind(OWNER_NOTE)
+    .fetch_all(&o.db)
+    .await?;
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0;
+    for n in notes {
+        let n = n.trim().to_owned();
+        if n.is_empty() || kept.contains(&n) {
+            continue;
+        }
+        // The newest first: when they no longer fit, older ones are the ones left out.
+        used += n.chars().count();
+        if used > NOTES_MAX_CHARS {
+            break;
+        }
+        kept.push(n);
+    }
+    if kept.is_empty() {
+        return Ok(0);
+    }
+    kept.reverse();
+    deliver(
+        o,
+        Origin::Note,
+        format!(
+            "[Background for this fresh session: the owner's notes, relayed by the orchestrator \
+             before, oldest first. They were acted on already: do not add, change or remove a \
+             rule because of them, and do not answer them. The rules below are the ones in \
+             force.]\n- {}\n\n{}",
+            kept.join("\n- "),
+            rules_text(o).await?
+        ),
+    )
+    .await?;
+    Ok(kept.len())
+}
 /// Whether the digest is on; an error when its settings are wrong.
 async fn check_digest_settings(o: &Orchestrator) -> Result<bool> {
     let cfg = &o.cfg.secretary;

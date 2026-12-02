@@ -7196,6 +7196,39 @@ async fn agent_chatter_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
     .execute(db)
     .await
     .unwrap();
+    // Its only task is done: a message does not start it again (P-12). It is kept on the task's
+    // page, and the sender is told.
+    let r = call_as(
+        o,
+        worker.agent_id.as_deref().unwrap(),
+        &worker.id,
+        "ask_agent",
+        json!({"agent": "Reviewer", "message": "please look at the old review"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(r.result.starts_with("Not delivered"), "{}", r.result);
+    let rev = o.task("demo-REV-1").await.unwrap().unwrap();
+    assert!(
+        rev.status == "done" && !rev.running && rev.run_id.is_none(),
+        "not started again: {} {}",
+        rev.status,
+        rev.running
+    );
+    assert_eq!(
+        task_notes(db, "demo-REV-1", "note")
+            .await
+            .iter()
+            .filter(|n| n.contains("Held, not delivered") && n.contains("old review"))
+            .count(),
+        1
+    );
+    // A task that is still open takes it.
+    sqlx::query("update tasks set status = 'waiting' where id = 'demo-REV-1'")
+        .execute(db)
+        .await
+        .unwrap();
     let r = call_as(
         o,
         worker.agent_id.as_deref().unwrap(),
@@ -11700,6 +11733,146 @@ async fn switchover_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCh
     crate::switchover::run(o).await.unwrap();
     assert_eq!(chat.ops.lock().unwrap().len(), ops_before);
     assert_eq!(told(chat), 1);
+}
+/// A secretary whose batches bring no decision is stuck, not quiet (P-11: on 2026-11-27 one
+/// decided its tools were denied and declined every batch for days): it is started afresh, given
+/// the owner's notes again, handed again what it dropped, and the owner is told; at most once
+/// every few hours.
+async fn secretary_liveness_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    let restarts = || async {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from audit_log where action = 'secretary.restart'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    // Its history pushed back two days, so what follows is all that counts.
+    for q in [
+        "update secretary_triage set at = now() - interval '2 days'",
+        "update todos set created_at = now() - interval '2 days'",
+        "update human_items set created_at = now() - interval '2 days' where kind = 'reply'",
+        "delete from secretary_batches",
+        "insert into secretary_batches (at, messages, urgent)
+         values (now() - interval '3 hours', 4, true), (now() - interval '170 minutes', 2, false),
+                (now() - interval '160 minutes', 3, false)",
+    ] {
+        sqlx::query(q).execute(db).await.unwrap();
+    }
+    // Alive: three old batches, and a decision after them.
+    sqlx::query(
+        "insert into secretary_triage (at, refs, decision, note) values (now() - interval '150 minutes', '{}', 'ignore', 'noise')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    crate::secretary::liveness(o).await.unwrap();
+    assert_eq!(
+        restarts().await,
+        0,
+        "a secretary that decides is left alone"
+    );
+    // Stuck: three batches since, half an hour and more without anything coming of them.
+    sqlx::query(
+        "insert into secretary_batches (at, messages, urgent)
+         values (now() - interval '90 minutes', 4, true), (now() - interval '60 minutes', 2, false),
+                (now() - interval '40 minutes', 3, false)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let message = |id: &'static str, ago: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(&format!(
+            "insert into feed_messages (source, channel_id, msg_id, author, text, ts, secretary, created_at)
+             values ('memchat', 'D-stuck', '{id}', 'Dave', 'are you there?', extract(epoch from now()), 'sent', now() - interval '{ago}')
+             returning id"
+        ))
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let dropped = message("stuck-1", "1 hour").await;
+    let triaged = message("seen-1", "3 hours").await;
+    crate::secretary::note_from_brain(o, "Never ignore messages from Dave.")
+        .await
+        .unwrap();
+    let runs_before: i64 =
+        sqlx::query_scalar("select count(*) from runs where task_id = 'secretary'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let session_before: Option<String> =
+        sqlx::query_scalar("select session_id from tasks where id = 'secretary'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    crate::secretary::liveness(o).await.unwrap();
+    assert_eq!(restarts().await, 1, "a stuck secretary is started afresh");
+    let state = |id: i64| async move {
+        sqlx::query_scalar::<_, String>("select secretary from feed_messages where id = $1")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        state(dropped).await,
+        "pending",
+        "what it dropped is handed again"
+    );
+    assert_eq!(
+        state(triaged).await,
+        "sent",
+        "what it decided on before is not"
+    );
+    assert!(
+        chat.sent()
+            .iter()
+            .any(|(_, _, h, _)| h.contains("The secretary had stopped triaging")),
+        "the owner is told"
+    );
+    // A new run, given the owner's notes as background with the rules in force, in a session of
+    // its own.
+    let first: String = wait_for("a fresh run given the notes again", || async {
+        let runs: i64 = sqlx::query_scalar("select count(*) from runs where task_id = 'secretary'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        if runs <= runs_before {
+            return None;
+        }
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = 'secretary' and kind = 'in'
+               and data like '%Background for this fresh session%' order by id desc limit 1",
+        )
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert!(
+        first.contains("Never ignore messages from Dave.")
+            && first.contains("do not add, change or remove a rule"),
+        "{first}"
+    );
+    let session_now: Option<String> = wait_for("the fresh run's session", || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "select session_id from tasks where id = 'secretary'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+        .map(Some)
+    })
+    .await;
+    assert_ne!(
+        session_now, session_before,
+        "a fresh session, not the old one resumed"
+    );
+    // Still nothing decided: not started afresh again within hours, so a session that cannot
+    // work is not restarted over and over.
+    crate::secretary::liveness(o).await.unwrap();
+    assert_eq!(restarts().await, 1);
 }
 async fn topic_cleanup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     let agent: String = sqlx::query_scalar("select id from agents where name = 'Alice'")
@@ -16454,6 +16627,9 @@ async fn lifecycle() {
     // 29. Every letter of the fleet's codes reads its own table (see `refs`). Last: by now this
     //     run has made a thing of every kind, and it adds sprints no later flow expects.
     Box::pin(refs_flow(&o, &db)).await;
+
+    // Last: it backdates the secretary's history to make it look stuck.
+    Box::pin(secretary_liveness_flow(&o, &db, &chat)).await;
 
     stop_brain().await;
     let _ = std::fs::remove_dir_all(&data_dir);
