@@ -474,12 +474,16 @@ export default function TaskDetail() {
   const state = useApi<Detail>(`/api/tasks/${encodeURIComponent(id)}`, 10_000)
   const events = useApi<Events>(`/api/tasks/${encodeURIComponent(id)}/events?limit=200`)
   // The fleet's own standing sessions are not work with a story: thousands of turns, no stages.
-  const [tab, setTab] = useState<Tab>(BUILTIN.includes(id) ? 'sessions' : 'history')
+  // The tab is the open task's: this page serves every task, and moving to another one opens it
+  // on its own first tab, not on whatever the last one was left on.
+  const first: Tab = BUILTIN.includes(id) ? 'sessions' : 'history'
+  const [picked, setPicked] = useState<{ id: string; tab: Tab }>({ id, tab: first })
+  const tab = picked.id === id ? picked.tab : first
+  const setTab = (t: Tab) => setPicked({ id, tab: t })
   // Read when shown (it asks Jira for the ticket's status changes), and again now and then.
   const history = useApi<TaskHistoryData>(
     tab === 'history' ? `/api/tasks/${encodeURIComponent(id)}/history` : null,
     60_000,
-    { keepPrevious: true },
   )
   const attachPath = `/api/tasks/${encodeURIComponent(id)}/attachments`
   // The edit form is part of the URL (`?edit=1`), so the board can link straight to it.

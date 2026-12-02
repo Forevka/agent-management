@@ -9,12 +9,13 @@
 //!
 //! Only what the owner's own pages already show is said here, in the same words: an item through
 //! `web::item_summary` (secrets redacted, as everywhere it is shown), an answer as the task's
-//! history says it. A code that names nothing comes back as nothing, and the page leaves it text.
+//! history says it. A time goes out as a time, for the page to show in the owner's own. A code
+//! that names nothing comes back as nothing, and the page leaves it text.
 
 use std::collections::HashMap;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
 
 use crate::{
@@ -23,11 +24,17 @@ use crate::{
     model::{HabitRow, HumanItemRow, TaskRow, status},
 };
 
+type At = DateTime<Utc>;
+
 /// How many codes one request may ask about: a page with more says them in batches.
 pub const MAX_CODES: usize = 200;
 
 /// The letters the fleet names things by.
 pub const LETTERS: &str = "FQWAHPTRS";
+
+/// The item kinds whose tool call holds its agent until the owner answers (the web UI's
+/// `HOLDS_THE_AGENT`): an `ask` blocks nobody, its agent keeps working.
+const HOLDS_THE_AGENT: [&str; 3] = ["plan", "question", "permission"];
 
 /// A code read as its letter and number: `Q-87` is `('Q', 87)`. Any case; nothing else around it.
 pub fn parse(code: &str) -> Option<(char, i64)> {
@@ -41,35 +48,37 @@ pub fn parse(code: &str) -> Option<(char, i64)> {
     Some((c, n))
 }
 
-/// A task as a card names it: its id (to open it), its F-key and title.
-fn task_ref(t: &TaskRow) -> Value {
-    json!({"id": t.id, "key": t.key(), "title": t.title})
+/// One card, as the page shows it.
+struct Card<'a> {
+    code: String,
+    kind: &'a str,
+    title: String,
+    /// Where it stands, in words; `at` is the time those words are about (answered, due, fired).
+    state: String,
+    at: Option<At>,
+    /// What its state means, as a colour: `success`, `warning`, `danger`, `info` or `neutral`.
+    tone: &'a str,
+    detail: Option<String>,
+    task: Option<&'a TaskRow>,
+    /// Its own page.
+    href: String,
 }
 
-/// One card. `tone` is what its state means (the page colours it): `success`, `warning`,
-/// `danger`, `info` or `neutral`.
-#[allow(clippy::too_many_arguments)]
-fn card(
-    code: String,
-    kind: &str,
-    title: impl Into<String>,
-    state: impl Into<String>,
-    tone: &str,
-    detail: Option<String>,
-    task: Option<&TaskRow>,
-    href: String,
-) -> (String, Value) {
-    let v = json!({
-        "code": code,
-        "kind": kind,
-        "title": clip(&title.into(), 300),
-        "state": state.into(),
-        "tone": tone,
-        "detail": detail.map(|d| clip(&d, 400)),
-        "task": task.map(task_ref),
-        "href": href,
-    });
-    (code, v)
+impl Card<'_> {
+    fn into_entry(self) -> (String, Value) {
+        let v = json!({
+            "code": self.code,
+            "kind": self.kind,
+            "title": clip(&self.title, 300),
+            "state": self.state,
+            "at": self.at,
+            "tone": self.tone,
+            "detail": self.detail.map(|d| clip(&d, 400)),
+            "task": self.task.map(|t| json!({"id": t.id, "key": t.key(), "title": t.title})),
+            "href": self.href,
+        });
+        (self.code, v)
+    }
 }
 
 /// The cards for these codes, by code (upper case). A code that is not one of the fleet's, or
@@ -84,8 +93,12 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
     }
     let ids = |c: char| wanted.get(&c).cloned().unwrap_or_default();
     let mut out: HashMap<String, Value> = HashMap::new();
+    let mut put = |c: Card| {
+        let (code, v) = c.into_entry();
+        out.insert(code, v);
+    };
 
-    // The tasks named, and the tasks the other things belong to, in one read at the end.
+    // The tasks named, and the tasks the other things belong to, in one read.
     let mut task_ids: Vec<String> = Vec::new();
 
     let items: Vec<HumanItemRow> = if wanted.contains_key(&'Q') {
@@ -96,7 +109,7 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
     } else {
         Vec::new()
     };
-    let item_answered: Vec<(i64, Option<DateTime<Utc>>)> = if items.is_empty() {
+    let item_answered: Vec<(i64, Option<At>)> = if items.is_empty() {
         Vec::new()
     } else {
         sqlx::query_as("select id, answered_at from human_items where id = any($1)")
@@ -118,13 +131,14 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
         String,
         String,
         String,
-        Option<DateTime<Utc>>,
+        Option<At>,
         Option<String>,
         String,
         i32,
+        String,
     )> = if wanted.contains_key(&'W') {
         sqlx::query_as(
-            "select id, task_id, kind, note, fires_at, wish, state, fires
+            "select id, task_id, kind, note, fires_at, wish, state, fires, created_by
                    from wakeups where id = any($1)",
         )
         .bind(ids('W'))
@@ -188,7 +202,11 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
         .filter(|t| t.running)
         .map(|t| t.id.clone())
         .collect();
-    let turns = crate::stuck::turns(o, &live).await?;
+    // Only colour, not worth failing every code of the page over.
+    let turns = crate::stuck::turns(o, &live).await.unwrap_or_else(|e| {
+        tracing::warn!("reading turns for codes failed: {e:#}");
+        HashMap::new()
+    });
     for t in named {
         let working = matches!(
             crate::stuck::doing(t.running, t.dispatched_at, turns.get(&t.id)),
@@ -204,23 +222,27 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             status::STOPPED => ("Stopped", "neutral"),
             other => (other, "neutral"),
         };
-        out.extend([card(
-            t.key(),
-            "task",
-            &t.title,
-            state,
+        put(Card {
+            code: t.key(),
+            kind: "task",
+            title: t.title.clone(),
+            state: state.into(),
+            at: None,
             tone,
-            Some(format!(
+            detail: Some(format!(
                 "{} · {}",
                 t.project,
                 t.agent_id.as_deref().unwrap_or("no agent yet")
             )),
-            None,
-            format!("/tasks/{}", t.id),
-        )]);
+            task: None,
+            href: format!("/tasks/{}", t.id),
+        });
     }
 
-    // Q: what the fleet asked the owner, and the answer.
+    // Q: what the fleet asked the owner, and the answer (a question's as the audit has it, in
+    // the words the owner saw).
+    let audited =
+        crate::history::answer_lines(o, &items.iter().map(|i| i.id).collect::<Vec<_>>()).await?;
     for i in &items {
         let done = item_answered.iter().find(|a| a.0 == i.id).and_then(|a| a.1);
         let kind = match i.kind.as_str() {
@@ -232,84 +254,83 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             "sprint_plan" => "Sprint plan",
             _ => "Waiting on you",
         };
-        let (state, tone, detail) = match i.state.as_str() {
-            "open" if i.blocking => (
+        let (state, at, tone, detail) = match i.state.as_str() {
+            "open" if HOLDS_THE_AGENT.contains(&i.kind.as_str()) => (
                 "Waiting for your answer; its agent is held".to_owned(),
+                None,
                 "warning",
                 None,
             ),
-            "open" => ("Waiting for your answer".to_owned(), "warning", None),
+            "open" => ("Waiting for your answer".to_owned(), None, "warning", None),
             "answered" => {
-                let (_, said, text) = crate::history::answer_line(i);
-                (
-                    match done {
-                        Some(at) => format!("{said}, {}", at.format("%Y-%m-%d %H:%M UTC")),
-                        None => said,
-                    },
-                    "success",
-                    text,
-                )
+                let (_, said, text) =
+                    crate::history::answer_line(i, audited.get(&i.id).map(String::as_str));
+                (said, done, "success", text)
             }
-            other => (format!("Closed ({other})"), "neutral", None),
+            other => (format!("Closed ({other})"), done, "neutral", None),
         };
-        let task = item_task(i).and_then(|id| task_by_id(&id).cloned());
-        out.extend([card(
-            format!("Q-{}", i.id),
-            "item",
-            format!("{kind}: {}", crate::web::item_summary(i)),
+        // `item_summary` names a plan as one already.
+        let summary = crate::web::item_summary(i);
+        let title = if summary.starts_with(&format!("{kind}:")) {
+            summary
+        } else {
+            format!("{kind}: {summary}")
+        };
+        let task = item_task(i).and_then(|id| task_by_id(&id));
+        put(Card {
+            code: format!("Q-{}", i.id),
+            kind: "item",
+            title,
             state,
+            at,
             tone,
             detail,
-            task.as_ref(),
-            format!("/items/{}", i.id),
-        )]);
+            task,
+            href: format!("/items/{}", i.id),
+        });
     }
 
-    // W: a check an agent set itself, in its own words.
-    for (id, task_id, kind, note, fires_at, wish, state, fires) in &wakeups {
-        let (said, tone) = match (state.as_str(), kind.as_str()) {
-            ("armed", "timer") => (
-                match fires_at {
-                    Some(f) => format!("Due {}", f.format("%Y-%m-%d %H:%M UTC")),
-                    None => "Due".to_owned(),
-                },
-                "info",
-            ),
+    // W: a check an agent set itself, in its own words; or the orchestrator's own, to pick a turn
+    // the usage limit cut off back up.
+    for (id, task_id, kind, note, fires_at, wish, state, fires, by) in &wakeups {
+        let usage = by == "orchestrator:usage";
+        let (said, at, tone) = match (state.as_str(), kind.as_str()) {
+            ("armed", "timer") => ("Due".to_owned(), *fires_at, "info"),
             ("armed" | "drafting", _) => (
                 format!(
                     "Waiting for: {}",
                     wish.as_deref().unwrap_or("its condition")
                 ),
+                None,
                 "info",
             ),
             ("fired", _) => (
-                format!(
-                    "Fired{}",
-                    if *fires > 1 {
-                        format!(" {fires} times")
-                    } else {
-                        String::new()
-                    }
-                ),
+                if *fires > 1 {
+                    format!("Fired {fires} times")
+                } else {
+                    "Fired".to_owned()
+                },
+                None,
                 "success",
             ),
-            ("cancelled", _) => (
-                "Replaced or cancelled before it was due".to_owned(),
-                "neutral",
-            ),
-            (other, _) => (other.to_owned(), "neutral"),
+            ("cancelled", _) => ("Cancelled before it was due".to_owned(), None, "neutral"),
+            (other, _) => (other.to_owned(), None, "neutral"),
         };
-        let task = task_by_id(task_id);
-        out.extend([card(
-            format!("W-{id}"),
-            "wakeup",
-            note.clone(),
-            said,
+        put(Card {
+            code: format!("W-{id}"),
+            kind: if usage { "usage" } else { "wakeup" },
+            title: if usage {
+                "Cut off by the Claude usage limit; picked up again when it resets".to_owned()
+            } else {
+                note.clone()
+            },
+            state: said,
+            at,
             tone,
-            None,
-            task,
-            format!("/tasks/{task_id}"),
-        )]);
+            detail: None,
+            task: task_by_id(task_id),
+            href: format!("/tasks/{task_id}"),
+        });
     }
 
     // A: what a task produced.
@@ -319,95 +340,85 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             ("file", _, _) => "File".to_owned(),
             _ => "Link".to_owned(),
         };
-        out.extend([card(
-            format!("A-{id}"),
-            "attachment",
-            title.clone(),
-            format!("{what}, attached by {by}"),
-            "neutral",
-            None,
-            task_by_id(task_id),
-            format!("/tasks/{task_id}"),
-        )]);
+        put(Card {
+            code: format!("A-{id}"),
+            kind: "attachment",
+            title: title.clone(),
+            state: format!("{what}, attached by {by}"),
+            at: None,
+            tone: "neutral",
+            detail: None,
+            task: task_by_id(task_id),
+            href: format!("/tasks/{task_id}"),
+        });
     }
 
-    // H: a habit.
+    // H: a habit (`describe` says why a paused one is paused).
     if wanted.contains_key(&'H') {
         let habits: Vec<HabitRow> = sqlx::query_as("select * from habits where id = any($1)")
             .bind(ids('H'))
             .fetch_all(&o.db)
             .await?;
         for h in &habits {
-            let (state, tone) = if h.active {
-                ("Active".to_owned(), "success")
-            } else {
-                (
-                    match &h.paused_why {
-                        Some(why) => format!("Paused: {why}"),
-                        None => "Paused".to_owned(),
-                    },
-                    "neutral",
-                )
-            };
-            out.extend([card(
-                format!("H-{}", h.id),
-                "habit",
-                crate::habits::describe(h),
-                state,
-                tone,
-                (!h.why.trim().is_empty()).then(|| h.why.clone()),
-                None,
-                "/habits".to_owned(),
-            )]);
+            put(Card {
+                code: format!("H-{}", h.id),
+                kind: "habit",
+                title: crate::habits::describe(h),
+                state: if h.active { "Active" } else { "Paused" }.into(),
+                at: None,
+                tone: if h.active { "success" } else { "neutral" },
+                detail: (!h.why.trim().is_empty()).then(|| h.why.clone()),
+                task: None,
+                href: "/habits".to_owned(),
+            });
         }
     }
 
     // P: a retrospective's proposal.
     for (id, area, title, state, task_id) in &proposals {
-        let tone = match state.as_str() {
-            "open" => "warning",
-            "accepted" | "done" => "success",
-            _ => "neutral",
+        let (said, tone) = match state.as_str() {
+            "open" => ("Waiting for your decision", "warning"),
+            "tasked" => ("Made into a task", "success"),
+            "dismissed" => ("Dismissed", "neutral"),
+            other => (other, "neutral"),
         };
-        out.extend([card(
-            format!("P-{id}"),
-            "proposal",
-            title.clone(),
-            format!("{} ({area})", state.replace('_', " ")),
+        put(Card {
+            code: format!("P-{id}"),
+            kind: "proposal",
+            title: title.clone(),
+            state: format!("{said} ({area})"),
+            at: None,
             tone,
-            None,
-            task_id.as_deref().and_then(task_by_id),
-            "/retro".to_owned(),
-        )]);
+            detail: None,
+            task: task_id.as_deref().and_then(task_by_id),
+            href: "/retro".to_owned(),
+        });
     }
 
     // T: a todo the secretary keeps for the owner.
     if wanted.contains_key(&'T') {
-        let todos: Vec<(i64, String, String, String, Option<DateTime<Utc>>)> =
+        let todos: Vec<(i64, String, String, String, Option<At>)> =
             sqlx::query_as("select id, title, detail, status, due from todos where id = any($1)")
                 .bind(ids('T'))
                 .fetch_all(&o.db)
                 .await?;
         for (id, title, detail, state, due) in todos {
-            let tone = if state == "open" {
-                "warning"
-            } else {
-                "neutral"
-            };
-            let said = match due {
-                Some(d) if state == "open" => format!("Open, due {}", d.format("%Y-%m-%d")),
-                _ => state.replace('_', " "),
-            };
-            out.extend([card(
-                format!("T-{id}"),
-                "todo",
+            let open = state == "open";
+            put(Card {
+                code: format!("T-{id}"),
+                kind: "todo",
                 title,
-                said,
-                tone,
-                (!detail.trim().is_empty()).then_some(detail),
-                None,
-                "/inbox".to_owned(),
-            )]);
+                state: match (open, due) {
+                    (true, Some(_)) => "Open, due".to_owned(),
+                    (true, None) => "Open".to_owned(),
+                    _ => state.replace('_', " "),
+                },
+                at: due.filter(|_| open),
+                tone: if open { "warning" } else { "neutral" },
+                detail: (!detail.trim().is_empty()).then_some(detail),
+                task: None,
+                href: "/inbox".to_owned(),
+            });
         }
     }
 
@@ -420,11 +431,11 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
         .fetch_all(&o.db)
         .await?;
         for (id, text, source, active) in rules {
-            out.extend([card(
-                format!("R-{id}"),
-                "rule",
-                text,
-                format!(
+            put(Card {
+                code: format!("R-{id}"),
+                kind: "rule",
+                title: text,
+                state: format!(
                     "{}, from the {source}",
                     if active {
                         "In force"
@@ -432,40 +443,47 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
                         "No longer in force"
                     }
                 ),
-                if active { "success" } else { "neutral" },
-                None,
-                None,
-                "/inbox".to_owned(),
-            )]);
+                at: None,
+                tone: if active { "success" } else { "neutral" },
+                detail: None,
+                task: None,
+                href: "/inbox?tab=rules".to_owned(),
+            });
         }
     }
 
-    // S: one of the fleet's own two-week sprints.
-    if wanted.contains_key(&'S') {
-        let sprints: Vec<(i32, chrono::NaiveDate, chrono::NaiveDate)> =
+    // S: one of the fleet's own two-week sprints, as the roadmap reads them: `ends_on` is the
+    // day after its last, and today is the fleet's day, not UTC's.
+    let sprint_ids: Vec<i32> = ids('S')
+        .into_iter()
+        .filter_map(|n| i32::try_from(n).ok())
+        .collect();
+    if !sprint_ids.is_empty() {
+        let sprints: Vec<crate::roadmap::SprintRow> =
             sqlx::query_as("select id, starts_on, ends_on from sprints where id = any($1)")
-                .bind(ids('S').iter().map(|n| *n as i32).collect::<Vec<_>>())
+                .bind(&sprint_ids)
                 .fetch_all(&o.db)
                 .await?;
-        let today = Utc::now().date_naive();
-        for (id, from, to) in sprints {
-            let (state, tone) = if today < from {
+        let today: NaiveDate = crate::roadmap::local_today(o).await?;
+        for s in sprints {
+            let (state, tone) = if today < s.starts_on {
                 ("Next", "neutral")
-            } else if today > to {
+            } else if today >= s.ends_on {
                 ("Over", "neutral")
             } else {
                 ("Current", "info")
             };
-            out.extend([card(
-                format!("S-{id}"),
-                "sprint",
-                format!("The fleet's sprint from {from} to {to}"),
-                state,
+            put(Card {
+                code: s.name(),
+                kind: "sprint",
+                title: format!("The fleet's sprint, {}", s.span()),
+                state: state.into(),
+                at: None,
                 tone,
-                None,
-                None,
-                format!("/roadmap?sprint={id}"),
-            )]);
+                detail: None,
+                task: None,
+                href: format!("/roadmap?sprint={}", s.id),
+            });
         }
     }
     Ok(out)

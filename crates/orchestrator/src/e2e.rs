@@ -2836,6 +2836,14 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         ]})))
         .mount(&jira)
         .await;
+    // Made a while before its merge request was linked (in this test the two are seconds apart,
+    // and one linked as the task is made is what it works on, not what it waits on).
+    sqlx::query(
+        "update tasks set created_at = created_at - interval '10 minutes' where id = 'road-ROAD-1'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
     let h = api_get(o, "/api/tasks/road-ROAD-1/history").await;
     let entries = h["entries"].as_array().unwrap();
     let titled = |kind: &str| -> Vec<String> {
@@ -3587,6 +3595,48 @@ async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
     );
     assert_eq!(time(&idle["since"]), last, "{idle}");
     assert_eq!(time(&idle["external"]["since"]), last, "{idle}");
+    // Its history pairs each message with the answer of its own turn, also after a session that
+    // died before answering: what that one was given stays unanswered, and the turns after it
+    // keep their own answers (see `history`).
+    for (kind, data) in [
+        ("in", "[Message from the human] fix the typo"),
+        ("exit", "Some(1)"),
+        ("in", "[Message from the human] carry on"),
+        (
+            "out",
+            r#"{"stop_reason":"end_turn","type":"result","result":"Typo fixed."}"#,
+        ),
+        (
+            "in",
+            "[Wakeup W-77; this task was woken 1 time(s) in the last week] You asked to be woken, in your own words: \"MR\".",
+        ),
+        (
+            "out",
+            r#"{"stop_reason":"end_turn","type":"result","result":"Still waiting on review."}"#,
+        ),
+    ] {
+        o.record("demo-IDLE", kind, data).await.unwrap();
+    }
+    let h = api_get(o, "/api/tasks/demo-IDLE/history").await;
+    let outcome_of = |title: &str, text: Option<&str>| -> Value {
+        h["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["title"] == title && text.is_none_or(|t| e["text"] == t))
+            .map(|e| e["outcome"].clone())
+            .unwrap_or_else(|| panic!("no {title} in {h}"))
+    };
+    assert_eq!(
+        outcome_of("You wrote", Some("fix the typo")),
+        "Its session ended before it answered."
+    );
+    assert_eq!(outcome_of("You wrote", Some("carry on")), "Typo fixed.");
+    assert_eq!(
+        outcome_of("Woke up to check (W-77)", None),
+        "Still waiting on review."
+    );
     // Not one of the fleet's own sessions.
     let (status, _) = api_post_status(
         o,
@@ -5067,6 +5117,27 @@ async fn api_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         "its stages: {h}"
     );
     assert!(h["stats"]["sessions"].as_i64().unwrap() > 0, "{h}");
+    // The time it waited on the owner stops when it ended: an ask asked again (cancelled, never
+    // answered) does not go on counting.
+    let ended: bool = sqlx::query_scalar(
+        "select status in ('done', 'failed', 'stopped') from tasks where id = 'demo-BS-1'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(ended, "demo-BS-1 has ended by now");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_, again) = call(
+        "GET",
+        "/api/tasks/demo-BS-1/history",
+        Some(cookie.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        again["stats"]["waited_on_you_ms"], h["stats"]["waited_on_you_ms"],
+        "an ended task's wait does not grow: {again}"
+    );
     let (status, _) = call(
         "GET",
         "/api/tasks/no-such-task/history",
@@ -5104,7 +5175,7 @@ async fn api_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     let cards = body["refs"].as_object().unwrap();
     let mut found: Vec<&String> = cards.keys().collect();
     found.sort();
-    let mut wanted = vec![bs1.key(), format!("Q-{push}"), format!("A-{file}")];
+    let mut wanted = [bs1.key(), format!("Q-{push}"), format!("A-{file}")];
     wanted.sort();
     assert_eq!(
         found,
@@ -5126,6 +5197,41 @@ async fn api_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     assert_eq!(q["task"]["key"], json!(bs1.key()), "{q}");
     assert_eq!(q["href"], json!(format!("/items/{push}")), "{q}");
     assert_eq!(cards[&format!("A-{file}")]["task"]["id"], "demo-BS-1");
+    // Every other letter reads its own table: whichever this run has made by now gets its card.
+    let mut other: Vec<(String, &str)> = Vec::new();
+    for (table, letter, kind) in [
+        ("wakeups", 'W', "wakeup"),
+        ("todos", 'T', "todo"),
+        ("secretary_rules", 'R', "rule"),
+        ("sprints", 'S', "sprint"),
+        ("habits", 'H', "habit"),
+        ("retro_proposals", 'P', "proposal"),
+    ] {
+        let id: Option<i64> = sqlx::query_scalar(&format!("select min(id)::bigint from {table}"))
+            .fetch_one(db)
+            .await
+            .unwrap();
+        if let Some(id) = id {
+            other.push((format!("{letter}-{id}"), kind));
+        }
+    }
+    assert!(other.len() >= 3, "this run makes most kinds: {other:?}");
+    let codes: Vec<&str> = other.iter().map(|(c, _)| c.as_str()).collect();
+    let body = api_get(o, &format!("/api/refs?codes={}", codes.join(","))).await;
+    for (code, kind) in &other {
+        let card = &body["refs"][code];
+        assert_eq!(
+            card["kind"]
+                .as_str()
+                .map(|k| k == *kind || (*kind == "wakeup" && k == "usage")),
+            Some(true),
+            "{code}: {body}"
+        );
+        assert!(
+            card["state"].is_string() && card["href"].is_string(),
+            "{code}: {card}"
+        );
+    }
 
     // A node's settings never carry its secret out to the browser.
     let (status, body) = call("GET", "/api/nodes", Some(cookie.clone()), None).await;

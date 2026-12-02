@@ -1925,7 +1925,7 @@ pub(crate) async fn open_questions(o: &Orchestrator, task_id: &str) -> Result<Ve
 
 /// How [`with_open_questions`]'s note begins, so a text that already carries it (handed back by
 /// a node and delivered again) is not given a second one.
-const OPEN_QUESTION_NOTE: &str = "still open on the human's board. If this settles it";
+pub(crate) const OPEN_QUESTION_NOTE: &str = "still open on the human's board. If this settles it";
 
 /// The owner's text, or the orchestrator's follow-up, for a task whose agent still has a question
 /// open on the owner's board ends by saying so. The answer often comes that way: the owner tells

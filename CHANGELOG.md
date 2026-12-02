@@ -19,6 +19,9 @@ below is one release. How to add to this file is in `CLAUDE.md`
     how many times its agent checked), done, each as long as it took. Beneath: sessions, the
     agents' working time, the time it waited on you, and the ticket's status.
   - A run of checks folds into one line ("checked 7 times over 1d 2h", with the latest word).
+  - Each message shows what the agent answered at the end of its own turn, or that its session
+    ended before it answered. A follow-up that needed a new plan shows as planning and
+    implementing again; the time it waited on you counts as its ticket's actuals do.
   - Built from what the fleet already records: no migration, no new setting. The fleet's own
     standing sessions (the brain, the secretary, the retrospective) have none.
 - **The fleet's codes explain themselves on the web.** Wherever a code is written (an agent's

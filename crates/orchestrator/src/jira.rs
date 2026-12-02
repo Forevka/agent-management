@@ -418,40 +418,55 @@ impl Jira {
     /// issue itself carries when expanded.
     pub async fn status_history(&self, key: &str) -> Result<Vec<StatusChange>> {
         self.check(key)?;
+        // Each answer capped as a ticket's document is: a changelog entry carries the whole old
+        // and new text of every field it changed, descriptions included.
+        let get = |path: String| async move {
+            self.request(
+                reqwest::Method::GET,
+                &format!("rest/api/2/{path}"),
+                None,
+                Some(MAX_DOC_BYTES),
+            )
+            .await
+        };
         let mut out = Vec::new();
         let mut start = 0usize;
-        for page_no in 0..MAX_HISTORY_PAGES {
-            let page = match self
-                .call(
-                    reqwest::Method::GET,
-                    &format!("issue/{key}/changelog?startAt={start}&maxResults=100"),
-                    None,
-                )
-                .await
+        let mut skipped = false;
+        let mut pages = 0;
+        while pages < MAX_HISTORY_PAGES {
+            let page = match get(format!(
+                "issue/{key}/changelog?startAt={start}&maxResults=100"
+            ))
+            .await
             {
                 Ok(page) => page,
-                Err(e) if page_no == 0 && format!("{e:#}").starts_with("Jira answered 404") => {
-                    let v = self
-                        .call(
-                            reqwest::Method::GET,
-                            &format!("issue/{key}?fields=status&expand=changelog"),
-                            None,
-                        )
-                        .await?;
+                Err(e) if pages == 0 && format!("{e:#}").starts_with("Jira answered 404") => {
+                    let v = get(format!("issue/{key}?fields=status&expand=changelog")).await?;
                     out.extend(status_changes(&v["changelog"]["histories"]));
                     break;
                 }
                 Err(e) => return Err(e),
             };
+            pages += 1;
+            let total = page["total"].as_u64().unwrap_or(0) as usize;
+            // A ticket changed more often than is read: keep this first page (how it began) and
+            // read on from where the newest changes start, which say where it stands.
+            let cap = MAX_HISTORY_PAGES * 100;
+            if !skipped && start == 0 && total > cap {
+                skipped = true;
+                start = total - cap + 100;
+                out.extend(status_changes(&page["values"]));
+                continue;
+            }
             let read = page["values"].as_array().map_or(0, Vec::len);
             out.extend(status_changes(&page["values"]));
             start += read;
-            let total = page["total"].as_u64().unwrap_or(0) as usize;
             if read == 0 || page["isLast"].as_bool() == Some(true) || start >= total {
                 break;
             }
         }
         out.sort_by_key(|c| c.at);
+        out.dedup();
         Ok(out)
     }
 

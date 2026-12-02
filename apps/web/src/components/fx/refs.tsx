@@ -17,7 +17,8 @@ import * as api from '../../api'
  * page — and Ctrl+click opens it in a new tab, as any link does. A code that names nothing stays
  * text.
  *
- * The codes on a page are looked up together, in one request, and kept a minute.
+ * The codes on a page are looked up together, in one request, and kept a minute; a card opened
+ * after that is looked up again (a question gets answered, a check fires).
  *
  * Ours, to the `fx/` contract: one file, styles injected beside it, colour from `--aui-*` tokens.
  */
@@ -27,6 +28,8 @@ export type RefCard = {
   kind: string
   title: string
   state: string
+  /** The time its state is about (answered, due), shown in the owner's own time after it. */
+  at: string | null
   tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral'
   detail: string | null
   /** The task it belongs to, if any. */
@@ -35,13 +38,18 @@ export type RefCard = {
   href: string
 }
 
-/** A code as agents and the orchestrator write it: one of the fleet's letters, a dash, a number. */
-const CODE = /\b([FQWAHPTRS])-([1-9]\d{0,9})\b/g
+/**
+ * A code as agents and the orchestrator write it: one of the fleet's letters, a dash, a number.
+ * Not inside a URL or a path (`?id=A-12`, `/pages/Q-4`), where it is part of something else; a
+ * ticket key (`BIOINS-5702`) never matches, its letter not being a word's first.
+ */
+const CODE = /(?<![/=?&#.])\b([FQWAHPTRS])-([1-9]\d{0,9})\b(?![/-])/g
 
 const KINDS: Record<string, string> = {
   task: 'Task',
   item: 'For you',
   wakeup: 'A check its agent set',
+  usage: 'The orchestrator, after a usage limit',
   attachment: 'Attachment',
   habit: 'Habit',
   proposal: 'Retrospective proposal',
@@ -52,11 +60,22 @@ const KINDS: Record<string, string> = {
 
 /** How long a card is kept: a question gets answered, a check fires. */
 const KEEP_MS = 60_000
+/** How many cards are kept at most: a tab left open for days sees a lot of codes. */
+const KEEP_MAX = 2000
 
 const cache = new Map<string, { card: RefCard | null; at: number }>()
 const waiting = new Map<string, ((card: RefCard | null) => void)[]>()
 let queued = new Set<string>()
 let timer = 0
+
+/** A card still worth showing, or nothing; one past its time is let go. */
+function kept(code: string): { card: RefCard | null } | undefined {
+  const k = cache.get(code)
+  if (!k) return undefined
+  if (Date.now() - k.at < KEEP_MS) return k
+  cache.delete(code)
+  return undefined
+}
 
 /** Every code asked for in the same moment goes in one request. */
 async function flush() {
@@ -71,6 +90,7 @@ async function flush() {
     } catch {
       // Not now (signed out, offline): left as text this time, and asked again next time.
     }
+    if (refs && cache.size + batch.length > KEEP_MAX) cache.clear()
     for (const code of batch) {
       const card = refs?.[code] ?? null
       if (refs) cache.set(code, { card, at: Date.now() })
@@ -81,8 +101,8 @@ async function flush() {
 }
 
 function lookup(code: string): Promise<RefCard | null> {
-  const kept = cache.get(code)
-  if (kept && Date.now() - kept.at < KEEP_MS) return Promise.resolve(kept.card)
+  const k = kept(code)
+  if (k) return Promise.resolve(k.card)
   return new Promise((done) => {
     waiting.set(code, [...(waiting.get(code) ?? []), done])
     queued.add(code)
@@ -90,28 +110,41 @@ function lookup(code: string): Promise<RefCard | null> {
   })
 }
 
-/** The card for a code: `undefined` while it is looked up, `null` when it names nothing. */
-function useRefCard(code: string): RefCard | null | undefined {
-  const [card, setCard] = useState<RefCard | null | undefined>(() => {
-    const kept = cache.get(code)
-    return kept && Date.now() - kept.at < KEEP_MS ? kept.card : undefined
-  })
+/**
+ * The card for a code: `undefined` while it is looked up, `null` when it names nothing. Held with
+ * the code it is for, so a component whose code changes never shows the last one's card; and
+ * `refresh` looks it up again when what is held is past its time.
+ */
+function useRefCard(code: string): { card: RefCard | null | undefined; refresh: () => void } {
+  const [held, setHeld] = useState<{ code: string; card: RefCard | null | undefined }>(() => ({
+    code,
+    card: kept(code)?.card,
+  }))
+  const [asked, setAsked] = useState(0)
   useEffect(() => {
     let live = true
-    void lookup(code).then((c) => live && setCard(c))
+    void lookup(code).then((card) => live && setHeld({ code, card }))
     return () => {
       live = false
     }
-  }, [code])
-  return card
+  }, [code, asked])
+  return {
+    card: held.code === code ? held.card : kept(code)?.card,
+    refresh: () => {
+      if (!kept(code)) setAsked((n) => n + 1)
+    },
+  }
 }
 
 /** The task a code opens beside the page: a task itself, or the one a check or a file is of. */
 function besideOf(card: RefCard): string | null {
   if (card.kind === 'task') return decodeURIComponent(card.href.replace(/^\/tasks\//, ''))
-  if (card.kind === 'wakeup' || card.kind === 'attachment') return card.task?.id ?? null
+  if (card.kind === 'wakeup' || card.kind === 'usage' || card.kind === 'attachment') return card.task?.id ?? null
   return null
 }
+
+const whenOf = (at: string) =>
+  new Date(at).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 function Preview({ card }: { card: RefCard }) {
   return (
@@ -124,23 +157,24 @@ function Preview({ card }: { card: RefCard }) {
           {KINDS[card.kind] ?? card.kind}
         </Text>
       </Row>
-      <Text size="2" weight="medium" as="p" className="fx-ref__title">
+      <Text size="2" weight="medium" as="div" className="fx-ref__title">
         {card.title}
       </Text>
-      <Text size="1" as="p" className="fx-ref__state" data-tone={card.tone}>
+      <Text size="1" as="div" className="fx-ref__state" data-tone={card.tone}>
         {card.state}
+        {card.at && ` ${whenOf(card.at)}`}
       </Text>
       {card.detail && (
-        <Text size="1" tone="muted" as="p" className="fx-ref__detail">
+        <Text size="1" tone="muted" as="div" className="fx-ref__detail">
           {card.detail}
         </Text>
       )}
       {card.task && card.kind !== 'task' && (
-        <Text size="1" as="p">
+        <Text size="1" as="div">
           Of <TaskLink id={card.task.id}>{card.task.key}</TaskLink>: {card.task.title}
         </Text>
       )}
-      <Text size="1" as="p">
+      <Text size="1" as="div">
         <Link to={card.href} className="fx-link">
           {card.kind === 'item' && card.tone === 'warning' ? 'Answer it' : 'Open its page'}
         </Link>
@@ -151,7 +185,7 @@ function Preview({ card }: { card: RefCard }) {
 
 /** One code: a link with what it stands for on hover, or text when it names nothing. */
 export function RefCode({ code }: { code: string }) {
-  const card = useRefCard(code)
+  const { card, refresh } = useRefCard(code)
   const peek = useTaskPeek()
   if (!card) return <>{code}</>
   const beside = besideOf(card)
@@ -160,7 +194,7 @@ export function RefCode({ code }: { code: string }) {
       <style href="fx-ref" precedence="default">
         {css}
       </style>
-      <HoverCard content={<Preview card={card} />} width={340}>
+      <HoverCard content={<Preview card={card} />} width={340} onOpenChange={(open) => open && refresh()}>
         <Link
           to={beside ? peek.to(beside) : card.href}
           onClick={beside ? peek.onClick(beside) : undefined}
@@ -187,7 +221,8 @@ export function refs(text: string, key: string): ReactNode[] {
   for (const m of text.matchAll(CODE)) {
     const at = m.index ?? 0
     if (at > last) parts.push(text.slice(last, at))
-    parts.push(<RefCode key={`${key}.${i++}`} code={m[0]} />)
+    // Keyed by the code too: another code in the same place is another link, not this one's.
+    parts.push(<RefCode key={`${key}.${i++}.${m[0]}`} code={m[0]} />)
     last = at + m[0].length
   }
   if (last < text.length) parts.push(text.slice(last))
@@ -212,7 +247,7 @@ const css = /* css */ `
   outline: 2px solid var(--aui-focus, rgba(0, 96, 226, 0.7));
   outline-offset: 1px;
 }
-.fx-ref__card p { margin: 0; }
+.fx-ref__card { font-style: normal; white-space: normal; }
 .fx-ref__title, .fx-ref__detail {
   overflow-wrap: anywhere;
   display: -webkit-box;

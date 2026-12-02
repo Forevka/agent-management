@@ -4,16 +4,20 @@
 //!
 //! It is read, never written: everything in it is already recorded where the fleet keeps it —
 //! the messages into the task's sessions and each turn's answer (`task_events`), its sessions
-//! (`runs`), what it asked the owner (`human_items`), its checklist (`milestones`), its links and
-//! attachments, the checks its agent set itself (`wakeups`), and the audit (the task's creation,
-//! whom it waited on, stops). What the fleet does not keep, the ticket's own status changes and
-//! who made them, is read from Jira as the page asks for it (`Jira::status_history`), so the time
-//! a merge request waited on a teammate shows beside the agent's checks.
+//! (`runs`), what it asked the owner (`human_items`, and the audit's record of each answer), its
+//! checklist (`milestones`), its links and attachments, the checks its agent set itself
+//! (`wakeups`), and the audit (whom it waited on, stops). What the fleet does not keep, the
+//! ticket's own status changes and who made them, is read from Jira as the page asks for it
+//! (`Jira::status_history`, within a deadline), so the time a merge request waited on a teammate
+//! shows beside the agent's checks.
 //!
 //! The owner reads it on the task's page. Everything in it that someone other than the owner
 //! wrote (an agent's words, a ticket's statuses and names) is text, and the page shows it as text.
 
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -22,7 +26,7 @@ use serde_json::{Value, json};
 use crate::{
     chat::clip,
     core::Orchestrator,
-    model::{HumanItemRow, status},
+    model::{HumanItemRow, TaskRow, status},
     stuck::{MAY_BE_RESULT, ends_turn},
 };
 
@@ -35,6 +39,28 @@ const TEXT: usize = 600;
 /// has thousands of turns, and a page of them helps nobody.
 const MAX_ENTRIES: usize = 1500;
 
+/// How many of a task's newest lines (messages in, answers, ends of sessions) are read: the
+/// oldest of a long-lived task's are past `MAX_ENTRIES` anyway.
+const MAX_LINES: i64 = 6000;
+
+/// How long the ticket's status changes may take to read: the rest of the history does not wait
+/// on a slow Jira.
+const JIRA_DEADLINE: Duration = Duration::from_secs(8);
+
+/// What a message whose session ended before it answered says it got.
+const UNANSWERED: &str = "Its session ended before it answered.";
+
+/// The frames the fleet puts on what it sends into a session. Several texts sent at once (a fresh
+/// session's brief and the messages that waited for it) are joined by blank lines, so a frame
+/// after a blank line starts the next one.
+const FRAMES: [&str; 5] = [
+    "[Message from ",
+    "[Answer to Q-",
+    "[Late answer to Q-",
+    "[Follow-up from the orchestrator]",
+    "[Wakeup W-",
+];
+
 /// One thing that happened to a task.
 #[derive(Debug, Clone)]
 struct Entry {
@@ -42,7 +68,7 @@ struct Entry {
     /// What kind of thing, which the page draws: `created`, `start`, `wake`, `owner`,
     /// `orchestrator`, `agent`, `message`, `plan`, `approved`, `changes`, `question`, `answer`,
     /// `permission`, `closed`, `milestone`, `link`, `attachment`, `wait`, `unwait`, `check`,
-    /// `usage`, `failed`, `silent`, `stopped`, `jira`, `done`.
+    /// `usage`, `failed`, `silent`, `stopped`, `jira`, `done`, `roadmap`.
     kind: &'static str,
     title: String,
     text: Option<String>,
@@ -52,7 +78,7 @@ struct Entry {
     /// When something it set up is due (a check's time, the end of a usage cut-off), for the page
     /// to show in the owner's own time.
     due: Option<At>,
-    /// Something that no longer applies: a check replaced before it was due.
+    /// Something that no longer applies: a check cancelled before it was due.
     faded: bool,
 }
 
@@ -88,62 +114,143 @@ impl Entry {
     }
 }
 
-/// What a message into a session was, from the words the fleet puts before it: who sent it and
-/// why, and the message itself.
-fn message(data: &str) -> (&'static str, String, String) {
+/// A text sent into a session, in its parts: whether it opens with the task's brief (a fresh
+/// session's first text), and each framed message after it.
+fn parts(data: &str) -> (bool, Vec<&str>) {
     let data = data.trim();
-    // The brief, which opens a fresh session (the task's title is on its first entry).
-    if data.starts_with("# Task") {
-        return ("start", "Taken into work".into(), String::new());
+    let framed = |s: &str| FRAMES.iter().any(|f| s.starts_with(f));
+    let mut starts: Vec<usize> = Vec::new();
+    if framed(data) {
+        starts.push(0);
     }
-    // `[What] the message`: the fleet's own frame, then the words.
-    let Some((label, rest)) = data
+    for (i, _) in data.match_indices("\n\n[") {
+        if framed(&data[i + 2..]) {
+            starts.push(i + 2);
+        }
+    }
+    let brief = data.starts_with("# Task");
+    let mut out: Vec<&str> = starts
+        .iter()
+        .enumerate()
+        .map(|(n, s)| {
+            let end = starts.get(n + 1).map_or(data.len(), |e| e - 2);
+            data[*s..end].trim()
+        })
+        .collect();
+    // Neither a brief nor a frame: a text of its own (an estimate request, a note).
+    if starts.is_empty() && !brief {
+        out.push(data);
+    }
+    (brief, out)
+}
+
+/// The words of a message without the fleet's own instructions after them: how to reply, and
+/// the reminder of a question still open on the owner's board.
+fn clean(text: &str) -> String {
+    let mut t = text;
+    for cut in [
+        "\nReply with `fleet agent tell",
+        "\nNo reply by message is possible",
+    ] {
+        if let Some(i) = t.find(cut) {
+            t = &t[..i];
+        }
+    }
+    if let Some(i) = t.rfind("\n\n(Your ")
+        && t[i..].contains(crate::tasks::OPEN_QUESTION_NOTE)
+    {
+        t = &t[..i];
+    }
+    t.trim().to_owned()
+}
+
+/// One message into a session, read from its frame.
+#[derive(Debug, PartialEq, Eq)]
+struct Message {
+    kind: &'static str,
+    title: String,
+    text: String,
+    /// An answer to an item: which one, and whether it came after the agent had closed it.
+    answers: Option<(i64, bool)>,
+    /// A wakeup of the agent's own (not one the orchestrator set, like the end of a usage limit).
+    check: bool,
+}
+
+/// What a message into a session was, from the frame the fleet puts before it: who sent it and
+/// why, and the message itself. Each frame is matched exactly, so an agent whose name happens to
+/// start like one cannot pass for the owner.
+fn message(part: &str) -> Message {
+    let m = |kind, title: String, text: String| Message {
+        kind,
+        title,
+        text,
+        answers: None,
+        check: false,
+    };
+    let Some((label, rest)) = part
         .strip_prefix('[')
         .and_then(|d| d.split_once(']'))
-        .map(|(l, r)| (l.trim(), r.trim()))
+        .map(|(l, r)| (l.trim(), clean(r)))
     else {
-        return ("message", "Message".into(), data.to_owned());
+        return m("message", "Message".into(), clean(part));
     };
     if let Some(w) = label.strip_prefix("Wakeup ") {
         let id = w.split([';', ' ']).next().unwrap_or("").to_owned();
-        if w.contains("from the orchestrator") {
-            return (
-                "wake",
+        if w.ends_with("from the orchestrator") {
+            return m(
+                "orchestrator",
                 format!("Woken by the orchestrator ({id})"),
-                rest.to_owned(),
+                rest,
             );
         }
         // The agent's own words are on the check it set; the wakeup repeats them.
-        return ("wake", format!("Woke up to check ({id})"), String::new());
+        let mut wake = m("wake", format!("Woke up to check ({id})"), String::new());
+        wake.check = true;
+        return wake;
     }
-    if label.starts_with("Message from the human") || label.starts_with("Message from the owner") {
-        return ("owner", "You wrote".into(), rest.to_owned());
+    let item = |s: &str| {
+        s.split([' ', ','])
+            .next()
+            .and_then(|n| n.parse::<i64>().ok())
+    };
+    if let Some(n) = label.strip_prefix("Answer to Q-").and_then(item) {
+        let mut a = m("answer", String::new(), String::new());
+        a.answers = Some((n, false));
+        return a;
     }
-    if label.starts_with("Answer to Q-") || label.starts_with("Late answer to Q-") {
-        // The question's own entry says what was asked and answered.
-        return ("answer", String::new(), String::new());
-    }
-    if label.starts_with("Follow-up from the orchestrator") {
-        return (
-            "orchestrator",
-            "The orchestrator followed up".into(),
-            rest.to_owned(),
+    if let Some(n) = label.strip_prefix("Late answer to Q-").and_then(item) {
+        // Kept nowhere else: the item was closed when it came.
+        let mut a = m(
+            "answer",
+            format!("You answered Q-{n} after its agent closed it"),
+            rest,
         );
+        a.answers = Some((n, true));
+        return a;
     }
-    if label.starts_with("Message from the orchestrator")
-        || label.starts_with("Message from Orchestrator")
+    match label {
+        "Message from the human" | "Message from the owner" => {
+            return m("owner", "You wrote".into(), rest);
+        }
+        "Follow-up from the orchestrator" => {
+            return m("orchestrator", "The orchestrator followed up".into(), rest);
+        }
+        "Message from the orchestrator" => {
+            return m("orchestrator", "The orchestrator wrote".into(), rest);
+        }
+        _ => {}
+    }
+    // `Message from {name} ({role}, task {task})`: another agent, or the orchestrator as releases
+    // before v0.2.36 framed it.
+    if let Some(from) = label.strip_prefix("Message from ")
+        && let Some((name, tail)) = from.rsplit_once(" (")
     {
-        return (
-            "orchestrator",
-            "The orchestrator wrote".into(),
-            rest.to_owned(),
-        );
+        if tail.starts_with("orchestrator,") {
+            return m("orchestrator", "The orchestrator wrote".into(), rest);
+        }
+        return m("agent", format!("{} wrote", name.trim()), rest);
     }
-    if let Some(from) = label.strip_prefix("Message from ") {
-        let name = from.split(" (").next().unwrap_or(from).trim();
-        return ("agent", format!("{name} wrote"), rest.to_owned());
-    }
-    ("message", label.to_owned(), rest.to_owned())
+    m("message", label.to_owned(), rest)
 }
 
 /// What a turn's `result` says: the agent's last words, or that the turn failed.
@@ -159,9 +266,33 @@ fn outcome(data: &str) -> Option<String> {
     }
 }
 
+/// What each of these items was answered, as the audit recorded it when it was: one line, in the
+/// words the owner's own pages use (a question's options as the owner saw them, redacted).
+pub(crate) async fn answer_lines(o: &Orchestrator, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "select detail->>'item', detail->>'answer' from audit_log
+          where action = 'item.answer' and detail->>'item' = any($1) order by id",
+    )
+    .bind(&ids)
+    .fetch_all(&o.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, said)| Some((id.parse().ok()?, said?)))
+        .collect())
+}
+
 /// What the owner (or the orchestrator for them) answered to an item, in a line: the entry's kind,
-/// its words, and what was said.
-pub(crate) fn answer_line(i: &HumanItemRow) -> (&'static str, String, Option<String>) {
+/// its words, and what was said. `audited` is the answer as the audit recorded it (see
+/// `answer_lines`): the only redacted words there are for a question's chosen options.
+pub(crate) fn answer_line(
+    i: &HumanItemRow,
+    audited: Option<&str>,
+) -> (&'static str, String, Option<String>) {
     let a = i
         .answer
         .as_ref()
@@ -189,23 +320,89 @@ pub(crate) fn answer_line(i: &HumanItemRow) -> (&'static str, String, Option<Str
         ),
         "permission" if a["allow"] == true => ("answer", "Allowed".into(), None),
         "permission" => ("answer", "Denied".into(), said(&a["note"])),
-        _ => {
-            let text = said(&a["text"]).or_else(|| {
-                a["answers"].as_object().map(|m| {
-                    m.values()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })
-            });
-            ("answer", "Answered".into(), text)
-        }
+        // A question's answer is stored as Claude's own option labels; the audit has them as the
+        // owner saw them.
+        "question" => (
+            "answer",
+            "Answered".into(),
+            audited
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        ),
+        _ => ("answer", "Answered".into(), said(&a["text"])),
     }
 }
 
 /// The span of one stage of the work, as the page's summary shows it.
 fn phase(key: &str, label: &str, from: At, to: Option<At>, note: Option<String>) -> Value {
     json!({"key": key, "label": label, "from": from, "to": to, "note": note})
+}
+
+/// The ticket's status changes from Jira, and where it stands: what the history adds from outside
+/// the fleet. `Ok(None)` when the task's project has no Jira.
+async fn ticket(
+    o: &Orchestrator,
+    task: &TaskRow,
+    keys: &[String],
+) -> Result<Option<(Vec<Entry>, Option<Value>)>> {
+    let configured: Option<String> =
+        sqlx::query_scalar("select jira_key from projects where slug = $1")
+            .bind(&task.project)
+            .fetch_optional(&o.db)
+            .await?
+            .flatten();
+    if configured.is_none() || keys.is_empty() {
+        return Ok(None);
+    }
+    let jira = crate::jira::for_project(o, &task.project).await?;
+    let mut entries = Vec::new();
+    let mut ticket = None;
+    // A ticket of another project's tracker is not this Jira's to read.
+    for key in keys.iter().filter(|k| jira.check(k).is_ok()).take(2) {
+        let changes = jira.status_history(key).await?;
+        if ticket.is_none() {
+            // Where it stands: its last move, just read; a ticket never moved is where the fleet's
+            // copy of it (read every few minutes) says.
+            let status = match changes.last().and_then(|c| c.to.clone()) {
+                Some(s) => Some(s),
+                None => {
+                    sqlx::query_scalar(
+                        "select status from jira_issues where jira_key = $1 and gone_at is null
+                          order by last_seen desc limit 1",
+                    )
+                    .bind(key)
+                    .fetch_optional(&o.db)
+                    .await?
+                }
+            };
+            let moved = changes
+                .iter()
+                .rev()
+                .find(|c| c.to.is_some() && c.to == status);
+            ticket = Some(json!({
+                "key": key,
+                "status": status,
+                "since": moved.map(|c| c.at),
+                "by": moved.and_then(|c| c.by.clone()),
+            }));
+        }
+        for c in changes {
+            entries.push(
+                Entry::new(
+                    c.at,
+                    "jira",
+                    format!(
+                        "{key}: {} → {}",
+                        c.from.as_deref().unwrap_or("?"),
+                        c.to.as_deref().unwrap_or("?")
+                    ),
+                )
+                .by(c.by),
+            );
+        }
+    }
+    Ok(Some((entries, ticket)))
 }
 
 /// A task's history, for its page: its stages with how long each took, a few totals, and every
@@ -215,18 +412,25 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
         return Ok(None);
     };
     let mut entries: Vec<Entry> = Vec::new();
+    let (summary, finished_at): (Option<String>, Option<At>) =
+        sqlx::query_as("select summary, finished_at from tasks where id = $1")
+            .bind(&task.id)
+            .fetch_one(&o.db)
+            .await?;
+    let ended = matches!(
+        task.status.as_str(),
+        status::DONE | status::FAILED | status::STOPPED
+    )
+    .then(|| finished_at.unwrap_or(task.updated_at));
 
-    // Made: by whom, and from what.
+    // Made, and from what. (The audit records every creation as the orchestrator's, whoever
+    // asked for it, so it says nothing about who.)
     let audit: Vec<(At, String, String, Value)> = sqlx::query_as(
         "select at, actor, action, detail from audit_log where detail->>'task' = $1 order by id",
     )
     .bind(&task.id)
     .fetch_all(&o.db)
     .await?;
-    let made_by = audit
-        .iter()
-        .find(|a| a.2 == "task.create")
-        .map(|a| a.1.clone());
     let made_from = audit
         .iter()
         .find_map(|(_, _, action, d)| match action.as_str() {
@@ -237,7 +441,6 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
                     .map(|s| format!(" (sprint {s})"))
                     .unwrap_or_default()
             )),
-            "roadmap.adopt" => Some("Taken onto the roadmap".to_owned()),
             "retro.make_task" => Some(format!(
                 "Made from the retrospective's proposal P-{}",
                 d["proposal"]
@@ -250,11 +453,12 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
             "created",
             made_from.unwrap_or("Created".into()),
         )
-        .text(&task.title)
-        .by(made_by),
+        .text(&task.title),
     );
-    // Whom it waited on, and stops.
+    // Whom it waited on, stops, and approvals the orchestrator gave by the project's setting.
     let mut waits: Vec<(At, String)> = Vec::new();
+    let mut stops: Vec<At> = Vec::new();
+    let mut gated: HashSet<i64> = HashSet::new();
     for (at, actor, action, d) in &audit {
         match action.as_str() {
             "task.wait" => {
@@ -274,84 +478,139 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
                 Entry::new(*at, "unwait", "No longer waiting on anyone").by(Some(actor.clone())),
             ),
             "task.stop" => {
-                entries.push(Entry::new(*at, "stopped", "Stopped").by(Some(actor.clone())))
+                stops.push(*at);
+                entries.push(Entry::new(*at, "stopped", "Stopped").by(Some(actor.clone())));
             }
-            "task.stop_silent" => entries.push(Entry::new(
-                *at,
-                "stopped",
-                format!(
-                    "Stopped after {} min with no output in the middle of a turn",
-                    d["silent_minutes"]
-                ),
-            )),
-            "plan_gate.apply" => entries.push(Entry::new(
-                *at,
-                "approved",
-                "Plan approved by the orchestrator, as the project's setting says",
-            )),
+            "task.stop_silent" => {
+                stops.push(*at);
+                entries.push(Entry::new(
+                    *at,
+                    "stopped",
+                    format!(
+                        "Stopped after {} min with no output in the middle of a turn",
+                        d["silent_minutes"]
+                    ),
+                ));
+            }
+            "roadmap.adopt" => entries.push(Entry::new(*at, "roadmap", "Taken onto the roadmap")),
+            "plan_gate.apply" => {
+                if let Some(item) = d["item"].as_i64() {
+                    gated.insert(item);
+                }
+            }
             _ => {}
         }
     }
 
-    // What went into its sessions, each with what the agent answered at the end of that turn;
-    // sessions that ended badly; and silences.
-    let lines: Vec<(i64, At, String, String)> = sqlx::query_as(&format!(
-        "select id, at, kind, case when kind = 'in' then left(data, 4000) else data end
-         from task_events
-         where task_id = $1
-           and (kind in ('in', 'exit', 'silent') or (kind = 'out' and {MAY_BE_RESULT}))
-         order by id"
-    ))
+    // Its sessions, by when each began: a message a session was given and never answered stays
+    // unanswered when the next one begins.
+    let runs: Vec<(At, Option<i64>)> = sqlx::query_as(
+        "select started_at, active_ms from runs where task_id = $1 order by started_at",
+    )
     .bind(&task.id)
     .fetch_all(&o.db)
     .await?;
-    let results: Vec<(i64, &str)> = lines
-        .iter()
-        .filter(|(_, _, kind, data)| ends_turn(kind, data))
-        .map(|(id, _, _, data)| (*id, data.as_str()))
-        .collect();
-    // Each message's turn is the first answer after it that no earlier message took: a message
-    // that came while the agent worked is taken as a turn of its own after the current one's.
-    let mut taken: HashSet<i64> = HashSet::new();
+
+    // What went into its sessions, each with what the agent answered at the end of that turn.
+    let mut lines: Vec<(i64, At, String, String)> = sqlx::query_as(&format!(
+        "select id, at, kind, case when kind = 'in' then left(data, 8000) else data end
+         from task_events
+         where task_id = $1
+           and (kind in ('in', 'exit', 'silent', 'undelivered')
+                or (kind = 'out' and {MAY_BE_RESULT}))
+         order by id desc limit $2"
+    ))
+    .bind(&task.id)
+    .bind(MAX_LINES)
+    .fetch_all(&o.db)
+    .await?;
+    lines.reverse();
+    // The turns waiting for their answer, oldest first: Claude answers each message in a turn of
+    // its own, in order (a message that came while it worked is taken after the current turn's
+    // answer), so an answer belongs to the oldest one waiting. An entry, or an item's answer.
+    enum Asked {
+        Entry(usize),
+        Answer(i64),
+    }
+    let mut waiting: VecDeque<Asked> = VecDeque::new();
+    let mut answer_outcomes: HashMap<i64, String> = HashMap::new();
+    let give_up = |waiting: &mut VecDeque<Asked>, entries: &mut Vec<Entry>| {
+        for asked in waiting.drain(..) {
+            if let Asked::Entry(i) = asked {
+                entries[i].outcome.get_or_insert_with(|| UNANSWERED.into());
+            }
+        }
+    };
     let mut checks: Vec<At> = Vec::new();
-    for (id, at, kind, data) in &lines {
+    let mut next_run = 0;
+    for (_, at, kind, data) in &lines {
+        // A new session began: what the last one was given and did not answer, it never will.
+        while next_run < runs.len() && runs[next_run].0 <= *at {
+            give_up(&mut waiting, &mut entries);
+            next_run += 1;
+        }
         match kind.as_str() {
             "in" => {
-                let answer = results
-                    .iter()
-                    .find(|(rid, _)| rid > id && !taken.contains(rid))
-                    .map(|(rid, data)| {
-                        taken.insert(*rid);
-                        *data
-                    });
-                let (kind, mut title, text) = message(data);
-                if kind == "answer" {
-                    continue;
+                let (brief, msgs) = parts(data);
+                let mut last: Option<Asked> = None;
+                if brief {
+                    let title = if entries.iter().any(|e| e.kind == "start") {
+                        // A fresh session, or a resumed one with nothing else to say.
+                        "Briefed again"
+                    } else {
+                        "Taken into work"
+                    };
+                    entries.push(Entry::new(*at, "start", title));
+                    last = Some(Asked::Entry(entries.len() - 1));
                 }
-                // The brief again: a session that could not be resumed started over.
-                if kind == "start" && entries.iter().any(|e| e.kind == "start") {
-                    title = "Started over in a new session".into();
+                for part in msgs {
+                    let m = message(part);
+                    // An answer: its item's own entry says what was asked and answered, and gets
+                    // what the agent made of it.
+                    if let Some((item, false)) = m.answers {
+                        last = Some(Asked::Answer(item));
+                        continue;
+                    }
+                    if m.check {
+                        checks.push(*at);
+                    }
+                    entries.push(Entry::new(*at, m.kind, m.title).text(&m.text));
+                    last = Some(Asked::Entry(entries.len() - 1));
                 }
-                if kind == "wake" {
-                    checks.push(*at);
+                // One text is one turn, whatever it held: its answer goes to its last part.
+                if let Some(l) = last {
+                    waiting.push_back(l);
                 }
-                let mut e = Entry::new(*at, kind, title).text(text);
-                e.outcome = answer.and_then(outcome);
-                entries.push(e);
             }
-            "exit" if data.trim() != "Some(0)" => entries.push(Entry::new(
-                *at,
-                "failed",
-                match data
-                    .trim()
-                    .strip_prefix("Some(")
-                    .and_then(|c| c.strip_suffix(')'))
-                {
-                    Some(code) => format!("Its session ended with exit code {code}"),
-                    None => "Its session was ended".to_owned(),
-                },
-            )),
-            "silent" => entries.push(Entry::new(*at, "silent", data.trim())),
+            "out" if ends_turn(kind, data) => match (waiting.pop_front(), outcome(data)) {
+                (Some(Asked::Entry(i)), oc) => entries[i].outcome = oc,
+                (Some(Asked::Answer(item)), Some(oc)) => {
+                    answer_outcomes.insert(item, oc);
+                }
+                _ => {}
+            },
+            "exit" | "undelivered" => {
+                give_up(&mut waiting, &mut entries);
+                let code = data.trim();
+                // A stop says so itself; the exit it causes (a kill) is not news.
+                let stopped = stops
+                    .iter()
+                    .any(|s| *s <= *at && *at - *s < chrono::Duration::minutes(2));
+                if kind == "exit" && code != "Some(0)" && !stopped {
+                    entries.push(Entry::new(
+                        *at,
+                        "failed",
+                        match code.strip_prefix("Some(").and_then(|c| c.strip_suffix(')')) {
+                            Some(c) => format!("Its session ended with exit code {c}"),
+                            None => "Its session was ended".to_owned(),
+                        },
+                    ));
+                }
+            }
+            // A silent run that was stopped says so in its stop.
+            "silent" if !data.trim().starts_with("Stopped after") => {
+                entries.push(Entry::new(*at, "silent", data.trim()));
+            }
             _ => {}
         }
     }
@@ -368,35 +627,38 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
             .fetch_all(&o.db)
             .await?;
     let answered_at = |id: i64| answered.iter().find(|a| a.0 == id).and_then(|a| a.1);
-    let mut waited_on_you = chrono::Duration::zero();
-    let mut plan_submitted: Option<At> = None;
-    let mut plan_approved: Option<At> = None;
+    let audited = answer_lines(o, &items.iter().map(|i| i.id).collect::<Vec<_>>()).await?;
+    // The plans in order: when each was put to the owner, and when it was approved.
+    let mut plans: Vec<(At, Option<At>)> = Vec::new();
     for i in &items {
         let summary = crate::web::item_summary(i);
         let (kind, title) = match i.kind.as_str() {
             "plan" => ("plan", "Plan ready for your approval".to_owned()),
             "permission" => ("permission", "Asked for permission".to_owned()),
             "ask" | "question" => ("question", format!("Asked you Q-{}", i.id)),
-            _ => ("question", "Asked you".to_owned()),
+            _ => ("question", format!("Put Q-{} to you", i.id)),
         };
-        if i.kind == "plan" {
-            plan_submitted.get_or_insert(i.created_at);
-        }
         entries.push(Entry::new(i.created_at, kind, title).text(&summary));
         let done = answered_at(i.id);
-        if i.blocking {
-            waited_on_you += done.unwrap_or_else(Utc::now) - i.created_at;
-        }
+        let mut approved_at = None;
         match (i.state.as_str(), done) {
             ("answered", Some(at)) => {
-                let (kind, title, text) = answer_line(i);
+                let (kind, mut title, text) =
+                    answer_line(i, audited.get(&i.id).map(String::as_str));
+                let mut by = None;
                 if kind == "approved" {
-                    plan_approved = Some(plan_approved.map_or(at, |p| p.max(at)));
+                    approved_at = Some(at);
+                    if gated.contains(&i.id) {
+                        title = "Plan approved by the orchestrator, as the project's setting says"
+                            .into();
+                        by = Some("orchestrator");
+                    }
                 }
-                let mut e = Entry::new(at, kind, title);
+                let mut e = Entry::new(at, kind, title).by(by);
                 if let Some(t) = text {
                     e = e.text(t);
                 }
+                e.outcome = answer_outcomes.remove(&i.id);
                 entries.push(e);
             }
             (state, Some(at)) if state != "open" => {
@@ -404,7 +666,24 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
             }
             _ => {}
         }
+        if i.kind == "plan" {
+            plans.push((i.created_at, approved_at));
+        }
     }
+    // How long it waited on the owner, as its ticket's actuals count it (`estimates::actuals`):
+    // each blocking ask, plan, question or permission to its answer or the task's end; one
+    // cancelled (asked again, or its task ended) does not count.
+    let waited_on_you: i64 = sqlx::query_scalar(
+        "select coalesce(sum(greatest(extract(epoch from
+                     least(coalesce(answered_at, now()), coalesce($2, now())) - created_at), 0)), 0)::bigint
+         from human_items
+         where task_id = $1 and blocking and kind in ('question', 'plan', 'permission', 'ask')
+           and state <> 'cancelled'",
+    )
+    .bind(&task.id)
+    .bind(ended)
+    .fetch_one(&o.db)
+    .await?;
 
     // Its checklist.
     let milestones: Vec<(String, bool, Option<String>, At)> = sqlx::query_as(
@@ -434,6 +713,10 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
     .bind(&task.id)
     .fetch_all(&o.db)
     .await?;
+    let first_session = runs.first().map(|r| r.0);
+    // On review from the first merge or pull request its work put out. One linked as the task was
+    // made (a task to review someone else's) is what it works on, not what it waits on.
+    let at_creation = |at: &At| *at - task.created_at < chrono::Duration::seconds(5);
     let mut review_since: Option<At> = None;
     let mut review_ref: Option<String> = None;
     for (kind, r, by, at) in &links {
@@ -443,7 +726,8 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
             "jira" => "ticket",
             _ => "link",
         };
-        if matches!(kind.as_str(), "mr" | "pr") && review_since.is_none_or(|s| *at < s) {
+        let its_own = first_session.map_or(!at_creation(at), |s| *at >= s);
+        if matches!(kind.as_str(), "mr" | "pr") && its_own && review_since.is_none_or(|s| *at < s) {
             review_since = Some(*at);
             review_ref = Some(r.clone());
         }
@@ -466,6 +750,7 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
 
     // The checks its agent set itself, with its own words on where things stood, and the
     // turns the usage limit cut off.
+    #[allow(clippy::type_complexity)]
     let wakeups: Vec<(
         i64,
         String,
@@ -508,93 +793,101 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
         entries.push(e);
     }
 
-    // The ticket's own status changes, from Jira.
-    let mut jira_error: Option<String> = None;
-    let mut ticket: Option<Value> = None;
-    let keys: Vec<&String> = links
+    // The ticket's own status changes, from Jira, within a deadline.
+    let keys: Vec<String> = links
         .iter()
         .filter(|l| l.0 == "jira")
-        .map(|l| &l.1)
+        .map(|l| l.1.clone())
         .collect();
-    if !keys.is_empty()
-        && let Ok(jira) = crate::jira::for_project(o, &task.project).await
-    {
-        // A ticket of another project's tracker is not this Jira's to read.
-        for key in keys.into_iter().filter(|k| jira.check(k).is_ok()).take(2) {
-            match jira.status_history(key).await {
-                Ok(changes) => {
-                    if ticket.is_none() {
-                        let last = changes.last();
-                        ticket = Some(json!({
-                            "key": key,
-                            "status": last.and_then(|c| c.to.clone()),
-                            "since": last.map(|c| c.at),
-                            "by": last.and_then(|c| c.by.clone()),
-                        }));
-                    }
-                    for c in changes {
-                        entries.push(
-                            Entry::new(
-                                c.at,
-                                "jira",
-                                format!(
-                                    "{key}: {} → {}",
-                                    c.from.as_deref().unwrap_or("?"),
-                                    c.to.as_deref().unwrap_or("?")
-                                ),
-                            )
-                            .by(c.by),
-                        );
-                    }
-                }
-                Err(e) => jira_error = Some(format!("{key}: {e:#}")),
-            }
+    let mut jira_error: Option<String> = None;
+    let mut ticket_now: Option<Value> = None;
+    match tokio::time::timeout(JIRA_DEADLINE, ticket(o, &task, &keys)).await {
+        Ok(Ok(Some((more, now)))) => {
+            entries.extend(more);
+            ticket_now = now;
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => jira_error = Some(format!("{e:#}")),
+        Err(_) => {
+            jira_error = Some(format!(
+                "Jira did not answer within {} s",
+                JIRA_DEADLINE.as_secs()
+            ))
         }
     }
 
-    // How it ended.
-    let (summary, finished_at): (Option<String>, Option<At>) =
-        sqlx::query_as("select summary, finished_at from tasks where id = $1")
-            .bind(&task.id)
-            .fetch_one(&o.db)
-            .await?;
-    let ended = matches!(
-        task.status.as_str(),
-        status::DONE | status::FAILED | status::STOPPED
-    )
-    .then(|| finished_at.unwrap_or(task.updated_at));
+    // How it ended. A stop already says so where it happened.
     if let Some(at) = ended {
-        let (kind, title) = match task.status.as_str() {
-            status::DONE => ("done", "Done"),
-            status::FAILED => ("failed", "Failed"),
-            _ => ("stopped", "Stopped"),
+        let end = match task.status.as_str() {
+            status::DONE => Some(("done", "Done")),
+            status::FAILED => Some(("failed", "Failed")),
+            _ if stops.is_empty() => Some(("stopped", "Stopped")),
+            _ => None,
         };
-        let mut e = Entry::new(at, kind, title);
-        if task.status == status::DONE
-            && let Some(s) = &summary
-        {
-            e = e.text(s);
+        if let Some((kind, title)) = end {
+            let mut e = Entry::new(at, kind, title);
+            if task.status == status::DONE
+                && let Some(s) = &summary
+            {
+                e = e.text(s);
+            }
+            entries.push(e);
         }
-        entries.push(e);
     }
 
-    // Its stages, each up to the next one, or still going.
-    let runs: Vec<(At, Option<i64>)> = sqlx::query_as(
-        "select started_at, active_ms from runs where task_id = $1 order by started_at",
-    )
-    .bind(&task.id)
-    .fetch_all(&o.db)
-    .await?;
-    let first_session = runs.first().map(|r| r.0);
-    let done_at = (task.status == status::DONE).then_some(ended).flatten();
+    // Its stages, each up to the next one, or still going. Each planning round runs from the
+    // session that wrote its plan to the plan's approval; implementing runs from there.
     let mut stages: Vec<(&str, &str, At, Option<String>)> =
         vec![("queued", "Waiting for an agent", task.created_at, None)];
     if let Some(started) = first_session {
-        if plan_submitted.is_some() {
-            stages.push(("planning", "Planning", started, None));
+        if plans.is_empty() {
+            stages.push(("implementing", "Implementing", started, None));
         }
-        let building = plan_approved.unwrap_or(started);
-        stages.push(("implementing", "Implementing", building, None));
+        let mut round = 0;
+        let mut planning = false;
+        let mut last_start = started;
+        for (submitted, approved) in &plans {
+            if !planning {
+                round += 1;
+                // The session that wrote it began the round, never before the last stage did.
+                let from = if round == 1 {
+                    started
+                } else {
+                    runs.iter()
+                        .rev()
+                        .map(|r| r.0)
+                        .find(|s| s <= submitted)
+                        .unwrap_or(*submitted)
+                        .max(last_start)
+                };
+                stages.push((
+                    "planning",
+                    if round == 1 {
+                        "Planning"
+                    } else {
+                        "Planning again"
+                    },
+                    from,
+                    None,
+                ));
+                last_start = from;
+                planning = true;
+            }
+            if let Some(at) = approved {
+                stages.push((
+                    "implementing",
+                    if round == 1 {
+                        "Implementing"
+                    } else {
+                        "Implementing again"
+                    },
+                    *at,
+                    None,
+                ));
+                last_start = *at;
+                planning = false;
+            }
+        }
     }
     if let Some(since) = review_since {
         let n = checks.iter().filter(|c| **c >= since).count();
@@ -609,15 +902,16 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
             )),
         ));
     }
-    // A stage that began before the one ahead of it (a plan approved after the review began)
-    // is folded into it rather than shown running backwards.
+    // In time order, each to the next.
     stages.sort_by_key(|s| s.2);
     let mut phases = Vec::new();
     for (n, (key, label, from, note)) in stages.iter().enumerate() {
         let to = stages.get(n + 1).map(|s| s.2).or(ended);
         phases.push(phase(key, label, *from, to, note.clone()));
     }
-    if let Some(at) = done_at {
+    if task.status == status::DONE
+        && let Some(at) = ended
+    {
         phases.push(phase("done", "Done", at, None, None));
     }
 
@@ -630,10 +924,10 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
         "stats": {
             "sessions": runs.len(),
             "active_ms": active_ms,
-            "waited_on_you_ms": waited_on_you.num_milliseconds(),
+            "waited_on_you_ms": waited_on_you * 1000,
             "checks": checks.len(),
         },
-        "ticket": ticket,
+        "ticket": ticket_now,
         "jira_error": jira_error,
         "entries": shown,
         // How many of the oldest were left out.
@@ -647,46 +941,81 @@ mod tests {
 
     #[test]
     fn a_message_says_who_sent_it_and_why() {
-        let (k, t, text) = message("# Task demo-1: Fix the login\n\nMore");
-        assert_eq!(
-            (k, t.as_str(), text.as_str()),
-            ("start", "Taken into work", "")
-        );
-        let (k, t, text) = message(
+        let wake = message(
             "[Wakeup W-38; this task was woken 6 time(s) in the last week] You asked to be woken, in your own words: \"MR !2925\".",
         );
         assert_eq!(
-            (k, t.as_str(), text.as_str()),
-            ("wake", "Woke up to check (W-38)", "")
+            (wake.kind, wake.title.as_str(), wake.check),
+            ("wake", "Woke up to check (W-38)", true)
         );
-        let (k, t, _) = message("[Wakeup W-25 from the orchestrator] Your last turn was cut off");
+        let usage = message("[Wakeup W-25 from the orchestrator] Your last turn was cut off");
+        assert_eq!((usage.kind, usage.check), ("orchestrator", false));
+        let owner = message("[Message from the human] reviewer bot left comments");
         assert_eq!(
-            (k, t.as_str()),
-            ("wake", "Woken by the orchestrator (W-25)")
-        );
-        let (k, t, text) = message("[Message from the human] reviewer bot left comments");
-        assert_eq!(
-            (k, t.as_str(), text.as_str()),
+            (owner.kind, owner.title.as_str(), owner.text.as_str()),
             ("owner", "You wrote", "reviewer bot left comments")
         );
         assert_eq!(
-            message("[Answer to Q-86 from the human] Окремий тікет").0,
-            "answer"
+            message("[Answer to Q-86 from the human] Окремий тікет").answers,
+            Some((86, false))
+        );
+        let late = message("[Late answer to Q-12 from the human, after you closed it] Yes");
+        assert_eq!(
+            (late.answers, late.text.as_str()),
+            (Some((12, true)), "Yes")
         );
         assert_eq!(
-            message("[Follow-up from the orchestrator] Your session ended").1,
+            message("[Follow-up from the orchestrator] Your session ended").title,
             "The orchestrator followed up"
         );
         assert_eq!(
-            message("[Message from Orchestrator (orchestrator, task brain)] Rule").1,
-            "The orchestrator wrote"
+            message("[Message from the orchestrator] Rule").kind,
+            "orchestrator"
         );
-        let (k, t, text) = message("[Message from dev 2 (worker, task demo-2)] Done here");
+        // As releases before v0.2.36 framed it.
         assert_eq!(
-            (k, t.as_str(), text.as_str()),
+            message("[Message from Orchestrator (orchestrator, task brain)] Rule").kind,
+            "orchestrator"
+        );
+        let agent = message(
+            "[Message from dev 2 (worker, task demo-2)] Done here\nReply with `fleet agent tell \"dev 2\" \"...\"`.",
+        );
+        assert_eq!(
+            (agent.kind, agent.title.as_str(), agent.text.as_str()),
             ("agent", "dev 2 wrote", "Done here")
         );
-        assert_eq!(message("no frame at all").0, "message");
+        // An agent named like the owner is still an agent.
+        assert_eq!(
+            message("[Message from the human resources bot (worker, task t)] hi").kind,
+            "agent"
+        );
+        assert_eq!(message("no frame at all").kind, "message");
+        // The fleet's reminder of an open question is not the owner's words.
+        let reminded = message(&format!(
+            "[Message from the human] ship it\n\n(Your question Q-5 is {} with `fleet agent close-question Q-5`.)",
+            crate::tasks::OPEN_QUESTION_NOTE
+        ));
+        assert_eq!(reminded.text, "ship it");
+    }
+
+    #[test]
+    fn a_fresh_sessions_first_text_is_its_brief_then_what_waited() {
+        let (brief, msgs) = parts(
+            "# Task demo-1: Fix it\n\nThe brief.\n\n[Message from the human] first\n\n[Message from the human] second",
+        );
+        assert!(brief);
+        assert_eq!(
+            msgs,
+            [
+                "[Message from the human] first",
+                "[Message from the human] second"
+            ]
+        );
+        let (brief, msgs) = parts("[Message from the human] only this");
+        assert!(!brief);
+        assert_eq!(msgs, ["[Message from the human] only this"]);
+        let (brief, msgs) = parts("# Task demo-1: Fix it\n\nJust the brief.");
+        assert!(brief && msgs.is_empty());
     }
 
     #[test]

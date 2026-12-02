@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
@@ -25,7 +26,12 @@ type Tab = 'todos' | 'rules' | 'triage'
 
 export default function Inbox() {
   const state = useApi<InboxT>('/api/inbox', 20_000)
-  const [tab, setTab] = useState<Tab>('todos')
+  // A link can open a tab (`?tab=rules`, as a secretary rule's code does).
+  const [params] = useSearchParams()
+  const [tab, setTab] = useState<Tab>(() => {
+    const asked = params.get('tab')
+    return asked === 'rules' || asked === 'triage' ? asked : 'todos'
+  })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 

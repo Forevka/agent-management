@@ -197,7 +197,7 @@ export function toolSummary(name: string, input: Record<string, unknown>): strin
 
 /// `code`, **bold** and *emphasis* inside a line. Links stay as their text: a URL an agent
 /// wrote is shown, not made clickable, for the same reason nothing here is markup.
-function inline(text: string, key: string): ReactNode[] {
+function inline(text: string, key: string, codes: boolean): ReactNode[] {
   const parts: ReactNode[] = []
   const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g
   let last = 0
@@ -205,14 +205,15 @@ function inline(text: string, key: string): ReactNode[] {
   let i = 0
   // The fleet's codes (F-1064, Q-87, W-38) in what the agent wrote, each explained on hover
   // (`fx/refs`); not inside `code`, which is quoted as it is.
-  const plain = (s: string) => parts.push(...refs(s, `${key}.${i++}`))
+  const words = (s: string, k: string): ReactNode[] => (codes ? refs(s, k) : [s])
+  const plain = (s: string) => parts.push(...words(s, `${key}.${i++}`))
   while ((m = re.exec(text))) {
     if (m.index > last) plain(text.slice(last, m.index))
     const t = m[0]
     const k = `${key}.${i++}`
     if (t.startsWith('`')) parts.push(<code key={k} className="fx-md__code">{t.slice(1, -1)}</code>)
-    else if (t.startsWith('**')) parts.push(<strong key={k}>{refs(t.slice(2, -2), k)}</strong>)
-    else parts.push(<em key={k}>{refs(t.slice(1, -1), k)}</em>)
+    else if (t.startsWith('**')) parts.push(<strong key={k}>{words(t.slice(2, -2), k)}</strong>)
+    else parts.push(<em key={k}>{words(t.slice(1, -1), k)}</em>)
     last = m.index + t.length
   }
   if (last < text.length) plain(text.slice(last))
@@ -220,8 +221,10 @@ function inline(text: string, key: string): ReactNode[] {
 }
 
 /// Enough Markdown for what agents write: paragraphs, headings, lists, fenced code and inline
-/// code. Anything else reads fine as the text it is.
-export function Markdown({ text }: { text: string }) {
+/// code. Anything else reads fine as the text it is. `codes: false` leaves the fleet's codes as
+/// text: a block still being written grows through "F-1", "F-10", "F-106", each of them a code.
+export function Markdown({ text, codes = true }: { text: string; codes?: boolean }) {
+  const inline_ = (t: string, k: string) => inline(t, k, codes)
   const blocks: ReactNode[] = []
   const lines = text.split('\n')
   let para: string[] = []
@@ -231,7 +234,7 @@ export function Markdown({ text }: { text: string }) {
       const k = `p${blocks.length}`
       blocks.push(
         <p key={k} className="fx-md__p">
-          {para.flatMap((l, i) => (i ? [<br key={`${k}.br${i}`} />, ...inline(l, `${k}.${i}`)] : inline(l, `${k}.${i}`)))}
+          {para.flatMap((l, i) => (i ? [<br key={`${k}.br${i}`} />, ...inline_(l, `${k}.${i}`)] : inline_(l, `${k}.${i}`)))}
         </p>,
       )
       para = []
@@ -240,7 +243,7 @@ export function Markdown({ text }: { text: string }) {
   const flushList = () => {
     if (list) {
       const k = `l${blocks.length}`
-      const items = list.items.map((it, i) => <li key={i}>{inline(it, `${k}.${i}`)}</li>)
+      const items = list.items.map((it, i) => <li key={i}>{inline_(it, `${k}.${i}`)}</li>)
       blocks.push(list.ordered ? <ol key={k} className="fx-md__list">{items}</ol> : <ul key={k} className="fx-md__list">{items}</ul>)
       list = null
     }
@@ -267,7 +270,7 @@ export function Markdown({ text }: { text: string }) {
       flushList()
       blocks.push(
         <p key={`h${blocks.length}`} className="fx-md__h">
-          {inline(heading[2], `h${blocks.length}`)}
+          {inline_(heading[2], `h${blocks.length}`)}
         </p>,
       )
     } else if (bullet || numbered) {
@@ -442,7 +445,7 @@ export function SessionPartial({ p, agent }: { p: Partial; agent: string }) {
     <div className="fx-session__say" aria-live="polite">
       <div className="fx-session__who">{agent}</div>
       <div className="fx-session__streaming">
-        <Markdown text={p.text} />
+        <Markdown text={p.text} codes={false} />
       </div>
     </div>
   )

@@ -92,6 +92,11 @@ const whenOf = (at: string) => `${dayOf(at)} ${timeOf(at)}`
 const range = (from: string, to: string) =>
   `from ${whenOf(from)} to ${dayOf(to) === dayOf(from) ? timeOf(to) : whenOf(to)}`
 
+/** An entry's key: what it is and when, which stays the same as older entries drop off. */
+function keyOf(e: HistoryEntry): string {
+  return `${e.at}|${e.kind}|${e.title}|${(e.text ?? '').slice(0, 40)}`
+}
+
 /** A run of an agent's checks, folded: following a merge request is mostly this. */
 type Item = { one: HistoryEntry } | { checks: HistoryEntry[] }
 
@@ -157,7 +162,7 @@ function Entry({ e }: { e: HistoryEntry }) {
           )}
           {e.faded && (
             <Text size="1" tone="muted">
-              · replaced before it was due
+              · cancelled before it was due
             </Text>
           )}
         </Row>
@@ -184,7 +189,7 @@ function Checks({ entries }: { entries: HistoryEntry[] }) {
           </Button>
         </li>
         {entries.map((e, i) => (
-          <Entry key={i} e={e} />
+          <Entry key={`${keyOf(e)}|${i}`} e={e} />
         ))}
       </>
     )
@@ -198,7 +203,9 @@ function Checks({ entries }: { entries: HistoryEntry[] }) {
       <div className="fx-history__body">
         <Row gap="1">
           <Text size="2" weight="medium">
-            Its agent checked {woke} time{woke === 1 ? '' : 's'}
+            {woke > 0
+              ? `Its agent checked ${woke} time${woke === 1 ? '' : 's'}`
+              : `Its agent set ${entries.length} checks`}
           </Text>
           <Text size="1" tone="muted">
             · over {span(ms(last.at) - ms(first.at))}, until {whenOf(last.at)}
@@ -292,15 +299,18 @@ export function TaskHistory({ history: h }: { history: TaskHistoryData }) {
         </Text>
       )}
       <ol className="fx-history">
-        {items.flatMap((it, i) => {
+        {items.flatMap((it) => {
           const first = 'one' in it ? it.one : it.checks[0]
           const d = dayOf(first.at)
           const header = d !== day
           day = d
-          const entry = 'one' in it ? <Entry key={i} e={it.one} /> : <Checks key={i} entries={it.checks} />
+          // Keyed by what it is, not where: when the oldest entries are left out, an entry opened
+          // with "More" stays the one that is open.
+          const entry =
+            'one' in it ? <Entry key={keyOf(it.one)} e={it.one} /> : <Checks key={`f|${keyOf(first)}`} entries={it.checks} />
           return header
             ? [
-                <li key={`d${i}`} className="fx-history__day">
+                <li key={`d|${d}`} className="fx-history__day">
                   <Text size="1" weight="medium" tone="muted">
                     {d}
                   </Text>
