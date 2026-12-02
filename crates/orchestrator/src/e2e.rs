@@ -2808,9 +2808,143 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         .await
         .is_err()
     );
+    let answered_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()")
+        .fetch_one(db)
+        .await
+        .unwrap();
     owner_answer(o, not_routed, Answer::Choice(0))
         .await
         .unwrap();
+    // The answer resumes the agent, which finishes its task and closes its open questions: the
+    // card below comes after that.
+    wait_for("the agent to finish with the owner's answer", || async {
+        let finished: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("select finished_at from tasks where id = $1")
+                .bind(&worker.id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        finished.filter(|f| *f > answered_at).map(|_| ())
+    })
+    .await;
+
+    // A card: two requests that belong together, put to the owner at once with triage's own
+    // options; the owner's press answers both as theirs, closes the card and tells triage.
+    sqlx::query("update tasks set status = 'waiting' where id = $1")
+        .bind(&worker.id)
+        .execute(db)
+        .await
+        .unwrap();
+    let door = ask("Door colour? triage-card").await;
+    let fence = ask("Fence colour? triage-card").await;
+    let card: i64 = wait_for("triage composes a card", || async {
+        crate::triage::tick(o).await.unwrap();
+        sqlx::query_scalar::<_, i64>(
+            "select id from triage_cards where $1 = any(items) and $2 = any(items) and state = 'open'",
+        )
+        .bind(door)
+        .bind(fence)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert!(row(door).await.carded_at.is_some() && row(fence).await.carded_at.is_some());
+    let buttons = chat
+        .ops
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|op| match op {
+            Op::Send { html, keyboard, .. } if html.contains(&format!("C-{card}</b>")) => {
+                Some(keyboard.len())
+            }
+            _ => None,
+        })
+        .expect("the card in front of the owner");
+    assert_eq!(buttons, 3, "two options and the web");
+    // Triage's own options are buttons, not its decision: it cannot settle them any more.
+    assert!(
+        crate::triage::tool(
+            o,
+            "triage_settle",
+            &json!({"id": format!("Q-{door}"), "decision": "answer", "text": "x", "reason": "x"}),
+        )
+        .await
+        .is_err()
+    );
+    let said = crate::triage::press(o, &format!("c|{card}|0"))
+        .await
+        .unwrap();
+    assert!(said.contains("Blue for both"), "{said}");
+    for q in [door, fence] {
+        let r = row(q).await;
+        assert_eq!(r.state, "answered");
+        assert_eq!(r.answer.unwrap().0["by"], "owner", "the owner's press");
+    }
+    assert!(
+        crate::triage::press(o, &format!("c|{card}|1"))
+            .await
+            .is_err(),
+        "pressed once"
+    );
+    assert!(chat.ops.lock().unwrap().iter().any(
+        |op| matches!(op, Op::Edit { html, .. } if html.contains(&format!("C-{card}</b>")) && html.contains("You chose: Blue for both"))
+    ));
+    let told: i64 = sqlx::query_scalar(
+        "select count(*) from triage_events where kind = 'owner_answer' and text like $1",
+    )
+    .bind(format!("C-{card}:%"))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(told, 1, "triage hears what the owner chose");
+    // A card of one request is answered by a reply in the owner's words, and brought up again
+    // at most once a day.
+    sqlx::query("update tasks set status = 'waiting' where id = $1")
+        .bind(&worker.id)
+        .execute(db)
+        .await
+        .unwrap();
+    let gate = ask("Gate colour?").await;
+    let made = crate::triage::tool(
+        o,
+        "triage_card",
+        &json!({"items": [format!("Q-{gate}")], "text": "",
+                "options": [{"label": "Green", "answers": {format!("Q-{gate}"): "text: green"}}]}),
+    )
+    .await
+    .unwrap();
+    let one: i64 = made["C-".len()..]
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    crate::triage::tool(o, "triage_remind", &json!({"id": format!("C-{one}")}))
+        .await
+        .unwrap();
+    let e = crate::triage::tool(o, "triage_remind", &json!({"id": format!("C-{one}")}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("already reminded today"), "{e}");
+    let card_row = crate::triage::card_by_message(
+        o,
+        sqlx::query_scalar::<_, i64>("select tg_msg from triage_cards where id = $1")
+            .bind(one)
+            .fetch_one(db)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .expect("the card is open");
+    crate::triage::card_reply(o, &card_row, "Dark green")
+        .await
+        .unwrap();
+    let r = row(gate).await;
+    assert_eq!(r.state, "answered");
+    assert_eq!(r.answer.unwrap().0["text"], "Dark green");
 
     // Off: everything it still held goes to the owner at once.
     crate::triage::set_enabled(o, false, "owner").await.unwrap();

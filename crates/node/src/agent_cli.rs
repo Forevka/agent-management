@@ -263,6 +263,16 @@ pub enum AgentCmd {
     },
     /// A request (Q-12) as it is now.
     Item { id: String },
+    /// Put requests to the owner on one card with your own options, as JSON on stdin (`--spec -`):
+    /// {"items": ["Q-12", "Q-13"], "text": "what the owner needs to know", "options": [{"label":
+    /// "Approve both", "answers": {"Q-12": "approve", "Q-13": "allow"}}]}. Answers: approve,
+    /// "revise: ...", allow, "deny[: why]", "choice: N", "text: ...", accept, dismiss.
+    Card {
+        #[arg(long)]
+        spec: String,
+    },
+    /// Bring a card (C-3) up again: once a day at most, never while the owner is away.
+    Remind { id: String },
     // Orchestrator (brain) only.
     /// List projects, their nodes and open tasks.
     Projects,
@@ -1348,6 +1358,13 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         ),
         AgentCmd::Pass { id, note } => ("triage_pass", json!({"id": id, "note": note})),
         AgentCmd::Item { id } => ("triage_item", json!({"id": id})),
+        AgentCmd::Card { spec } => {
+            let text = stdin_if_dash(spec)?;
+            let spec: Value =
+                serde_json::from_str(&text).context("--spec is JSON: {\"items\": [...], ...}")?;
+            ("triage_card", spec)
+        }
+        AgentCmd::Remind { id } => ("triage_remind", json!({"id": id})),
         AgentCmd::Reply { text } => ("reply_owner", json!({"text": stdin_if_dash(text)?})),
         AgentCmd::SecretaryNote { text } => {
             ("secretary_note", json!({"text": stdin_if_dash(text)?}))
@@ -1892,6 +1909,8 @@ fn shown(role: &str, path: &str) -> bool {
         "return",
         "pass",
         "item",
+        "card",
+        "remind",
         "tasks",
         "jira issue",
         "jira search",
@@ -2243,7 +2262,7 @@ mod tests {
         // Triage: its own four and reads; nothing that acts, and not the secretary's own triage.
         let triage = help(Some(crate::skill::TRIAGE_ROLE), &["agent"]);
         for name in [
-            "settle", "return", "pass", "item", "tasks", "jira", "people",
+            "settle", "return", "pass", "item", "card", "remind", "tasks", "jira", "people",
         ] {
             assert!(lists(&triage, name), "{name}: {triage}");
         }

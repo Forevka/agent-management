@@ -784,6 +784,24 @@ EOF
 - `fleet agent return Q-12 --feedback -`: a plan or a draft that misses the brief, with what to
   change. The agent revises it.
 - `fleet agent pass Q-12 --note "..."`: put it to the owner now. Do this whenever you are unsure.
+- `fleet agent card --spec -`: put several requests of one project to the owner as one card,
+  with your own words and up to six buttons, each answering every request it covers:
+
+  ```
+  fleet agent card --spec - <<'EOF'
+  {"items": ["Q-12", "Q-13"],
+   "text": "oleksii asks for the catalog routes too: widen !2925, or file a follow-up.",
+   "options": [{"label": "Follow-up ticket", "answers": {"Q-12": "choice: 1", "Q-13": "approve"}},
+               {"label": "Widen the MR", "answers": {"Q-12": "choice: 0", "Q-13": "revise: cover the catalog routes too"}}]}
+  EOF
+  ```
+
+  Answers: `approve`, `revise: ...` (a plan), `allow`, `deny[: why]` (a permission),
+  `choice: N`, `text: ...` (a question), `accept`, `dismiss` (a reply drafted in the owner's
+  name: shown to them word for word). The owner's press answers each request as theirs, and
+  you hear what they chose. Prefer one card for what belongs together over several passes.
+- `fleet agent remind C-3`: bring a card up again, when it matters that it waits. Once a day at
+  most, never while the owner is away.
 - `fleet agent item Q-12`: the request again, as it is now.
 
 Always give `--reason`: the owner reads it beside what you decided. Name the standing order you

@@ -363,8 +363,19 @@ for line in sys.stdin:
         tool("web_link", {"page": "/secrets", "text": "Set the Jira token"})
         out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
     elif text.startswith("[Triage batch"):
-        # Triage deciding each request by a marker in its text: answer it, send it back, or put
-        # it to the owner; anything else is left for its deadline.
+        # Triage deciding each request by a marker in its text: answer it, send it back, put it
+        # to the owner, or put those that belong together on one card; anything else is left for
+        # its deadline.
+        carded = [b.split(" ", 1)[0] for b in text.split("\n--- ")[1:]
+                  if b.startswith("Q-") and "triage-card" in b.split("\nRequest: ", 1)[-1]]
+        if carded:
+            tool("triage_card", {
+                "items": carded,
+                "text": "Two questions about the paint, one answer.",
+                "options": [
+                    {"label": "Blue for both", "answers": {q: "choice: 1" for q in carded}},
+                    {"label": "Red for both", "answers": {q: "choice: 0" for q in carded}},
+                ]})
         for block in text.split("\n--- ")[1:]:
             head = block.split(" ", 1)[0]
             if not head.startswith("Q-"):

@@ -596,6 +596,20 @@ async fn handle_update(o: &Arc<Orchestrator>, bot: &Bot, chat_id: i64, u: Update
                 .await;
             return;
         }
+        // An option of a card triage composed (see `triage`): the owner's press.
+        if let Some(data) = cb
+            .data
+            .as_deref()
+            .filter(|d| crate::triage::is_card_button(d))
+        {
+            let reply = crate::triage::press(o, data)
+                .await
+                .unwrap_or_else(|e| format!("Failed: {e:#}"));
+            let _ = bot
+                .answer_callback_query(&cb.id, Some(&clip(&reply, 190)))
+                .await;
+            return;
+        }
         // Undo on a standing rule the brain recorded (see `agent_rules`).
         if let Some(data) = cb
             .data
@@ -728,6 +742,23 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
     let topic = msg.topic_id();
     if text.starts_with('/') {
         return command(o, msg, topic, text).await;
+    }
+    // A reply to a card triage composed answers it (see `triage::card_reply`).
+    if let Some(reply) = &msg.reply_to_message
+        && let Some(card) = crate::triage::card_by_message(o, reply.message_id).await?
+    {
+        let res = crate::triage::card_reply(o, &card, text).await?;
+        o.chat
+            .send(
+                From::Orchestrator,
+                topic,
+                &esc(&res),
+                vec![],
+                Some(msg.message_id),
+                Notify::Silent,
+            )
+            .await?;
+        return Ok(());
     }
     // A reply to a question answers it, wherever it is.
     if let Some(reply) = &msg.reply_to_message
