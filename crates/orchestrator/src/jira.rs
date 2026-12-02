@@ -36,6 +36,50 @@ const MAX_RESULTS: i64 = 50;
 /// The most of one issue's answer read for its page: a description with tables runs to tens of
 /// KiB, and nothing a person would read is near this.
 const MAX_DOC_BYTES: usize = 2 * 1024 * 1024;
+/// How many pages of 100 changes a ticket's status history reads at most: a ticket that has
+/// changed a thousand times shows its first thousand changes.
+const MAX_HISTORY_PAGES: usize = 10;
+
+/// One change of a ticket's status (see [`Jira::status_history`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusChange {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Who moved it, as Jira names them.
+    pub by: Option<String>,
+}
+
+/// The status changes in a list of Jira changelog entries (`histories`, or a changelog page's
+/// `values`): each entry is one edit, by one person at one time, of any number of fields.
+fn status_changes(entries: &Value) -> Vec<StatusChange> {
+    let Some(entries) = entries.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        // Jira writes `2026-12-01T09:12:30.123+0000`.
+        let Some(at) = e["created"].as_str().and_then(|s| {
+            chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z")
+                .ok()
+                .map(|t| t.with_timezone(&chrono::Utc))
+        }) else {
+            continue;
+        };
+        let by = e["author"]["displayName"].as_str().map(str::to_owned);
+        for item in e["items"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            if item["field"] == "status" || item["fieldId"] == "status" {
+                out.push(StatusChange {
+                    at,
+                    from: item["fromString"].as_str().map(str::to_owned),
+                    to: item["toString"].as_str().map(str::to_owned),
+                    by: by.clone(),
+                });
+            }
+        }
+    }
+    out
+}
 /// What a cleaned document keeps at most (see [`adf_doc`]): deeper or longer is cut off, said so
 /// with a `truncated` node.
 const DOC_MAX_DEPTH: usize = 32;
@@ -362,6 +406,52 @@ impl Jira {
             out["description"] = json!(clip(text.trim(), MAX_TEXT));
             out["doc"] = adf_doc(d).unwrap_or(Value::Null);
         }
+        Ok(out)
+    }
+
+    /// A ticket's status changes, oldest first: when, from what, to what, and who moved it. For
+    /// a task's history, which sets them beside what the fleet did, so the time a ticket spent
+    /// waiting on someone shows next to the agent's own checks.
+    ///
+    /// Cloud's paged changelog (`issue/{key}/changelog`), read up to [`MAX_HISTORY_PAGES`] pages
+    /// of 100; a Jira without it (Server, Data Center answer 404 there) gives the changelog the
+    /// issue itself carries when expanded.
+    pub async fn status_history(&self, key: &str) -> Result<Vec<StatusChange>> {
+        self.check(key)?;
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for page_no in 0..MAX_HISTORY_PAGES {
+            let page = match self
+                .call(
+                    reqwest::Method::GET,
+                    &format!("issue/{key}/changelog?startAt={start}&maxResults=100"),
+                    None,
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(e) if page_no == 0 && format!("{e:#}").starts_with("Jira answered 404") => {
+                    let v = self
+                        .call(
+                            reqwest::Method::GET,
+                            &format!("issue/{key}?fields=status&expand=changelog"),
+                            None,
+                        )
+                        .await?;
+                    out.extend(status_changes(&v["changelog"]["histories"]));
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let read = page["values"].as_array().map_or(0, Vec::len);
+            out.extend(status_changes(&page["values"]));
+            start += read;
+            let total = page["total"].as_u64().unwrap_or(0) as usize;
+            if read == 0 || page["isLast"].as_bool() == Some(true) || start >= total {
+                break;
+            }
+        }
+        out.sort_by_key(|c| c.at);
         Ok(out)
     }
 
@@ -693,7 +783,8 @@ impl Jira {
         Ok(json!({"issue": key, "updated": true}))
     }
 
-    fn check(&self, issue: &str) -> Result<()> {
+    /// Refuses an issue key of another project's tracker, before any request is made.
+    pub(crate) fn check(&self, issue: &str) -> Result<()> {
         ensure!(
             is_own_key(&self.key, issue),
             "{issue} is not an issue of this project's Jira ({}-…)",
@@ -1253,6 +1344,96 @@ mod tests {
         );
         // Another project's tracker is refused before any request is made.
         assert!(j.issue("DAP-80").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tickets_status_history_is_read_page_by_page_or_from_the_issue() {
+        let entry = |at: &str, by: &str, items: Value| json!({"created": at, "author": {"displayName": by}, "items": items});
+        let server = MockServer::start().await;
+        // Cloud: the paged changelog. Only status changes count; other fields edited at the same
+        // time are left out.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/BIOINS-5702/changelog"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "total": 3, "isLast": false, "values": [
+                    entry("2026-12-01T05:00:20.000+0000", "Bohdan", json!([
+                        {"field": "status", "fromString": "To Do", "toString": "In Progress"},
+                        {"field": "assignee", "fromString": null, "toString": "Bohdan"}])),
+                    entry("2026-12-01T09:12:30.123+0200", "Bohdan", json!([
+                        {"field": "labels", "fromString": "", "toString": "security"}])),
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/BIOINS-5702/changelog"))
+            .and(query_param("startAt", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "total": 3, "isLast": true, "values": [
+                    entry("2026-12-02T08:09:01.034+0000", "Andrii", json!([
+                        {"fieldId": "status", "fromString": "In Progress", "toString": "Need Code Review"}])),
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let j = Jira::for_test(&server.uri(), "BIOINS", None);
+        let changes = j.status_history("BIOINS-5702").await.unwrap();
+        let shown: Vec<(String, &str, &str, &str)> = changes
+            .iter()
+            .map(|c| {
+                (
+                    c.at.to_rfc3339(),
+                    c.from.as_deref().unwrap_or(""),
+                    c.to.as_deref().unwrap_or(""),
+                    c.by.as_deref().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "2026-12-01T05:00:20+00:00".to_owned(),
+                    "To Do",
+                    "In Progress",
+                    "Bohdan"
+                ),
+                (
+                    "2026-12-02T08:09:01.034+00:00".to_owned(),
+                    "In Progress",
+                    "Need Code Review",
+                    "Andrii"
+                ),
+            ]
+        );
+        assert!(j.status_history("DAP-80").await.is_err());
+
+        // A Jira without the paged changelog: the one the issue carries.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/BIOINS-1/changelog"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/BIOINS-1"))
+            .and(query_param("expand", "changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "changelog": {"histories": [
+                    entry("2026-11-30T10:00:00.000+0000", "Liana", json!([
+                        {"field": "status", "fromString": "Open", "toString": "Done"}])),
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let j = Jira::for_test(&server.uri(), "BIOINS", None);
+        let changes = j.status_history("BIOINS-1").await.unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].to.as_deref(), Some("Done"));
     }
 
     /// A description as Jira's editor writes it, with something of every kind the page lays out

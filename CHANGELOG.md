@@ -7,6 +7,23 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Every task has a History, the first tab on its page.** It is the task's own story, whichever
+  agents and sessions it went through: made (and from what), taken into work, the plan and its
+  approval, your questions and answers, the checklist's steps, the merge request linked, whom it
+  waited on, every check its agent set with its own words on where things stood, what each of
+  its turns ended with, sessions that failed or were cut off by the usage limit, and how it ended.
+  - The ticket's status changes are read from Jira as the tab opens, with who moved it and when,
+    so the time a merge request sat in Need Code Review shows beside the agent's checks. Nothing
+    is stored for this; a Jira that cannot be read is said so above the list.
+  - On top, its stages as one bar: waiting for an agent, planning, implementing, on review (with
+    how many times its agent checked), done, each as long as it took. Beneath: sessions, the
+    agents' working time, the time it waited on you, and the ticket's status.
+  - A run of checks folds into one line ("checked 7 times over 1d 2h", with the latest word).
+  - Built from what the fleet already records: no migration, no new setting. The fleet's own
+    standing sessions (the brain, the secretary, the retrospective) have none.
+
+## v0.2.39 — 2026-12-02
+
 - **An agent that has finished its turn no longer shows as working.** Claude keeps a session open
   for a while after it answers, until the node closes it, and the board, the task pages and
   Telegram's `/tasks` counted that open session as an agent at work: a spinning dot counting up

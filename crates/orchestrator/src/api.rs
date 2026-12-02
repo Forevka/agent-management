@@ -49,6 +49,7 @@ pub fn router() -> Router<O> {
         .route("/api/tasks", get(tasks))
         .route("/api/tasks/{id}", get(task).post(task_act))
         .route("/api/tasks/{id}/events", get(task_events))
+        .route("/api/tasks/{id}/history", get(task_history))
         .route("/api/tasks/{id}/stream", get(task_stream))
         .route("/api/tasks/{id}/links", post(task_link))
         .route("/api/tasks/{id}/attachments", post(task_attach))
@@ -735,6 +736,17 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
         })).collect::<Vec<_>>(),
         "items": items.iter().map(item_json).collect::<Vec<_>>(),
     })))
+}
+
+/// A task's history (see `history`): its stages and how long each took, a few totals, and
+/// everything that happened to it in order, with its ticket's status changes read from Jira.
+async fn task_history(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
+    guard!(o, h);
+    Ok(Json(
+        crate::history::of_task(&o, &id)
+            .await?
+            .context("no such task")?,
+    ))
 }
 
 /// Where a text handed to a task went, as the UI says it.

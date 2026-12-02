@@ -343,7 +343,9 @@ for line in sys.stdin:
         tool("ask_human", {"question": "Should I push?", "options": ["Yes", "No"], "blocking": True})
         tool("ask_human", {"question": "FYI: the bikeshed had two coats already.", "blocking": False})
         tool("ask_human", {"question": "Push the branch? It uses token " + jira_token(), "options": ["Yes", "No"], "blocking": True})
-        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+        # The real CLI ends a turn with its last words in `result`; a task's history shows them.
+        out({"type": "result", "subtype": "success", "result": "First coat on; the push waits on your answer.",
+             "total_cost_usd": 0.0})
     elif text.startswith("[Message from the owner] admin"):
         # The brain administering the fleet: free reads, then changes that wait for the owner.
         tool("admin_read", {"what": "projects"})

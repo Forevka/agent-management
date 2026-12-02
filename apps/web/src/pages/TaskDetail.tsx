@@ -16,6 +16,7 @@ import { Note } from '@/components/fx/note'
 import { ProjectTag } from '@/components/fx/project'
 import { EstimateStatus, progressLines } from '@/components/fx/estimate'
 import { ExternalBadge, ExternalEditor, externalSource } from '@/components/fx/external'
+import { TaskHistory, type TaskHistoryData } from '@/components/fx/history'
 import * as api from '../api'
 import type { Agents, Events, ExternalKind, Item, Task, TaskDetail as Detail, TaskLink } from '../api'
 import { ActionButton, Duration, ErrorNote, Loaded, Pre, StatusBadge, When, useApi } from '../ui'
@@ -465,14 +466,21 @@ function Event({ kind, at, data }: { kind: string; at: string; data: string }) {
   )
 }
 
-type Tab = 'sessions' | 'checklist' | 'brief' | 'summary' | 'transcript'
+type Tab = 'history' | 'sessions' | 'checklist' | 'brief' | 'summary' | 'transcript'
 
 export default function TaskDetail() {
   const { id = '' } = useParams()
   const navigate = useNavigate()
   const state = useApi<Detail>(`/api/tasks/${encodeURIComponent(id)}`, 10_000)
   const events = useApi<Events>(`/api/tasks/${encodeURIComponent(id)}/events?limit=200`)
-  const [tab, setTab] = useState<Tab>('sessions')
+  // The fleet's own standing sessions are not work with a story: thousands of turns, no stages.
+  const [tab, setTab] = useState<Tab>(BUILTIN.includes(id) ? 'sessions' : 'history')
+  // Read when shown (it asks Jira for the ticket's status changes), and again now and then.
+  const history = useApi<TaskHistoryData>(
+    tab === 'history' ? `/api/tasks/${encodeURIComponent(id)}/history` : null,
+    60_000,
+    { keepPrevious: true },
+  )
   const attachPath = `/api/tasks/${encodeURIComponent(id)}/attachments`
   // The edit form is part of the URL (`?edit=1`), so the board can link straight to it.
   const [params, setParams] = useSearchParams()
@@ -695,6 +703,7 @@ export default function TaskDetail() {
                 value={tab}
                 onChange={setTab}
                 options={[
+                  ...(BUILTIN.includes(d.task.id) ? [] : [{ value: 'history' as Tab, label: 'History' }]),
                   { value: 'sessions', label: 'Sessions', count: d.sessions.length },
                   { value: 'checklist', label: 'Checklist', count: d.milestones.length },
                   { value: 'brief', label: 'Brief' },
@@ -702,6 +711,18 @@ export default function TaskDetail() {
                   { value: 'transcript', label: 'Transcript' },
                 ]}
               />
+
+              {tab === 'history' && (
+                <Loaded state={history}>
+                  {(h) => (
+                    <Card>
+                      <CardContent>
+                        <TaskHistory history={h} />
+                      </CardContent>
+                    </Card>
+                  )}
+                </Loaded>
+              )}
 
               {tab === 'sessions' && (
                 <Table

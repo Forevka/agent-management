@@ -2821,6 +2821,67 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         "{moved:?}"
     );
 
+    // Its history (see `history`): made from the roadmap, its merge request out for review, and
+    // the ticket's own status changes read from Jira with who made them (only those: another
+    // field changed at the same time is not a status).
+    Mock::given(method("GET"))
+        .and(path("/rest/api/2/issue/ROAD-1/changelog"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "total": 2, "isLast": true, "values": [
+            {"created": "2026-12-01T05:00:20.000+0000", "author": {"displayName": "Owner"},
+             "items": [{"field": "status", "fromString": "To Do", "toString": "In Progress"},
+                       {"field": "assignee", "fromString": null, "toString": "Owner"}]},
+            {"created": "2026-12-01T09:12:30.000+0000", "author": {"displayName": "Andrii"},
+             "items": [{"field": "status", "fromString": "In Progress", "toString": "In Review"}]},
+        ]})))
+        .mount(&jira)
+        .await;
+    let h = api_get(o, "/api/tasks/road-ROAD-1/history").await;
+    let entries = h["entries"].as_array().unwrap();
+    let titled = |kind: &str| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|e| e["kind"] == kind)
+            .map(|e| e["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(
+        titled("created")[0].starts_with("Started from the roadmap"),
+        "{h}"
+    );
+    assert_eq!(
+        titled("jira"),
+        [
+            "ROAD-1: To Do → In Progress",
+            "ROAD-1: In Progress → In Review"
+        ],
+        "{h}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == "jira" && e["by"] == "Andrii"),
+        "who moved it: {h}"
+    );
+    assert_eq!(
+        (&h["ticket"]["key"], &h["ticket"]["status"]),
+        (&json!("ROAD-1"), &json!("In Review")),
+        "{h}"
+    );
+    assert!(h["jira_error"].is_null(), "{h}");
+    assert!(titled("link").iter().any(|t| t.contains("!12")), "{h}");
+    let review = h["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["key"] == "review")
+        .cloned()
+        .unwrap_or_else(|| panic!("on review once its merge request is linked: {h}"));
+    assert!(
+        review["note"].as_str().unwrap().contains("!12") && review["to"].is_null(),
+        "still on review: {review}"
+    );
+
     // Estimates (see `estimates`). The ticket list carries each ticket's own: ROAD-2's, by the
     // brain, in points.
     let list = api_get(o, "/api/jira?project=road&assignee=any&status=any").await;
@@ -4696,6 +4757,11 @@ async fn api_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
             &["task"],
         ),
         ("/api/tasks/demo-BS-1/events", &["events"], &[]),
+        (
+            "/api/tasks/demo-BS-1/history",
+            &["phases", "entries"],
+            &["stats"],
+        ),
         ("/api/runs", &["runs"], &[]),
         ("/api/runs?project=demo&task=demo-BS-1", &["runs"], &[]),
         ("/api/projects", &["projects"], &[]),
@@ -4942,6 +5008,73 @@ async fn api_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await;
     assert_eq!(status, 200, "{body}");
     assert!(!body["events"].as_array().unwrap().is_empty(), "{body}");
+
+    // Its history: the task's story in order, whichever sessions it went through, from what the
+    // fleet already recorded. demo-BS-1 was made from a ticket, briefed, planned, approved,
+    // worked through its checklist and linked what it made.
+    let (status, h) = call(
+        "GET",
+        "/api/tasks/demo-BS-1/history",
+        Some(cookie.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{h}");
+    let entries = h["entries"].as_array().unwrap();
+    let kinds: std::collections::HashSet<&str> =
+        entries.iter().filter_map(|e| e["kind"].as_str()).collect();
+    for kind in ["created", "start", "plan", "approved", "milestone", "link"] {
+        assert!(kinds.contains(kind), "no {kind} in its history: {kinds:?}");
+    }
+    assert_eq!(
+        entries[0]["kind"], "created",
+        "it starts where the task did: {h}"
+    );
+    let at = |e: &Value| {
+        e["at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+    };
+    assert!(
+        entries.windows(2).all(|w| at(&w[0]) <= at(&w[1])),
+        "in order: {h}"
+    );
+    // A message into its session carries what the agent answered at the end of that turn.
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == "start" && e["outcome"].is_string()),
+        "the brief's turn has its answer: {h}"
+    );
+    // An answer to a question is the question's own entry, not a second one.
+    assert!(
+        !entries.iter().any(|e| e["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("[Answer to"))),
+        "{h}"
+    );
+    let phases: Vec<&str> = h["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["key"].as_str())
+        .collect();
+    assert_eq!(
+        &phases[..3],
+        ["queued", "planning", "implementing"],
+        "its stages: {h}"
+    );
+    assert!(h["stats"]["sessions"].as_i64().unwrap() > 0, "{h}");
+    let (status, _) = call(
+        "GET",
+        "/api/tasks/no-such-task/history",
+        Some(cookie.clone()),
+        None,
+    )
+    .await;
+    assert_ne!(status, 200);
 
     // A node's settings never carry its secret out to the browser.
     let (status, body) = call("GET", "/api/nodes", Some(cookie.clone()), None).await;

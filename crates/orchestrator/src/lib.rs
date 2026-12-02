@@ -23,6 +23,7 @@ pub mod estimates;
 pub mod external;
 pub mod feeds;
 pub mod habits;
+pub mod history;
 pub mod human;
 pub mod integrations;
 pub mod jira;

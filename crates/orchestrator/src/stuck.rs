@@ -39,8 +39,17 @@ use crate::{
 /// in progress, which it is.
 const LOOK_BACK: i64 = 40;
 
+/// SQL that is true for a `task_events.data` line out that may be a `result`, cheaply: a line
+/// that starts by naming another type is not read past its start (Postgres decompresses only the
+/// start for `left`), since only a `result` names its type later (Claude's starts with its
+/// figures), and one that names it first is read too. True for some lines that are not results:
+/// `ends_turn` decides. Interpolated into queries, never with anything but this text.
+pub(crate) const MAY_BE_RESULT: &str = "(left(data, 9) <> '{\"type\":\"'
+      or left(data, 16) = '{\"type\":\"result\"')
+     and data like '%\"result\"%'";
+
 /// Whether `data`, a line out of a session, is the `result` that ends a turn.
-fn ends_turn(kind: &str, data: &str) -> bool {
+pub(crate) fn ends_turn(kind: &str, data: &str) -> bool {
     kind == "out"
         && data.contains("result")
         && serde_json::from_str::<serde_json::Value>(data).is_ok_and(|v| v["type"] == "result")
@@ -145,10 +154,8 @@ fn mid_turn<'a>(newest_first: impl IntoIterator<Item = (&'a str, &'a str)>) -> b
 /// idle until the node closes it, so a live session is not by itself an agent at work.
 ///
 /// One query for all of them, which brings only each line's first characters (its type) and the
-/// whole of a line only when it may be a `result`: the rest is mostly tool output, which can be
-/// long. A line that starts by naming another type is not read past its start at all (Postgres
-/// decompresses only the start for `left`): only a `result` names its type later, and one that
-/// names it first is still read. A turn longer than the lines looked at is dated from its last
+/// whole of a line only when it may be a `result` ([`MAY_BE_RESULT`]): the rest is mostly tool
+/// output, which can be long. A turn longer than the lines looked at is dated from its last
 /// message in, one more lookup for those only.
 pub(crate) async fn turns(
     o: &Orchestrator,
@@ -157,22 +164,19 @@ pub(crate) async fn turns(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, String, DateTime<Utc>, String, String)> = sqlx::query_as(
-        "select e.task_id, e.kind, e.at,
-                case when e.kind = 'out' then left(e.data, 32) else '' end,
-                case when e.kind = 'out'
-                           and (left(e.data, 9) <> '{\"type\":\"'
-                                or left(e.data, 16) = '{\"type\":\"result\"')
-                           and e.data like '%\"result\"%'
-                     then e.data else '' end
+    let rows: Vec<(String, String, DateTime<Utc>, String, String)> = sqlx::query_as(&format!(
+        "select e.task_id, e.kind, e.at, e.head, e.body
          from unnest($1::text[]) as t(id)
          cross join lateral (
-             select task_id, id, kind, at, data from task_events
+             select task_id, id, kind, at,
+                    case when kind = 'out' then left(data, 32) else '' end as head,
+                    case when kind = 'out' and {MAY_BE_RESULT} then data else '' end as body
+             from task_events
              where task_id = t.id and kind in ('in', 'out')
              order by id desc limit $2
          ) e
-         order by e.task_id, e.id desc",
-    )
+         order by e.task_id, e.id desc"
+    ))
     .bind(ids)
     .bind(LOOK_BACK)
     .fetch_all(&o.db)
