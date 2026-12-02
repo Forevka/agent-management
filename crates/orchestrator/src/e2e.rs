@@ -1485,7 +1485,7 @@ async fn secretary_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     );
 
     // A reply to the card replaces the draft, word for word, and it stays open.
-    human::answer(
+    owner_answer(
         o,
         draft.id,
         Answer::Text("Actually, Monday instead.".into()),
@@ -1512,7 +1512,7 @@ async fn secretary_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     assert!(posts.lock().unwrap().is_empty(), "nothing sent yet");
 
     // Send posts exactly the edited draft, as the owner, and retires the card with no buttons.
-    let sent = human::answer(o, draft.id, Answer::Accept).await.unwrap();
+    let sent = owner_answer(o, draft.id, Answer::Accept).await.unwrap();
     assert!(sent.contains("sent to memchat"), "{sent}");
     let (conv, thread, posted_text) = posts.lock().unwrap()[0].clone();
     assert_eq!(conv, "D-dave");
@@ -1521,7 +1521,7 @@ async fn secretary_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     wait_retired(chat, &[draft.tg_msg.unwrap()], "answered").await;
 
     // A second tap posts nothing twice.
-    let again = human::answer(o, draft.id, Answer::Accept).await.unwrap();
+    let again = owner_answer(o, draft.id, Answer::Accept).await.unwrap();
     assert!(again.contains("is already answered"), "{again}");
     assert_eq!(posts.lock().unwrap().len(), 1, "sent once");
 }
@@ -1692,7 +1692,7 @@ async fn model_effort_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fake
         ),
         "{summary}"
     );
-    human::answer(o, item.id, Answer::Accept).await.unwrap();
+    owner_answer(o, item.id, Answer::Accept).await.unwrap();
     let alice: crate::model::AgentRow =
         sqlx::query_as("select * from agents where lower(name) = 'alice'")
             .fetch_one(db)
@@ -1717,7 +1717,7 @@ async fn model_effort_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fake
     )
     .await
     .unwrap();
-    let r = human::answer(o, stale.id, Answer::Accept).await.unwrap();
+    let r = owner_answer(o, stale.id, Answer::Accept).await.unwrap();
     assert!(r.contains("state changed since this was proposed"), "{r}");
     let effort: Option<String> = sqlx::query_scalar("select effort from agents where id = $1")
         .bind(&alice.id)
@@ -2155,7 +2155,7 @@ async fn jira_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         0,
         "nothing is created before the owner approves"
     );
-    let r = human::answer(o, item.id, Answer::Accept).await.unwrap();
+    let r = owner_answer(o, item.id, Answer::Accept).await.unwrap();
     assert!(r.contains("BIOINS-9000"), "{r}");
     // An ordinary agent reads its own project's tracker: a task named after a ticket is the
     // normal case, and a reviewer that cannot read the ticket reviews against a summary of it.
@@ -3896,7 +3896,7 @@ async fn question_closed_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &F
         Some(q),
         "a reply to the closed card still finds it"
     );
-    let said = crate::human::answer(
+    let said = owner_answer(
         o,
         q,
         crate::human::Answer::Text("no, use the VPN after all".into()),
@@ -6464,7 +6464,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     })
     .await;
     copies(db, plan.id).await;
-    human::answer(o, plan.id, Answer::Approve).await.unwrap();
+    owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     wait_for("the owner's approval reaches the agent", || async {
         (allowed().await == 1).then_some(())
     })
@@ -6609,7 +6609,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     })
     .await;
     copies(db, plan.id).await;
-    human::answer(o, plan.id, Answer::Approve).await.unwrap();
+    owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     wait_for("the owner's approval reaches the agent", || async {
         (allowed().await == 3).then_some(())
     })
@@ -6636,7 +6636,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     })
     .await;
     copies(db, plan.id).await;
-    human::answer(o, plan.id, Answer::Approve).await.unwrap();
+    owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     wait_for("the owner's approval reaches the agent", || async {
         (allowed().await == 4).then_some(())
     })
@@ -6654,7 +6654,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     })
     .await;
     copies(db, plan.id).await;
-    human::answer(o, plan.id, Answer::Approve).await.unwrap();
+    owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     wait_for("the owner's approval reaches the agent", || async {
         (allowed().await == 5).then_some(())
     })
@@ -6742,7 +6742,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     .fetch_one(db)
     .await
     .unwrap();
-    human::answer(o, item.id, Answer::Accept).await.unwrap();
+    owner_answer(o, item.id, Answer::Accept).await.unwrap();
     let (edited, gate): (String, String) =
         sqlx::query_as("select description, plan_gate from projects where slug = 'demo'")
             .fetch_one(db)
@@ -6817,7 +6817,7 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     for n in 1..=3 {
         let task = review(n, "Review it.").await;
         let plan = wait_for("a plan to approve", || open_item(db, &task.id, "plan")).await;
-        human::answer(o, plan.id, Answer::Approve).await.unwrap();
+        owner_answer(o, plan.id, Answer::Approve).await.unwrap();
         done(task.id).await;
     }
 
@@ -6897,7 +6897,7 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         summary.contains("their briefs are not part of what you are approving here"),
         "the card says plainly that it covers tasks the brain creates: {summary}"
     );
-    human::answer(o, item.id, Answer::Accept).await.unwrap();
+    owner_answer(o, item.id, Answer::Accept).await.unwrap();
     let habit: crate::model::HabitRow = sqlx::query_as("select * from habits order by id limit 1")
         .fetch_one(db)
         .await
@@ -7009,7 +7009,7 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
             .await
             .unwrap();
     assert!(checked.is_some(), "looking at a plan counts as evaluating");
-    human::answer(o, plan.id, Answer::Approve).await.unwrap();
+    owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     done(unclear.id).await;
 
     // 6. One tap takes it back: the habit pauses, and the next plan of that shape waits again.
@@ -7031,7 +7031,7 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         open_item(db, &sixth.id, "plan")
     })
     .await;
-    human::answer(o, plan.id, Answer::Approve).await.unwrap();
+    owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     done(sixth.id).await;
     //    And it stays taken back: tomorrow's reflection does not offer the same thing again,
     //    even though the owner has now approved more of these by hand than ever.
@@ -7273,7 +7273,7 @@ async fn lost_plan_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     let stale = open_item(db, &task.id, "plan")
         .await
         .expect("the lost run's plan card");
-    human::answer(o, stale.id, Answer::Approve).await.unwrap();
+    owner_answer(o, stale.id, Answer::Approve).await.unwrap();
     let after = o.task(&task.id).await.unwrap().unwrap();
     assert!(
         !after.plan_approved && after.status == "planning",
@@ -12443,6 +12443,11 @@ async fn brain_heard(db: &sqlx::PgPool, prefix: &str) -> usize {
 
 /// The owner sends a command in General, as Telegram would hand it over. A command that fails
 /// returns its error (the update loop shows it to the owner).
+/// The owner answering an item, as a button, a reply or the web does.
+async fn owner_answer(o: &Arc<Orchestrator>, id: i64, ans: Answer) -> anyhow::Result<String> {
+    human::answer(o, id, ans, human::By::Owner).await
+}
+
 async fn owner_command(o: &Arc<Orchestrator>, message_id: i64, text: &str) -> anyhow::Result<()> {
     let msg: fleet_telegram::Message = serde_json::from_value(json!({
         "message_id": message_id,
@@ -13584,7 +13589,7 @@ async fn lifecycle() {
     assert_eq!(q_api["payload"]["tool_name"], "AskUserQuestion");
     let mut answers = serde_json::Map::new();
     answers.insert("Which color?".into(), json!("Blue"));
-    human::answer(&o, q.id, Answer::Questions(answers))
+    owner_answer(&o, q.id, Answer::Questions(answers))
         .await
         .unwrap();
 
@@ -13648,7 +13653,7 @@ async fn lifecycle() {
             .then_some(())
     })
     .await;
-    human::answer(&o, plan.id, Answer::Approve).await.unwrap();
+    owner_answer(&o, plan.id, Answer::Approve).await.unwrap();
     // Answered once (here as if on the card), every copy shows it, without buttons.
     wait_retired(&chat, &[card, pointer], "answered").await;
 
@@ -13698,7 +13703,7 @@ async fn lifecycle() {
     );
     assert_eq!(ask_api["payload"]["options"][0], "Yes");
     assert_eq!(ask_api["task_title"], "Paint the bikeshed");
-    human::answer(&o, ask.id, Answer::Choice(0)).await.unwrap();
+    owner_answer(&o, ask.id, Answer::Choice(0)).await.unwrap();
 
     // 4. The agent completes.
     wait_for("task done", || async {
@@ -14299,7 +14304,7 @@ async fn lifecycle() {
     };
     assert!(!project_exists().await, "nothing changes before approval");
 
-    let done = human::answer(&o, create.id, Answer::Accept).await.unwrap();
+    let done = owner_answer(&o, create.id, Answer::Accept).await.unwrap();
     assert!(done.contains("created project web"), "{done}");
     assert!(project_exists().await);
     // Every connected node hears about the new project, for its tray app.
@@ -14332,7 +14337,7 @@ async fn lifecycle() {
         })
     })
     .await;
-    let again = human::answer(&o, create.id, Answer::Accept).await.unwrap();
+    let again = owner_answer(&o, create.id, Answer::Accept).await.unwrap();
     assert!(again.contains("already answered"), "{again}");
     let runs: i64 = sqlx::query_scalar(
         "select count(*) from audit_log where action = 'project.create' and actor = 'owner (via brain)'",
@@ -14342,9 +14347,7 @@ async fn lifecycle() {
     .unwrap();
     assert_eq!(runs, 1, "an approved change runs once");
 
-    human::answer(&o, channel.id, Answer::Dismiss)
-        .await
-        .unwrap();
+    owner_answer(&o, channel.id, Answer::Dismiss).await.unwrap();
     let channels: i64 =
         sqlx::query_scalar("select count(*) from feed_channels where channel_id = 'C0DEMO'")
             .fetch_one(&db)
@@ -14353,7 +14356,7 @@ async fn lifecycle() {
     assert_eq!(channels, 0, "a rejected change is not applied");
 
     // A typed "yes" approves, like the button.
-    let done = human::answer(&o, notes.id, Answer::Text("Yes.".into()))
+    let done = owner_answer(&o, notes.id, Answer::Text("Yes.".into()))
         .await
         .unwrap();
     assert!(done.contains("created secret folder Notes"), "{done}");
@@ -14391,7 +14394,7 @@ async fn lifecycle() {
         .execute(&db)
         .await
         .unwrap();
-    let r = human::answer(&o, stale.id, Answer::Accept).await.unwrap();
+    let r = owner_answer(&o, stale.id, Answer::Accept).await.unwrap();
     assert!(r.contains("state changed since this was proposed"), "{r}");
     let name: String = sqlx::query_scalar("select name from projects where slug = 'demo'")
         .fetch_one(&db)
@@ -14412,10 +14415,10 @@ async fn lifecycle() {
     .execute(&db)
     .await
     .unwrap();
-    let r = human::answer(&o, rename.id, Answer::Accept).await.unwrap();
+    let r = owner_answer(&o, rename.id, Answer::Accept).await.unwrap();
     assert!(r.contains("approved, but it failed"), "{r}");
     assert_eq!(state(rename.id).await, "answered");
-    let again = human::answer(&o, rename.id, Answer::Accept).await.unwrap();
+    let again = owner_answer(&o, rename.id, Answer::Accept).await.unwrap();
     assert!(again.contains("already answered"), "{again}");
     assert_eq!(
         sqlx::query_scalar::<_, String>("select name from agents where id = $1")
@@ -14436,7 +14439,7 @@ async fn lifecycle() {
         .execute(&db)
         .await
         .unwrap();
-    let r = human::answer(&o, old.id, Answer::Accept).await.unwrap();
+    let r = owner_answer(&o, old.id, Answer::Accept).await.unwrap();
     assert!(r.contains("expired"), "{r}");
     let made: bool =
         sqlx::query_scalar("select exists(select 1 from secret_folders where name = 'Old')")
@@ -14472,7 +14475,7 @@ async fn lifecycle() {
             .unwrap()
             .contains("Claude command [\"python3\"")
     );
-    human::answer(&o, model.id, Answer::Dismiss).await.unwrap();
+    owner_answer(&o, model.id, Answer::Dismiss).await.unwrap();
 
     // The documented token flow: the brain proposes token auth, the owner stores the token on
     // the node's page (the page saves all its fields), then approves; that is not "stale".
@@ -14492,7 +14495,7 @@ async fn lifecycle() {
     )
     .await
     .unwrap();
-    let r = human::answer(&o, auth.id, Answer::Accept).await.unwrap();
+    let r = owner_answer(&o, auth.id, Answer::Accept).await.unwrap();
     assert!(r.contains("approved: saved"), "{r}");
     assert_eq!(
         o.node(&node_id).await.unwrap().unwrap().auth_mode,

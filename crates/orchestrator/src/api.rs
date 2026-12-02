@@ -1365,7 +1365,7 @@ async fn item_answer(
             // Keyed by the question's own text, as `Answer::Questions` expects, so the server
             // maps the owner's picks back to the real option labels.
             let picked = answers.as_object().cloned().unwrap_or_default();
-            done.push(human::answer(&o, qid, Answer::Questions(picked)).await?);
+            done.push(human::answer(&o, qid, Answer::Questions(picked), human::By::Owner).await?);
         }
     }
     let answer = match (it.kind.as_str(), a.op.as_str()) {
@@ -1413,7 +1413,7 @@ async fn item_answer(
         } else {
             it.id
         };
-        done.push(human::answer(&o, target, answer).await?);
+        done.push(human::answer(&o, target, answer, human::By::Owner).await?);
     }
     if done.is_empty() {
         return Err(ApiError(

@@ -285,7 +285,7 @@ pub async fn decide(
     .await?;
     // The same call the owner's tap makes, so this is an approval in every respect: the node's
     // blocked tool call is answered, the task runs, every copy of the card shows the outcome.
-    if let Err(e) = human::answer(o, item.id, Answer::Approve).await {
+    if let Err(e) = human::answer(o, item.id, Answer::Approve, human::By::Habit(habit.id)).await {
         // It did not happen, so it is not an application: give the cap back.
         let _ = sqlx::query("delete from habit_uses where id = $1")
             .bind(use_id)
@@ -720,9 +720,10 @@ async fn repeated_decisions(o: &Orchestrator) -> Result<Vec<(String, String, i64
                from human_items h join tasks t on t.id = h.task_id
               where h.kind = 'plan' and h.state = 'answered'
                 and h.answered_at > now() - make_interval(days => $1::int)
-                -- Approved by a plan gate the owner set to `auto` (`plan_gate`): not a decision
-                -- of theirs, and nothing a habit would add to.
-                and coalesce(h.answer->>'by', '') <> 'plan_gate'
+                -- The owner's own decisions only: one a plan gate set to `auto` or a habit made is
+                -- not theirs, and nothing a new habit would add to. (Answers from before `by`
+                -- was kept are the owner's, apart from the gate's, which were marked.)
+                and coalesce(h.answer->>'by', 'owner') = 'owner'
               group by 1, 2
          ) g
           where g.approved >= $2 and g.revised = 0

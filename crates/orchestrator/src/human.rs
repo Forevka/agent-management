@@ -469,11 +469,64 @@ pub enum Answer {
     Dismiss,
 }
 
+/// Who answers an item: the owner, or one of the fleet's own approvers acting on something the
+/// owner set up. Which one decides what it may answer (`check_actor`, inside [`answer`], so no
+/// caller can get it wrong), and it is kept with the answer (`answer.by`) and in the audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum By {
+    /// The owner: a button, a reply, the web.
+    Owner,
+    /// A plan gate the owner set to `auto` (`plan_gate`).
+    PlanGate,
+    /// One of the owner's habits (`habits`), by id.
+    Habit(i64),
+}
+
+impl By {
+    /// How `answer.by` records it.
+    pub fn tag(&self) -> String {
+        match self {
+            By::Owner => "owner".into(),
+            By::PlanGate => "plan_gate".into(),
+            By::Habit(id) => format!("habit:{id}"),
+        }
+    }
+
+    /// Who the audit names.
+    pub fn actor(&self) -> String {
+        match self {
+            By::Owner => "owner".into(),
+            By::PlanGate => "owner (via plan gate)".into(),
+            By::Habit(id) => format!("owner (via habit {id})"),
+        }
+    }
+}
+
+/// Refuses an answer `by` may not give, before anything is claimed. The owner answers anything;
+/// what the owner set the fleet's own approvers up to do is approving plans, and nothing else.
+fn check_actor(row: &HumanItemRow, ans: &Answer, by: &By) -> Result<()> {
+    match by {
+        By::Owner => Ok(()),
+        By::PlanGate | By::Habit(_) => {
+            anyhow::ensure!(
+                row.kind == "plan" && matches!(ans, Answer::Approve),
+                "{} may only approve a plan, not answer Q-{} ({})",
+                by.actor(),
+                row.id,
+                row.kind
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Applies an answer. Returns a short confirmation for the UI.
-pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer) -> Result<String> {
+pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer, by: By) -> Result<String> {
+    let current = item(o, id).await?;
+    check_actor(&current, &ans, &by)?;
     // Text for a reply draft is its new wording, not a decision: the draft stays open.
     if let Answer::Text(t) = &ans
-        && item(o, id).await?.kind == "reply"
+        && current.kind == "reply"
     {
         return edit_reply(o, id, t).await;
     }
@@ -517,11 +570,16 @@ pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer) -> Result<Strin
     let result = apply(o, &row, ans).await;
     match &result {
         Ok((summary, stored)) => {
+            // Who answered goes with the answer, so every view can say so.
+            let mut stored = stored.clone();
+            if let Some(m) = stored.as_object_mut() {
+                m.insert("by".into(), json!(by.tag()));
+            }
             sqlx::query(
                 "update human_items set answer = coalesce(answer, '{}'::jsonb) || $2 where id = $1",
             )
             .bind(id)
-            .bind(stored)
+            .bind(&stored)
             .execute(&o.db)
             .await?;
             // Every copy now shows the outcome, wherever it was answered.
@@ -537,7 +595,7 @@ pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer) -> Result<Strin
                     .await?;
             }
             o.audit(
-                "owner",
+                &by.actor(),
                 "item.answer",
                 json!({"item": id, "kind": row.kind, "answer": summary}),
             )

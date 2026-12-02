@@ -646,7 +646,7 @@ async fn handle_update(o: &Arc<Orchestrator>, bot: &Bot, chat_id: i64, u: Update
         }
         let reply = match cb.data.as_deref().map(callback) {
             Some(f) => match f {
-                Ok((id, ans)) => human::answer(o, id, ans)
+                Ok((id, ans)) => human::answer(o, id, ans, human::By::Owner)
                     .await
                     .unwrap_or_else(|e| format!("Failed: {e:#}")),
                 Err(e) => format!("{e:#}"),
@@ -723,7 +723,7 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
             "plan" => Answer::Revise(text.to_owned()),
             _ => Answer::Text(text.to_owned()),
         };
-        let res = human::answer(o, item.id, ans).await?;
+        let res = human::answer(o, item.id, ans, human::By::Owner).await?;
         o.chat
             .send(
                 From::Orchestrator,

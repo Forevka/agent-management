@@ -143,7 +143,7 @@ pub async fn auto_approves(o: &Orchestrator, task: &TaskRow, plan: &str) -> Opti
 pub async fn approve(o: &Arc<Orchestrator>, item: &HumanItemRow, task: &TaskRow, source: Source) {
     // The same call the owner's tap makes, so this is an approval in every respect: the node's
     // blocked tool call is answered, the session switches out of plan mode, the task runs.
-    if let Err(e) = human::answer(o, item.id, Answer::Approve).await {
+    if let Err(e) = human::answer(o, item.id, Answer::Approve, human::By::PlanGate).await {
         tracing::warn!(
             "the plan gate could not approve Q-{} of {}: {e:#}",
             item.id,
