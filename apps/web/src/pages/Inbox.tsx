@@ -26,12 +26,17 @@ type Tab = 'todos' | 'rules' | 'triage'
 
 export default function Inbox() {
   const state = useApi<InboxT>('/api/inbox', 20_000)
-  // A link can open a tab (`?tab=rules`, as a secretary rule's code does).
-  const [params] = useSearchParams()
-  const [tab, setTab] = useState<Tab>(() => {
-    const asked = params.get('tab')
-    return asked === 'rules' || asked === 'triage' ? asked : 'todos'
-  })
+  // The tab is part of the URL (`?tab=rules`, as a secretary rule's code opens it), like every
+  // filter here: a link opens it, and back and reload keep it.
+  const [params, setParams] = useSearchParams()
+  const asked = params.get('tab')
+  const tab: Tab = asked === 'rules' || asked === 'triage' ? asked : 'todos'
+  const setTab = (t: Tab) => {
+    const next = new URLSearchParams(params)
+    if (t === 'todos') next.delete('tab')
+    else next.set('tab', t)
+    setParams(next, { replace: true })
+  }
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 

@@ -40,10 +40,13 @@ export type RefCard = {
 
 /**
  * A code as agents and the orchestrator write it: one of the fleet's letters, a dash, a number.
- * Not inside a URL or a path (`?id=A-12`, `/pages/Q-4`), where it is part of something else; a
- * ticket key (`BIOINS-5702`) never matches, its letter not being a word's first.
+ * Not inside a URL, a path or a longer name (`?id=A-12`, `/pages/Q-4`, `x-F-12`), where it is
+ * part of something else; a ticket key (`BIOINS-5702`) never matches, its letter not being a
+ * word's first. What may come before it is matched as group 1 rather than looked behind for:
+ * a browser without lookbehind (Safari before 16.4) would fail on the pattern, and with it the
+ * whole app, which imports this file.
  */
-const CODE = /(?<![/=?&#.])\b([FQWAHPTRS])-([1-9]\d{0,9})\b(?![/-])/g
+const CODE = /(^|[^/=?&#.\w-])([FQWAHPTRS]-[1-9]\d{0,9})(?![\w/-])/g
 
 const KINDS: Record<string, string> = {
   task: 'Task',
@@ -64,7 +67,8 @@ const KEEP_MS = 60_000
 const KEEP_MAX = 2000
 
 const cache = new Map<string, { card: RefCard | null; at: number }>()
-const waiting = new Map<string, ((card: RefCard | null) => void)[]>()
+/** `undefined` for a lookup that failed: not known, which is not "names nothing". */
+const waiting = new Map<string, ((card: RefCard | null | undefined) => void)[]>()
 let queued = new Set<string>()
 let timer = 0
 
@@ -92,15 +96,15 @@ async function flush() {
     }
     if (refs && cache.size + batch.length > KEEP_MAX) cache.clear()
     for (const code of batch) {
-      const card = refs?.[code] ?? null
-      if (refs) cache.set(code, { card, at: Date.now() })
+      const card = refs ? (refs[code] ?? null) : undefined
+      if (card !== undefined) cache.set(code, { card, at: Date.now() })
       for (const done of waiting.get(code) ?? []) done(card)
       waiting.delete(code)
     }
   }
 }
 
-function lookup(code: string): Promise<RefCard | null> {
+function lookup(code: string): Promise<RefCard | null | undefined> {
   const k = kept(code)
   if (k) return Promise.resolve(k.card)
   return new Promise((done) => {
@@ -123,7 +127,11 @@ function useRefCard(code: string): { card: RefCard | null | undefined; refresh: 
   const [asked, setAsked] = useState(0)
   useEffect(() => {
     let live = true
-    void lookup(code).then((card) => live && setHeld({ code, card }))
+    // A lookup that failed (signed out, offline) leaves what is held as it was: a card shown is
+    // not taken away from under the pointer.
+    void lookup(code).then((card) => {
+      if (live && card !== undefined) setHeld({ code, card })
+    })
     return () => {
       live = false
     }
@@ -219,11 +227,12 @@ export function refs(text: string, key: string): ReactNode[] {
   let last = 0
   let i = 0
   for (const m of text.matchAll(CODE)) {
-    const at = m.index ?? 0
+    const code = m[2]
+    const at = (m.index ?? 0) + m[1].length
     if (at > last) parts.push(text.slice(last, at))
     // Keyed by the code too: another code in the same place is another link, not this one's.
-    parts.push(<RefCode key={`${key}.${i++}.${m[0]}`} code={m[0]} />)
-    last = at + m[0].length
+    parts.push(<RefCode key={`${key}.${i++}.${code}`} code={code} />)
+    last = at + code.length
   }
   if (last < text.length) parts.push(text.slice(last))
   return parts

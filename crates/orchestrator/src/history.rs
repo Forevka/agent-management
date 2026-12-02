@@ -53,12 +53,13 @@ const UNANSWERED: &str = "Its session ended before it answered.";
 /// The frames the fleet puts on what it sends into a session. Several texts sent at once (a fresh
 /// session's brief and the messages that waited for it) are joined by blank lines, so a frame
 /// after a blank line starts the next one.
-const FRAMES: [&str; 5] = [
+const FRAMES: [&str; 6] = [
     "[Message from ",
     "[Answer to Q-",
     "[Late answer to Q-",
     "[Follow-up from the orchestrator]",
     "[Wakeup W-",
+    "[Workflow tick]",
 ];
 
 /// One thing that happened to a task.
@@ -129,18 +130,16 @@ fn parts(data: &str) -> (bool, Vec<&str>) {
         }
     }
     let brief = data.starts_with("# Task");
-    let mut out: Vec<&str> = starts
-        .iter()
-        .enumerate()
-        .map(|(n, s)| {
-            let end = starts.get(n + 1).map_or(data.len(), |e| e - 2);
-            data[*s..end].trim()
-        })
-        .collect();
-    // Neither a brief nor a frame: a text of its own (an estimate request, a note).
-    if starts.is_empty() && !brief {
-        out.push(data);
+    let mut out: Vec<&str> = Vec::new();
+    // Before the first frame: the brief, or a text of its own (an estimate request, a note).
+    let head = data[..starts.first().map_or(data.len(), |s| s.saturating_sub(2))].trim();
+    if !brief && !head.is_empty() {
+        out.push(head);
     }
+    out.extend(starts.iter().enumerate().map(|(n, s)| {
+        let end = starts.get(n + 1).map_or(data.len(), |e| e - 2);
+        data[*s..end].trim()
+    }));
     (brief, out)
 }
 
@@ -151,6 +150,7 @@ fn clean(text: &str) -> String {
     for cut in [
         "\nReply with `fleet agent tell",
         "\nNo reply by message is possible",
+        "\nIt may change what you concluded",
     ] {
         if let Some(i) = t.find(cut) {
             t = &t[..i];
@@ -231,6 +231,13 @@ fn message(part: &str) -> Message {
     match label {
         "Message from the human" | "Message from the owner" => {
             return m("owner", "You wrote".into(), rest);
+        }
+        "Workflow tick" => {
+            return m(
+                "orchestrator",
+                "Its schedule came due".into(),
+                String::new(),
+            );
         }
         "Follow-up from the orchestrator" => {
             return m("orchestrator", "The orchestrator followed up".into(), rest);
@@ -366,15 +373,14 @@ async fn ticket(
             // copy of it (read every few minutes) says.
             let status = match changes.last().and_then(|c| c.to.clone()) {
                 Some(s) => Some(s),
-                None => {
-                    sqlx::query_scalar(
-                        "select status from jira_issues where jira_key = $1 and gone_at is null
-                          order by last_seen desc limit 1",
-                    )
-                    .bind(key)
-                    .fetch_optional(&o.db)
-                    .await?
-                }
+                None => sqlx::query_scalar::<_, Option<String>>(
+                    "select status from jira_issues where jira_key = $1 and gone_at is null
+                      order by last_seen desc limit 1",
+                )
+                .bind(key)
+                .fetch_optional(&o.db)
+                .await?
+                .flatten(),
             };
             let moved = changes
                 .iter()
@@ -513,7 +519,7 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
 
     // What went into its sessions, each with what the agent answered at the end of that turn.
     let mut lines: Vec<(i64, At, String, String)> = sqlx::query_as(&format!(
-        "select id, at, kind, case when kind = 'in' then left(data, 8000) else data end
+        "select id, at, kind, case when kind = 'in' then left(data, 30000) else data end
          from task_events
          where task_id = $1
            and (kind in ('in', 'exit', 'silent', 'undelivered')
@@ -528,14 +534,16 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
     // The turns waiting for their answer, oldest first: Claude answers each message in a turn of
     // its own, in order (a message that came while it worked is taken after the current turn's
     // answer), so an answer belongs to the oldest one waiting. An entry, or an item's answer.
+    #[derive(Clone, Copy)]
     enum Asked {
         Entry(usize),
         Answer(i64),
     }
-    let mut waiting: VecDeque<Asked> = VecDeque::new();
+    // Each with the text it came as, to know it again if its session hands it back.
+    let mut waiting: VecDeque<(Asked, &str)> = VecDeque::new();
     let mut answer_outcomes: HashMap<i64, String> = HashMap::new();
-    let give_up = |waiting: &mut VecDeque<Asked>, entries: &mut Vec<Entry>| {
-        for asked in waiting.drain(..) {
+    let give_up = |waiting: &mut VecDeque<(Asked, &str)>, entries: &mut Vec<Entry>| {
+        for (asked, _) in waiting.drain(..) {
             if let Asked::Entry(i) = asked {
                 entries[i].outcome.get_or_insert_with(|| UNANSWERED.into());
             }
@@ -543,15 +551,24 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
     };
     let mut checks: Vec<At> = Vec::new();
     let mut next_run = 0;
+    // Only a session's first text joins several (its brief, then what waited for it); any
+    // other is one message, whatever frames its words quote.
+    let mut first_of_session = true;
     for (_, at, kind, data) in &lines {
         // A new session began: what the last one was given and did not answer, it never will.
         while next_run < runs.len() && runs[next_run].0 <= *at {
             give_up(&mut waiting, &mut entries);
+            first_of_session = true;
             next_run += 1;
         }
         match kind.as_str() {
             "in" => {
-                let (brief, msgs) = parts(data);
+                let (brief, msgs) = if first_of_session {
+                    parts(data)
+                } else {
+                    (false, vec![data.trim()])
+                };
+                first_of_session = false;
                 let mut last: Option<Asked> = None;
                 if brief {
                     let title = if entries.iter().any(|e| e.kind == "start") {
@@ -579,24 +596,32 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
                 }
                 // One text is one turn, whatever it held: its answer goes to its last part.
                 if let Some(l) = last {
-                    waiting.push_back(l);
+                    waiting.push_back((l, data.trim()));
                 }
             }
             "out" if ends_turn(kind, data) => match (waiting.pop_front(), outcome(data)) {
-                (Some(Asked::Entry(i)), oc) => entries[i].outcome = oc,
-                (Some(Asked::Answer(item)), Some(oc)) => {
+                (Some((Asked::Entry(i), _)), oc) => entries[i].outcome = oc,
+                (Some((Asked::Answer(item), _)), Some(oc)) => {
                     answer_outcomes.insert(item, oc);
                 }
                 _ => {}
             },
-            "exit" | "undelivered" => {
+            // A text its session could not take, handed back to go again: it is shown where it
+            // went in the end, not here.
+            "undelivered" => {
+                if let Some(n) = waiting.iter().position(|(_, raw)| *raw == data.trim())
+                    && let Some((Asked::Entry(i), _)) = waiting.remove(n)
+                {
+                    entries[i].kind = "";
+                }
+            }
+            "exit" => {
                 give_up(&mut waiting, &mut entries);
                 let code = data.trim();
-                // A stop says so itself; the exit it causes (a kill) is not news.
-                let stopped = stops
-                    .iter()
-                    .any(|s| *s <= *at && *at - *s < chrono::Duration::minutes(2));
-                if kind == "exit" && code != "Some(0)" && !stopped {
+                // A stop says so itself; the exit it causes (a kill) is not news. Its record can
+                // come just before the stop's or just after.
+                let stopped = stops.iter().any(|s| (*at - *s).num_seconds().abs() < 120);
+                if code != "Some(0)" && !stopped {
                     entries.push(Entry::new(
                         *at,
                         "failed",
@@ -818,10 +843,11 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
 
     // How it ended. A stop already says so where it happened.
     if let Some(at) = ended {
+        let stopped_then = stops.iter().any(|s| (at - *s).num_seconds().abs() < 120);
         let end = match task.status.as_str() {
             status::DONE => Some(("done", "Done")),
             status::FAILED => Some(("failed", "Failed")),
-            _ if stops.is_empty() => Some(("stopped", "Stopped")),
+            _ if !stopped_then => Some(("stopped", "Stopped")),
             _ => None,
         };
         if let Some((kind, title)) = end {
@@ -840,7 +866,10 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
     let mut stages: Vec<(&str, &str, At, Option<String>)> =
         vec![("queued", "Waiting for an agent", task.created_at, None)];
     if let Some(started) = first_session {
-        if plans.is_empty() {
+        // Planning now, before a plan of this round is written: a new task's first session, or
+        // a follow-up that has to plan again.
+        let planning_now = task.status == status::PLANNING;
+        if plans.is_empty() && !planning_now {
             stages.push(("implementing", "Implementing", started, None));
         }
         let mut round = 0;
@@ -888,6 +917,26 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
                 planning = false;
             }
         }
+        if planning_now && !planning {
+            round += 1;
+            // A first round from the first session; a later one from the session it plans in,
+            // never before the last stage began.
+            let from = if round == 1 {
+                started
+            } else {
+                task.dispatched_at.unwrap_or(started).max(last_start)
+            };
+            stages.push((
+                "planning",
+                if round == 1 {
+                    "Planning"
+                } else {
+                    "Planning again"
+                },
+                from,
+                None,
+            ));
+        }
     }
     if let Some(since) = review_since {
         let n = checks.iter().filter(|c| **c >= since).count();
@@ -915,6 +964,8 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
         phases.push(phase("done", "Done", at, None, None));
     }
 
+    // Texts handed back to go again are shown where they went in the end.
+    entries.retain(|e| !e.kind.is_empty());
     entries.sort_by_key(|e| e.at);
     let dropped = entries.len().saturating_sub(MAX_ENTRIES);
     let shown: Vec<Value> = entries.iter().skip(dropped).map(Entry::json).collect();
@@ -1016,6 +1067,16 @@ mod tests {
         assert_eq!(msgs, ["[Message from the human] only this"]);
         let (brief, msgs) = parts("# Task demo-1: Fix it\n\nJust the brief.");
         assert!(brief && msgs.is_empty());
+        // A text of its own before a frame is kept, and a workflow's tick is a frame.
+        let (brief, msgs) = parts("A note\n\n[Workflow tick] Its schedule is due.");
+        assert!(!brief);
+        assert_eq!(msgs, ["A note", "[Workflow tick] Its schedule is due."]);
+        assert_eq!(message(msgs[1]).title, "Its schedule came due");
+        // A late answer without the fleet's word to the agent after it.
+        let late = message(
+            "[Late answer to Q-3 from the human, after you closed it] Yes\nIt may change what you concluded: read it before going on.",
+        );
+        assert_eq!(late.text, "Yes");
     }
 
     #[test]

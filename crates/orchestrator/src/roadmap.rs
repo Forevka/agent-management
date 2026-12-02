@@ -290,13 +290,13 @@ pub fn default_usage(issue_type: Option<&str>) -> i32 {
     }
 }
 
-/// The local date and minute of the day in the fleet's time zone. Postgres does the zone maths,
-/// as it does for the archive and the secretary's digest.
 /// The fleet's own date today, in its time zone: what decides which sprint is current.
 pub(crate) async fn local_today(o: &Orchestrator) -> Result<NaiveDate> {
     Ok(local_now(o).await?.0)
 }
 
+/// The local date and minute of the day in the fleet's time zone. Postgres does the zone maths,
+/// as it does for the archive and the secretary's digest.
 async fn local_now(o: &Orchestrator) -> Result<(NaiveDate, u32)> {
     let (date, minute): (NaiveDate, i32) = sqlx::query_as(
         "select (now() at time zone $1)::date,
