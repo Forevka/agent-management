@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Row, Stack, Text } from '@/components/fx/layout'
+import { RefText } from '@/components/fx/refs'
 
 /*
  * History – a task's story (`history.rs`): its stages with how long each took, a few totals, and
@@ -121,7 +122,7 @@ function Words({ text, quote }: { text: string; quote?: boolean }) {
   return (
     <div className="fx-history__words" data-quote={quote || undefined}>
       <Text size="1" tone="muted" as="p" className="fx-history__text" data-open={open || !long || undefined}>
-        {text}
+        <RefText text={text} />
       </Text>
       {long && (
         <Button size="sm" variant="ghost" onClick={() => setOpen(!open)}>
@@ -142,7 +143,7 @@ function Entry({ e }: { e: HistoryEntry }) {
       <div className="fx-history__body">
         <Row gap="1">
           <Text size="2" weight="medium">
-            {e.title}
+            <RefText text={e.title} />
           </Text>
           {e.due && (
             <Text size="1" tone="muted">
@@ -251,7 +252,7 @@ function Stages({ phases }: { phases: HistoryPhase[] }) {
               )}
               {p.note && (
                 <Text size="1" tone="muted" as="div">
-                  {p.note}
+                  <RefText text={p.note} />
                 </Text>
               )}
             </dd>

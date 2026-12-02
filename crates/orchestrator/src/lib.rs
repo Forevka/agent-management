@@ -39,6 +39,7 @@ pub mod plan_gate;
 pub mod planner;
 pub mod preflight;
 pub mod prompts;
+pub mod refs;
 pub mod releases;
 pub mod retro;
 pub mod roadmap;

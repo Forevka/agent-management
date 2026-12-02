@@ -12,6 +12,7 @@ import { Badge } from '@/components/ui/badge'
 import { CodeBlock } from '@/components/ui/code-block'
 import { ThinkingLoader } from '@/components/ui/thinking-loader'
 import { ToolCallCard } from '@/components/ui/tool-call-card'
+import { refs } from '@/components/fx/refs'
 
 export type Line = { id: number; at: string; kind: string; data: string }
 
@@ -202,16 +203,19 @@ function inline(text: string, key: string): ReactNode[] {
   let last = 0
   let m: RegExpExecArray | null
   let i = 0
+  // The fleet's codes (F-1064, Q-87, W-38) in what the agent wrote, each explained on hover
+  // (`fx/refs`); not inside `code`, which is quoted as it is.
+  const plain = (s: string) => parts.push(...refs(s, `${key}.${i++}`))
   while ((m = re.exec(text))) {
-    if (m.index > last) parts.push(text.slice(last, m.index))
+    if (m.index > last) plain(text.slice(last, m.index))
     const t = m[0]
     const k = `${key}.${i++}`
     if (t.startsWith('`')) parts.push(<code key={k} className="fx-md__code">{t.slice(1, -1)}</code>)
-    else if (t.startsWith('**')) parts.push(<strong key={k}>{t.slice(2, -2)}</strong>)
-    else parts.push(<em key={k}>{t.slice(1, -1)}</em>)
+    else if (t.startsWith('**')) parts.push(<strong key={k}>{refs(t.slice(2, -2), k)}</strong>)
+    else parts.push(<em key={k}>{refs(t.slice(1, -1), k)}</em>)
     last = m.index + t.length
   }
-  if (last < text.length) parts.push(text.slice(last))
+  if (last < text.length) plain(text.slice(last))
   return parts
 }
 

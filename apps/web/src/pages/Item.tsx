@@ -8,6 +8,7 @@ import { TextArea } from '@/components/ui/text-area'
 import { Page, PageHeader, Row, Section, Stack, Text } from '@/components/fx/layout'
 import { Note } from '@/components/fx/note'
 import { RadioGroup } from '@/components/fx/radio'
+import { RefText } from '@/components/fx/refs'
 import * as api from '../api'
 import { HOLDS_THE_AGENT } from '../api'
 import type { Item as ItemT } from '../api'
@@ -184,7 +185,7 @@ export default function Item() {
 
               {it.kind === 'ask' && (
                 <Card>
-                  <CardHeader title={str(p.question) || it.summary} />
+                  <CardHeader title={<RefText text={str(p.question) || it.summary} />} />
                   <CardContent>
                     <Stack gap="3">
                       {((p.options as unknown[]) ?? []).length > 0 && (
@@ -356,7 +357,7 @@ export default function Item() {
               {!WITH_FORM.includes(it.kind) && (
                 <Card>
                   <CardHeader
-                    title={it.summary || 'The agent is waiting on you.'}
+                    title={<RefText text={it.summary || 'The agent is waiting on you.'} />}
                     description="Answer this one in Telegram."
                   />
                   <CardContent>

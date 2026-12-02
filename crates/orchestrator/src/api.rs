@@ -50,6 +50,7 @@ pub fn router() -> Router<O> {
         .route("/api/tasks/{id}", get(task).post(task_act))
         .route("/api/tasks/{id}/events", get(task_events))
         .route("/api/tasks/{id}/history", get(task_history))
+        .route("/api/refs", get(refs))
         .route("/api/tasks/{id}/stream", get(task_stream))
         .route("/api/tasks/{id}/links", post(task_link))
         .route("/api/tasks/{id}/attachments", post(task_attach))
@@ -746,6 +747,29 @@ async fn task_history(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) 
         crate::history::of_task(&o, &id)
             .await?
             .context("no such task")?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct RefsQuery {
+    /// Codes, comma-separated: `F-1064,Q-87,W-38`.
+    codes: String,
+}
+
+/// What the fleet's short codes stand for (see `refs`): a card for each one that names something,
+/// for the page's hover cards; a code that names nothing is left out.
+async fn refs(State(o): State<O>, h: HeaderMap, Query(q): Query<RefsQuery>) -> Api {
+    guard!(o, h);
+    let codes: Vec<String> = q
+        .codes
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .take(crate::refs::MAX_CODES)
+        .map(str::to_owned)
+        .collect();
+    Ok(Json(
+        json!({ "refs": crate::refs::resolve(&o, &codes).await? }),
     ))
 }
 

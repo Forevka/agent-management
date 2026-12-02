@@ -5076,6 +5076,57 @@ async fn api_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await;
     assert_ne!(status, 200);
 
+    // The fleet's codes, explained for the page's hover cards (see `refs`): a task, what it asked
+    // (in the words the owner's pages use, its secret redacted), what it attached; a code that
+    // names nothing, or is not one of the fleet's, is left out.
+    let bs1 = o.task("demo-BS-1").await.unwrap().unwrap();
+    let push: i64 = sqlx::query_scalar(
+        "select id from human_items where task_id = 'demo-BS-1' and payload::text like '%Push the branch%'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let file: i64 = sqlx::query_scalar(
+        "select min(id) from task_attachments where task_id = 'demo-BS-1' and complete",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let codes = format!("{},q-{push},A-{file},Q-999999,X-1,BS-1", bs1.key());
+    let (status, body) = call(
+        "GET",
+        &format!("/api/refs?codes={codes}"),
+        Some(cookie.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let cards = body["refs"].as_object().unwrap();
+    let mut found: Vec<&String> = cards.keys().collect();
+    found.sort();
+    let mut wanted = vec![bs1.key(), format!("Q-{push}"), format!("A-{file}")];
+    wanted.sort();
+    assert_eq!(
+        found,
+        wanted.iter().collect::<Vec<_>>(),
+        "only what names something: {body}"
+    );
+    let task = &cards[&bs1.key()];
+    assert_eq!(
+        (&task["kind"], &task["href"]),
+        (&json!("task"), &json!("/tasks/demo-BS-1")),
+        "{task}"
+    );
+    let q = &cards[&format!("Q-{push}")];
+    let title = q["title"].as_str().unwrap();
+    assert_eq!(
+        title, "Question: Push the branch? It uses token [secret]",
+        "its words as the owner's pages show them, the secret redacted: {q}"
+    );
+    assert_eq!(q["task"]["key"], json!(bs1.key()), "{q}");
+    assert_eq!(q["href"], json!(format!("/items/{push}")), "{q}");
+    assert_eq!(cards[&format!("A-{file}")]["task"]["id"], "demo-BS-1");
+
     // A node's settings never carry its secret out to the browser.
     let (status, body) = call("GET", "/api/nodes", Some(cookie.clone()), None).await;
     assert_eq!(status, 200, "{body}");

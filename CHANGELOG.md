@@ -21,6 +21,18 @@ below is one release. How to add to this file is in `CLAUDE.md`
   - A run of checks folds into one line ("checked 7 times over 1d 2h", with the latest word).
   - Built from what the fleet already records: no migration, no new setting. The fleet's own
     standing sessions (the brain, the secretary, the retrospective) have none.
+- **The fleet's codes explain themselves on the web.** Wherever a code is written (an agent's
+  words in a session, a task's History, the Inbox's todos and rules, an item's question) it is a
+  link: rest the pointer on it and a card says what it is and where it stands, a click opens it,
+  Ctrl+click opens it in a new tab. A code that names nothing stays plain text.
+  - F-1064: the task, its project and agent, and whether its agent is working on it right now. It
+    opens beside the page.
+  - Q-87: what was asked, whether it is still waiting for you, and your answer once given. It
+    opens its page to answer.
+  - W-38: a check an agent set, in its own words, and when it is due or whether it fired. Its task
+    opens beside the page.
+  - Also A- (attachments), H- (habits), P- (retrospective proposals), T- (todos), R- (secretary
+    rules) and S- (the fleet's sprints).
 
 ## v0.2.39 — 2026-12-02
 

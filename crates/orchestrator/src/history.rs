@@ -159,8 +159,9 @@ fn outcome(data: &str) -> Option<String> {
     }
 }
 
-/// What the owner (or the orchestrator for them) answered to an item, in a line.
-fn answer_line(i: &HumanItemRow) -> (&'static str, String, Option<String>) {
+/// What the owner (or the orchestrator for them) answered to an item, in a line: the entry's kind,
+/// its words, and what was said.
+pub(crate) fn answer_line(i: &HumanItemRow) -> (&'static str, String, Option<String>) {
     let a = i
         .answer
         .as_ref()

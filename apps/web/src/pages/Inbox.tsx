@@ -7,6 +7,7 @@ import { SegmentedControl } from '@/components/ui/segmented-control'
 import { TextField } from '@/components/ui/text-field'
 import { Grid, Page, PageHeader, Row, Stack, Text } from '@/components/fx/layout'
 import { Stat } from '@/components/fx/stat'
+import { RefText } from '@/components/fx/refs'
 import * as api from '../api'
 import type { Inbox as InboxT } from '../api'
 import { ActionButton, ErrorNote, Loaded, When, useApi } from '../ui'
@@ -82,8 +83,8 @@ export default function Inbox() {
                     {d.todos.map((t) => (
                       <Card key={t.id} style={{ opacity: t.status === 'open' ? 1 : 0.62 }}>
                         <CardHeader
-                          title={t.title}
-                          description={t.detail || undefined}
+                          title={<RefText text={t.title} />}
+                          description={t.detail ? <RefText text={t.detail} /> : undefined}
                           action={
                             <Row gap="2" justify="end">
                               {t.status !== 'open' && <Badge>{t.status}</Badge>}
@@ -140,7 +141,7 @@ export default function Inbox() {
                               <Row gap="2">
                                 {!r.active && <Badge>retired</Badge>}
                                 <Text size="2" breakAll>
-                                  {r.text}
+                                  <RefText text={r.text} />
                                 </Text>
                               </Row>
                               <Row gap="2">
@@ -218,7 +219,7 @@ export default function Inbox() {
                               </Text>
                             </Row>
                             <Text size="2" breakAll>
-                              {t.note}
+                              <RefText text={t.note} />
                             </Text>
                           </Stack>
                         </CardContent>
