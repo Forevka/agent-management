@@ -323,12 +323,12 @@ pub(crate) async fn announce(
     };
     // Plan and question pages need a magic link; replace the placeholder now that we have the id.
     let keyboard = with_links(o, row.id, keyboard).await?;
-    // A reply draft answers the owner in the Inbox, where they asked for it.
-    let topic = match &row.project {
-        _ if row.kind == "reply" => Some(crate::topics::inbox(o).await?),
-        _ if row.kind == "sprint_plan" => Some(crate::topics::roadmap(o).await?),
-        Some(p) => Some(tasks::human_topic(o, p, row.blocking).await?),
-        None => None,
+    // A reply draft answers the owner in the Inbox, where they asked for it; everything else is
+    // in its project's "needs you" (the fleet's own project's, for what has none).
+    let topic = if row.kind == "reply" {
+        crate::topics::inbox(o).await?
+    } else {
+        tasks::needs_you(o, row.project.as_deref().unwrap_or(&o.cfg.brain_project)).await?
     };
     // What needs the owner sounds ("needs you"), and so does the draft they are waiting for;
     // an FYI item does not.
@@ -339,7 +339,7 @@ pub(crate) async fn announce(
     };
     let msg = o
         .chat
-        .send(from, topic, &html, keyboard.clone(), None, notify)
+        .send(from, Some(topic), &html, keyboard, None, notify)
         .await?;
     let state: String =
         sqlx::query_scalar("update human_items set tg_msg = $2 where id = $1 returning state")
@@ -348,35 +348,6 @@ pub(crate) async fn announce(
             .fetch_one(&o.db)
             .await?;
     settle_late_copy(o, from, row.id, msg, &state).await;
-    if let Some(t) = task {
-        let pointer = match row.kind.as_str() {
-            "plan" => format!("📋 Plan ready: see <b>Q-{}</b>.", row.id),
-            _ => format!("⏸ Waiting on <b>Q-{}</b>.", row.id),
-        };
-        // Plans and questions can be answered from the task topic too, so the pointer carries
-        // the same buttons. Like every copy, it is recorded and updated when the item is
-        // answered (see `answer`). It is silent: the card in "needs you" already sounded.
-        let kb = if matches!(row.kind.as_str(), "plan" | "question") {
-            keyboard
-        } else {
-            vec![]
-        };
-        let sender = o.task_sender(t).await;
-        if let Ok(copy) = o
-            .chat
-            .send(sender, t.topic_id, &pointer, kb, None, Notify::Silent)
-            .await
-        {
-            let state: String = sqlx::query_scalar(
-                "update human_items set tg_msgs = array_append(tg_msgs, $2) where id = $1 returning state",
-            )
-            .bind(row.id)
-            .bind(copy)
-            .fetch_one(&o.db)
-            .await?;
-            settle_late_copy(o, sender, row.id, copy, &state).await;
-        }
-    }
     Ok(())
 }
 
@@ -1427,7 +1398,7 @@ pub async fn remind(o: &Orchestrator) -> Result<()> {
         let Some(project) = &row.project else {
             continue;
         };
-        let topic = tasks::human_topic(o, project, true).await?;
+        let topic = tasks::needs_you(o, project).await?;
         let age = Utc::now() - row.created_at;
         let text = format!(
             "⏰ Still waiting on <b>Q-{}</b> ({}h).",

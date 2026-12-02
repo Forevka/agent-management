@@ -162,6 +162,14 @@ export function buildEntries(lines: Line[]): Entry[] {
       case 'silent':
         out.push({ t: 'note', key: `${l.id}`, at: l.at, tone: 'warning', text: l.data })
         break
+      // What the agent posted (`fleet agent post`), and the orchestrator's own notes about the
+      // task (it started, finished, waits): kept here rather than in Telegram.
+      case 'post':
+        out.push({ t: 'note', key: `${l.id}`, at: l.at, tone: 'muted', text: `Posted: ${l.data}` })
+        break
+      case 'note':
+        out.push({ t: 'note', key: `${l.id}`, at: l.at, tone: 'muted', text: l.data })
+        break
       // `owner` (the brain's copy of the owner's request, kept for habits), `settings` and
       // anything newer are bookkeeping, not part of the conversation.
       default:

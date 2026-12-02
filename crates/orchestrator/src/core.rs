@@ -555,18 +555,9 @@ impl Orchestrator {
                 }
                 // The end of a turn ends "typing…".
                 if current && meta.as_ref().is_some_and(|v| v["type"] == "result") {
-                    // A turn that ended without a word reaching the owner: they wrote into the
-                    // topic and would be looking at silence, while the answer sits in a
-                    // transcript only the web UI shows. Post what the agent said. The agents
-                    // are told to use `fleet agent post` (see `prompts`); this is for when they
-                    // forget, which costs the owner a question they think was ignored.
-                    if let Some(text) = self.working.turn_ended(&task_id, &run_id)
-                        && let Some(task) = task.as_ref()
-                        && !crate::model::is_builtin_task(&task.id)
-                    {
-                        self.post_task(task, &esc(&crate::chat::clip(&text, 1500)), Notify::Sound)
-                            .await;
-                    }
+                    // What the agent said stays in its transcript, which the task's page shows:
+                    // the owner writes to a task only there, so nothing needs posting.
+                    let _ = self.working.turn_ended(&task_id, &run_id);
                     if task_id == crate::model::SECRETARY_TASK
                         || task_id == crate::model::BRAIN_TASK
                     {
@@ -705,16 +696,10 @@ impl Orchestrator {
                         &format!("the session ended ({code:?}) without completing"),
                     );
                     let how = code.map_or("killed".into(), |c| format!("exit code {c}"));
-                    let note =
-                        format!("⏹ Agent session ended ({how}). Reply in this topic to resume it.");
-                    // How a task ended is worth a sound, unless it was stopped on purpose: whoever
-                    // stopped it knows.
-                    let notify = if task.status == status::STOPPED {
-                        Notify::Silent
-                    } else {
-                        Notify::Sound
-                    };
-                    self.post_task(&task, &note, notify).await;
+                    // Noted on its page; the brain hears of it below and decides whether the
+                    // owner should.
+                    self.note(&task, "note", &format!("⏹ Agent session ended ({how})."))
+                        .await;
                     let agent_name = self.agent_name(&task).await;
                     crate::tasks::notify_brain(
                         self,
@@ -971,14 +956,22 @@ impl Orchestrator {
         self.post_task_ok(task, html, notify).await;
     }
 
-    /// [`Self::post_task`], saying whether the post went out.
+    /// Keeps something said about a task on its page instead of in Telegram: `post` for what its
+    /// agent said, `note` for the orchestrator's own words (it started, finished, waits). The
+    /// owner reads a task on the web; Telegram is for what needs them.
+    pub async fn note(&self, task: &TaskRow, kind: &str, html: &str) {
+        let text = crate::chat::unhtml(html);
+        if let Err(e) = self.record(&task.id, kind, text.trim()).await {
+            tracing::warn!("keeping a {kind} of {}: {e:#}", task.id);
+        }
+    }
+
+    /// [`Self::post_task`], saying whether the post went out. Only the fleet's own standing
+    /// sessions (the brain, the secretary, the retrospective, triage) post; a task's words are
+    /// kept on its page ([`Self::note`]).
     pub async fn post_task_ok(&self, task: &TaskRow, html: &str, notify: Notify) -> bool {
-        // A planner's estimate has no topic, and a post without one lands in General: what
-        // would have been said stays in its transcript instead, where the web shows it.
-        if task.is_estimate() {
-            if let Err(e) = self.record(&task.id, "notice", html).await {
-                tracing::warn!("keeping a notice of {}: {e:#}", task.id);
-            }
+        if !crate::model::is_builtin_task(&task.id) {
+            self.note(task, "note", html).await;
             return true;
         }
         let from = self.task_sender(task).await;
@@ -1209,6 +1202,10 @@ impl Orchestrator {
             }
             if let Err(e) = crate::tasks::prune_topics(&self).await {
                 tracing::warn!("deleting finished tasks' topics failed: {e:#}");
+            }
+            // Once: the move to Telegram without tasks' topics (see `switchover`).
+            if let Err(e) = crate::switchover::run(&self).await {
+                tracing::warn!("the Telegram switch-over failed: {e:#}");
             }
             // What the owner taught the fleet by deciding: the standing requests that are due,
             // and once a day a look for a new habit worth proposing.

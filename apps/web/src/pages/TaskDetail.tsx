@@ -18,7 +18,7 @@ import { EstimateStatus, progressLines } from '@/components/fx/estimate'
 import { ExternalBadge, ExternalEditor, externalSource } from '@/components/fx/external'
 import { TaskHistory, type TaskHistoryData } from '@/components/fx/history'
 import * as api from '../api'
-import type { Agents, Events, ExternalKind, Item, Task, TaskDetail as Detail, TaskLink } from '../api'
+import type { Agents, Events, ExternalKind, Item, Task, TaskDetail as Detail, TaskLink, Workflow } from '../api'
 import { ActionButton, Duration, ErrorNote, Loaded, Pre, StatusBadge, When, useApi } from '../ui'
 import { COST_NOTE, costLine, money } from '../usage'
 
@@ -265,7 +265,8 @@ function EditTask({
   )
 }
 
-/// Writing to the task's agent, as a message in its Telegram topic does (it is shown there too).
+/// Writing to the task's agent: the one way the owner talks to it directly. Its answer is in its
+/// session.
 export function MessageBox({ task, onSent }: { task: Task; onSent: () => void }) {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
@@ -419,6 +420,78 @@ function Links({ task, onChanged }: { task: Task; onChanged: () => void }) {
 /// Whether an item is still waiting for the owner. An item from an older build of the API may
 /// carry no state at all; it is then treated as settled rather than as a false alarm, because
 /// the fleet asks again when it still needs something.
+/// A workflow's controls: its schedule, Pause or Resume, who approves its plans, Run now and
+/// Delete. The owner's alone, as the card in its topic was.
+function WorkflowPanel({ task, workflow: w, onChanged }: { task: Task; workflow: Workflow; onChanged: () => void }) {
+  const path = `/api/tasks/${encodeURIComponent(task.id)}`
+  const preset: Record<string, string> = { 'every:15m': 'p15', 'every:30m': 'p30', 'every:1h': 'p1h', 'every:6h': 'p6h', 'daily:09:00': 'pd9' }
+  const [error, setError] = useState<string | null>(null)
+  const act = async (action: string) => {
+    setError(null)
+    try {
+      await api.act(path, 'workflow', { action })
+      onChanged()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+  return (
+    <Section title="Workflow" description="This task runs again on its schedule, or when you press Run now.">
+      <Card>
+        <CardContent>
+          <Stack gap="3">
+            <Text size="2">{w.says}</Text>
+            <Row gap="2" wrap>
+              <Select
+                label="Schedule"
+                size="sm"
+                value={w.schedule ?? ''}
+                onChange={(v) => void act(v ? preset[v] ?? '' : 'ondemand')}
+                options={[{ value: '', label: 'On demand only' }, ...w.schedules.map((s) => ({ value: s.code, label: s.label }))]}
+              />
+              <Select
+                label="Its plans"
+                size="sm"
+                value={w.plan_gate}
+                onChange={(v) => void act(v === 'auto' ? 'gate_auto' : 'gate_owner')}
+                options={[
+                  { value: 'owner', label: 'Wait for my approval' },
+                  { value: 'auto', label: 'Approved automatically' },
+                ]}
+              />
+            </Row>
+            {w.last_run_at && (
+              <Text size="1" tone="muted">
+                Last run <When at={w.last_run_at} />
+              </Text>
+            )}
+            {error && <ErrorNote>{error}</ErrorNote>}
+            <Row gap="2" wrap>
+              <ActionButton op="workflow" path={path} body={{ action: 'run' }} variant="primary" onDone={onChanged}>
+                Run now
+              </ActionButton>
+              {w.schedule && (
+                <ActionButton op="workflow" path={path} body={{ action: w.enabled ? 'pause' : 'resume' }} onDone={onChanged}>
+                  {w.enabled ? 'Pause' : 'Resume'}
+                </ActionButton>
+              )}
+              <ActionButton
+                op="workflow"
+                path={path}
+                body={{ action: 'del' }}
+                confirm="Delete this workflow? The task and its history stay; it no longer runs on its own."
+                onDone={onChanged}
+              >
+                Delete
+              </ActionButton>
+            </Row>
+          </Stack>
+        </CardContent>
+      </Card>
+    </Section>
+  )
+}
+
 export function isOpen(i: Item): boolean {
   return i.state === 'open'
 }
@@ -621,6 +694,8 @@ export default function TaskDetail() {
               </Note>
             )}
 
+            {d.task.workflow && <WorkflowPanel task={d.task} workflow={d.task.workflow} onChanged={reload} />}
+
             {/* What the task produced, where it is found again later: artifact and doc links, and
                 files the orchestrator keeps (an asset, a migration for devops). */}
             <Section
@@ -664,7 +739,7 @@ export default function TaskDetail() {
             {!BUILTIN.includes(d.task.id) && (
               <Section
                 title="Message the agent"
-                description="Delivered as your message in the task’s Telegram topic is, and shown there."
+                description="Delivered as your own words; the agent answers in its session, shown above."
               >
                 <Card>
                   <CardContent>

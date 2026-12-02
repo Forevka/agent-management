@@ -802,22 +802,22 @@ pub async fn ingest(o: &Arc<Orchestrator>, messages: &[Incoming]) -> Result<()> 
     Ok(())
 }
 
-/// Mirrors new messages of a mapped channel to its topic, and shows a triage channel's to the
-/// brain.
+/// Names a mapped channel the first time it speaks, and shows a triage channel's messages to the
+/// brain. Nothing is mirrored into Telegram: a channel is read on the web and by the agents.
 async fn after_stored(
     o: &Arc<Orchestrator>,
     source: &str,
     channel_id: &str,
     msgs: &[&Incoming],
 ) -> Result<()> {
-    let row: Option<(String, Option<String>, Option<i64>, bool)> = sqlx::query_as(
-        "select name, project, topic_id, triage from feed_channels where source = $1 and channel_id = $2",
+    let row: Option<(String, Option<String>, bool)> = sqlx::query_as(
+        "select name, project, triage from feed_channels where source = $1 and channel_id = $2",
     )
     .bind(source)
     .bind(channel_id)
     .fetch_optional(&o.db)
     .await?;
-    let Some((mut name, project, topic, triage)) = row else {
+    let Some((mut name, project, triage)) = row else {
         return Ok(());
     };
     if name.is_empty() {
@@ -862,79 +862,7 @@ async fn after_stored(
         // Queued, in order with the brain's other reports: a source never waits for it.
         o.tell_brain(note);
     }
-    if let Some(project) = &project {
-        let topic = match topic {
-            Some(t) => t,
-            None => {
-                let t = o
-                    .chat
-                    .create_topic(&format!("{project}-{source}-#{name}"))
-                    .await?;
-                sqlx::query(
-                    "update feed_channels set topic_id = $3 where source = $1 and channel_id = $2",
-                )
-                .bind(source)
-                .bind(channel_id)
-                .bind(t)
-                .execute(&o.db)
-                .await?;
-                t
-            }
-        };
-        mirror(o, topic, msgs).await;
-    }
     Ok(())
-}
-/// A few messages go out one by one; bursts become one digest, to stay within Telegram limits.
-/// Silently: a mirror is for reading, and what needs the owner comes as a proposal.
-async fn mirror(o: &Orchestrator, topic: i64, msgs: &[&Incoming]) {
-    let line = |m: &Incoming| {
-        let who = esc(m
-            .author_name
-            .as_deref()
-            .or(m.author_id.as_deref())
-            .unwrap_or("?"));
-        let thread = if m.thread_id.is_some() { "↳ " } else { "" };
-        let link = m
-            .permalink
-            .as_ref()
-            .map(|l| format!(" <a href=\"{}\">↗</a>", esc(l)))
-            .unwrap_or_default();
-        format!("{thread}<b>{who}</b>: {}{link}", esc(&clip(&m.text, 1200)))
-    };
-    if msgs.len() <= 3 {
-        for m in msgs {
-            let _ = o
-                .chat
-                .send(
-                    From::Orchestrator,
-                    Some(topic),
-                    &line(m),
-                    vec![],
-                    None,
-                    Notify::Silent,
-                )
-                .await;
-        }
-    } else {
-        let body: Vec<String> = msgs.iter().take(40).map(|m| line(m)).collect();
-        let more = if msgs.len() > 40 {
-            format!("\n… and {} more", msgs.len() - 40)
-        } else {
-            String::new()
-        };
-        let _ = o
-            .chat
-            .send(
-                From::Orchestrator,
-                Some(topic),
-                &format!("{}{more}", body.join("\n")),
-                vec![],
-                None,
-                Notify::Silent,
-            )
-            .await;
-    }
 }
 
 pub async fn channel_project(o: &Orchestrator, channel_id: &str) -> Result<Option<String>> {

@@ -991,7 +991,7 @@ async fn render_card(o: &Orchestrator, card: &CardRow) -> Result<(String, crate:
 
 async fn post_card(o: &Orchestrator, card: &CardRow) -> Result<()> {
     let (html, kb) = render_card(o, card).await?;
-    let topic = tasks::human_topic(o, &card.project, true).await?;
+    let topic = tasks::needs_you(o, &card.project).await?;
     let msg = o
         .chat
         .send(
@@ -1204,7 +1204,7 @@ async fn remind(o: &Orchestrator, id: i64) -> Result<String> {
     .fetch_one(&o.db)
     .await?;
     ensure!(!today, "C-{id} was already reminded today");
-    let topic = tasks::human_topic(o, &card.project, true).await?;
+    let topic = tasks::needs_you(o, &card.project).await?;
     o.chat
         .send(
             crate::chat::From::Orchestrator,

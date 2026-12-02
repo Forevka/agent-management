@@ -165,7 +165,6 @@ pub async fn handle(
                     .execute(&o.db)
                     .await?;
             }
-            render_checklist(o, &task, true).await?;
             ok(format!("{} milestones published", items.len()))
         }
         "milestone_done" => {
@@ -181,7 +180,6 @@ pub async fn handle(
             if n == 0 {
                 bail!("no milestone {idx}; call milestones_set first");
             }
-            render_checklist(o, &task, false).await?;
             ok(format!("milestone {idx} done"))
         }
         // A step the plan had but the work did not need: shown struck through, so a finished
@@ -205,7 +203,6 @@ pub async fn handle(
             if n == 0 {
                 bail!("no milestone {idx}; call milestones_set first");
             }
-            render_checklist(o, &task, false).await?;
             ok(format!("milestone {idx} skipped"))
         }
         "ask_human" => {
@@ -273,7 +270,7 @@ pub async fn handle(
                 // the brain, and the owner ended up carrying a ticket draft between the two by
                 // hand (Q-119).
                 bail!(
-                    "the orchestrator is not messaged with tell, and what you post in your topic \
+                    "the orchestrator is not messaged with tell, and what you post on your task's page \
                      does not reach it either. A decision or anything only the human can approve: \
                      `fleet agent ask`. A follow-up Jira ticket: propose it yourself with \
                      `fleet agent jira create` (the human approves it, and the key comes back to \
@@ -337,8 +334,8 @@ pub async fn handle(
             let framed = if is_brain {
                 format!(
                     "[Message from the orchestrator] {text}\nNo reply by message is possible or \
-                     needed: the orchestrator reads what you post in your topic (`fleet agent \
-                     post`) and your `complete` summary, so say anything it should know there."
+                     needed: the orchestrator reads what you post (`fleet agent post`) and your \
+                     `complete` summary, so say anything it should know there."
                 )
             } else {
                 format!(
@@ -347,59 +344,25 @@ pub async fn handle(
                     agent.name, agent.role, task.id, agent.name
                 )
             };
+            // Agents talking to each other is the fleet's own chatter: it is kept (`messages`,
+            // and each session's transcript), never put in front of the owner.
             tasks::deliver(o, &target_task, framed).await?;
-            // Agents talking to each other is the fleet's own chatter, not the owner's work
-            // log: it goes to agent-communication, as the sender's bot, so one topic reads as
-            // the whole conversation across tasks (see `topics`).
-            if let Err(e) = async {
-                let topic = crate::topics::agents(o).await?;
-                o.chat
-                    .send(
-                        o.task_sender(&task).await,
-                        Some(topic),
-                        &format!(
-                            "<b>{}</b> → <b>{}</b> <i>({})</i>: {}",
-                            esc(&agent.name),
-                            esc(&target.name),
-                            esc(&task.id),
-                            esc(&clip(text, 300))
-                        ),
-                        vec![],
-                        None,
-                        Notify::Silent,
-                    )
-                    .await
-            }
-            .await
-            {
-                tracing::warn!(
-                    "showing {}'s message to {} failed: {e:#}",
-                    task.id,
-                    target.name
-                );
-            }
             ok(format!("Delivered to {}.", target.name))
         }
-        // Progress is silent unless the agent says it is worth the owner's attention now.
+        // Progress, kept on the task's page: the owner reads it there, and nothing an agent
+        // posts reaches Telegram. What needs the owner is an `ask`; a result for them is a
+        // `deliver`.
         "post" => {
             let text = args["text"].as_str().context("text required")?;
-            // At most one loud post per task per LOUD_POST_EVERY: an agent that marks every
-            // update urgent would make the owner mute the group.
-            let loud = args["notify"].as_bool().unwrap_or(false) && o.allow_loud_post(&task.id);
-            let notify = if loud { Notify::Sound } else { Notify::Silent };
-            // Said when it did not go out: an agent told "posted" tells the owner to look in the
-            // topic for text that never reached it (which is what happened on 2026-12-01).
-            ensure!(
-                o.post_task_ok(&task, &esc(&clip(text, 1500)), notify).await,
-                "the post did not reach Telegram, so the human has not seen it; say it with \
-                 `fleet agent ask`, attach it (`fleet agent attach`), or put it in your summary"
-            );
+            o.note(&task, "post", &esc(&clip(text, 1500))).await;
             o.working.answered(&task.id);
-            ok(if args["notify"].as_bool().unwrap_or(false) && !loud {
-                "posted silently: this task already notified the owner in the last 10 minutes"
+            ok(if args["notify"].as_bool().unwrap_or(false) {
+                "posted on the task's page, without a sound: a post never reaches the owner in \
+                 Telegram. If they must act, ask (`fleet agent ask`); if it is a result for \
+                 them, hand it over (`fleet agent deliver`)."
                     .into()
             } else {
-                "posted".into()
+                "posted on the task's page".into()
             })
         }
         "complete" => {
@@ -447,22 +410,16 @@ pub async fn handle(
             // The task is done whatever happens next: what follows is shown on a best-effort
             // basis, so a Telegram or database hiccup cannot leave it half-finished.
             // A finished task shows no open step: what was never ticked was left out.
-            match sqlx::query(
+            if let Err(e) = sqlx::query(
                 "update milestones set skipped = true where task_id = $1 and not done and not skipped",
             )
             .bind(&task.id)
             .execute(&o.db)
             .await
             {
-                Ok(r) if r.rows_affected() > 0 => {
-                    if let Err(e) = render_checklist(o, &task, false).await {
-                        tracing::warn!("updating {}'s checklist failed: {e:#}", task.id);
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("skipping {}'s open steps failed: {e:#}", task.id),
+                tracing::warn!("skipping {}'s open steps failed: {e:#}", task.id);
             }
-            // Like the brain's report, posted and closed once: a retry adds no second "Done".
+            // Noted once: a retry adds no second "Done".
             if finished {
                 // A finished task asks nothing. Whatever is still open is a question the agent
                 // went on without, and leaving it would keep the owner "needed" for a task that
@@ -471,17 +428,12 @@ pub async fn handle(
                 {
                     tracing::warn!("closing {}'s open questions failed: {e:#}", task.id);
                 }
-                o.post_task(
+                o.note(
                     &task,
-                    &format!("✅ <b>Done.</b>\n{}", esc(&clip(&summary, 3000))),
-                    Notify::Sound,
+                    "note",
+                    &format!("✅ Done.\n{}", esc(&clip(&summary, 3000))),
                 )
                 .await;
-                if let Some(topic) = task.topic_id
-                    && let Err(e) = o.chat.close_topic(topic).await
-                {
-                    tracing::warn!("closing {}'s topic failed: {e:#}", task.id);
-                }
             }
             // The session ends after this turn, freeing the node; follow-ups resume it.
             if let Err(e) = tasks::stop(o, &task, true).await {
@@ -492,9 +444,8 @@ pub async fn handle(
                 still_armed(o, &task.id).await?
             ))
         }
-        // Like `complete`, but the topic stays open (no `close_topic`) and the owner gets a
-        // control card instead: this task can now be triggered again, on a schedule or by
-        // writing into its topic (see `workflows.rs`).
+        // Like `complete`, but the task becomes a workflow: it can be triggered again, on a
+        // schedule or by Run now on its page (see `workflows.rs`).
         "workflow_finish" => {
             let summary = args["summary"]
                 .as_str()
@@ -533,20 +484,14 @@ pub async fn handle(
                     &summary,
                 );
             }
-            match sqlx::query(
+            if let Err(e) = sqlx::query(
                 "update milestones set skipped = true where task_id = $1 and not done and not skipped",
             )
             .bind(&task.id)
             .execute(&o.db)
             .await
             {
-                Ok(r) if r.rows_affected() > 0 => {
-                    if let Err(e) = render_checklist(o, &task, false).await {
-                        tracing::warn!("updating {}'s checklist failed: {e:#}", task.id);
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("skipping {}'s open steps failed: {e:#}", task.id),
+                tracing::warn!("skipping {}'s open steps failed: {e:#}", task.id);
             }
             if finished {
                 // As for `complete`: this run is over, so nothing of it still waits on the owner.
@@ -554,10 +499,10 @@ pub async fn handle(
                 {
                     tracing::warn!("closing {}'s open questions failed: {e:#}", task.id);
                 }
-                o.post_task(
+                o.note(
                     &task,
-                    &format!("📌 <b>Workflow set up.</b>\n{}", esc(&clip(&summary, 3000))),
-                    Notify::Sound,
+                    "note",
+                    &format!("📌 Workflow set up.\n{}", esc(&clip(&summary, 3000))),
                 )
                 .await;
                 if let Err(e) = workflows::start(o, &task, schedule).await {
@@ -568,7 +513,7 @@ pub async fn handle(
                 tracing::warn!("ending {}'s session failed: {e:#}", task.id);
             }
             ok(format!(
-                "Workflow set up. The topic stays open: write into it any time, or set a schedule with its buttons.{}",
+                "Workflow set up. It runs again on its schedule, when the owner presses Run now on its page, or when the orchestrator sends it a message; the owner sets its schedule there.{}",
                 still_armed(o, &task.id).await?
             ))
         }
@@ -1410,12 +1355,21 @@ pub async fn handle(
         }
         "reply_owner" => {
             let text = args["text"].as_str().context("text required")?;
+            // In General, or in a project's "needs you" when the owner wrote there about it.
+            let topic = match args["project"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                Some(p) => Some(tasks::needs_you(o, p).await?),
+                None => None,
+            };
             // The answer the owner is waiting for: it sounds, and ends "typing…".
             o.stop_working(&task.id);
             o.chat
                 .send(
                     From::Orchestrator,
-                    None,
+                    topic,
                     &esc(&clip(text, 3500)),
                     vec![],
                     None,
@@ -1710,71 +1664,6 @@ async fn permission(
     Ok(None)
 }
 
-/// Posts (first time) or edits the task's milestone checklist.
-async fn render_checklist(o: &Orchestrator, task: &TaskRow, replace: bool) -> Result<()> {
-    let items: Vec<Milestone> = sqlx::query_as(
-        "select title, done, skipped, skip_reason from milestones where task_id = $1 order by idx",
-    )
-    .bind(&task.id)
-    .fetch_all(&o.db)
-    .await?;
-    let html = checklist_html(&items);
-    let from = o.task_sender(task).await;
-    let current: Option<i64> =
-        sqlx::query_scalar("select checklist_msg_id from tasks where id = $1")
-            .bind(&task.id)
-            .fetch_one(&o.db)
-            .await?;
-    match current.filter(|_| !replace) {
-        Some(msg) => o.chat.edit(from, msg, &html, vec![]).await?,
-        None => {
-            // Progress: the owner looks when they want to.
-            let msg = o
-                .chat
-                .send(from, task.topic_id, &html, vec![], None, Notify::Silent)
-                .await?;
-            sqlx::query("update tasks set checklist_msg_id = $2 where id = $1")
-                .bind(&task.id)
-                .bind(msg)
-                .execute(&o.db)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
-/// A milestone row: title, done, skipped, skip reason.
-type Milestone = (String, bool, bool, Option<String>);
-
-/// The checklist message: ☑ done, ➖ skipped (struck through, with the reason), ☐ open. The
-/// header counts what was done out of all steps, and mentions what was skipped.
-fn checklist_html(items: &[Milestone]) -> String {
-    let done = items.iter().filter(|m| m.1).count();
-    let skipped = items.iter().filter(|m| m.2 && !m.1).count();
-    let mut html = format!("<b>Milestones</b> · {done}/{}", items.len());
-    if skipped > 0 {
-        html.push_str(&format!(" · {skipped} skipped"));
-    }
-    html.push('\n');
-    for (title, done, skipped, reason) in items {
-        let line = match (done, skipped) {
-            (true, _) => format!("☑ {}", esc(title)),
-            (false, true) => format!(
-                "➖ <s>{}</s>{}",
-                esc(title),
-                reason
-                    .as_deref()
-                    .map(|r| format!(" <i>({})</i>", esc(r)))
-                    .unwrap_or_default()
-            ),
-            (false, false) => format!("☐ {}", esc(title)),
-        };
-        html.push_str(&line);
-        html.push('\n');
-    }
-    html
-}
-
 /// `fleet agent memory ...`: forwards to Hindsight under the caller's bank rules.
 async fn memory(
     o: &Orchestrator,
@@ -1868,28 +1757,4 @@ async fn still_armed(o: &Orchestrator, task_id: &str) -> Result<String> {
         " Still armed: {}. Each reopens this task when it fires; cancel the ones you no longer need (`fleet agent wake cancel W-n`).",
         ids.join(", ")
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checklist_shows_done_skipped_and_open_steps() {
-        let m =
-            |t: &str, d: bool, s: bool, r: Option<&str>| (t.to_owned(), d, s, r.map(str::to_owned));
-        let html = checklist_html(&[
-            m("Create worktree", false, true, Some("already on <main>")),
-            m("Append", true, false, None),
-            m("Verify", false, false, None),
-        ]);
-        assert_eq!(
-            html,
-            "<b>Milestones</b> · 1/3 · 1 skipped\n➖ <s>Create worktree</s> <i>(already on &lt;main&gt;)</i>\n☑ Append\n☐ Verify\n"
-        );
-        // Nothing skipped: no mention of it.
-        assert!(
-            checklist_html(&[m("A", true, false, None)]).starts_with("<b>Milestones</b> · 1/1\n")
-        );
-    }
 }

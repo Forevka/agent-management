@@ -32,7 +32,7 @@ use crate::{
     core::Orchestrator,
     human::{self, Answer},
     model::{HabitRow, HumanItemRow, TaskRow},
-    tasks, topics, workflows,
+    tasks, workflows,
 };
 
 /// At most this many habits, so the mechanism stays something the owner can read in one screen.
@@ -459,23 +459,14 @@ async fn told_the_owner(o: &Arc<Orchestrator>, habit: &HabitRow, task: &TaskRow,
         ),
         Button::callback("⏸ Pause this habit", format!("hb|{}|p", habit.id)),
     ]];
-    // In the task's own topic, or — if it has none — where the project's questions go, because a
-    // plan approved with no way back is the one thing this must never produce.
-    let topic = match task.topic_id {
-        Some(t) => Some(t),
-        None => match tasks::human_topic(o, &task.project, true).await {
-            Ok(t) => Some(t),
-            Err(e) => {
-                tracing::warn!("no topic to tell {} in: {e:#}", task.id);
-                None
-            }
-        },
-    };
-    let sent = match topic {
-        Some(t) => {
+    // Where the project's questions go, silently, with the way back: a plan approved with no way
+    // back is the one thing this must never produce. Noted on the task's page too.
+    o.note(task, "note", &html).await;
+    let sent = match tasks::needs_you(o, &task.project).await {
+        Ok(t) => {
             o.chat
                 .send(
-                    o.task_sender(task).await,
+                    From::Orchestrator,
                     Some(t),
                     &html,
                     keyboard,
@@ -484,7 +475,7 @@ async fn told_the_owner(o: &Arc<Orchestrator>, habit: &HabitRow, task: &TaskRow,
                 )
                 .await
         }
-        None => Err(anyhow::anyhow!("no topic")),
+        Err(e) => Err(e),
     };
     if let Err(e) = sent {
         // Loud, and in the owner's own queue: an approval nobody tapped that nobody was told
@@ -501,7 +492,7 @@ async fn told_the_owner(o: &Arc<Orchestrator>, habit: &HabitRow, task: &TaskRow,
                 None,
                 &format!(
                     "⚠️ Your habit H-{} approved the plan of <b>{}</b>, but I could not post it \
-                     in its topic. /habits pauses the habit; /stop {} stops the task.",
+                     in its project's needs you. /habits pauses the habit; /stop {} stops the task.",
                     habit.id,
                     esc(&task.id),
                     esc(&task.id)
@@ -855,42 +846,11 @@ pub async fn show(o: &Arc<Orchestrator>, habit: &HabitRow) {
             Button::callback("🗑 Delete", format!("hb|{}|d", habit.id)),
         ]]
     };
-    match habit.tg_msg {
-        Some(msg) => {
-            if let Err(e) = o.chat.edit(From::Orchestrator, msg, &html, keyboard).await {
-                tracing::warn!("updating habit H-{}'s card failed: {e:#}", habit.id);
-            }
-        }
-        None => {
-            let topic = match topics::rules(o).await {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!("no Rules topic for habit H-{}: {e:#}", habit.id);
-                    return;
-                }
-            };
-            match o
-                .chat
-                .send(
-                    From::Orchestrator,
-                    Some(topic),
-                    &html,
-                    keyboard,
-                    None,
-                    Notify::Silent,
-                )
-                .await
-            {
-                Ok(msg) => {
-                    let _ = sqlx::query("update habits set tg_msg = $2 where id = $1")
-                        .bind(habit.id)
-                        .bind(msg)
-                        .execute(&o.db)
-                        .await;
-                }
-                Err(e) => tracing::warn!("posting habit H-{}'s card failed: {e:#}", habit.id),
-            }
-        }
+    // A habit lives on the web (/habits): only a card posted before that is kept current.
+    if let Some(msg) = habit.tg_msg
+        && let Err(e) = o.chat.edit(From::Orchestrator, msg, &html, keyboard).await
+    {
+        tracing::warn!("updating habit H-{}'s card failed: {e:#}", habit.id);
     }
 }
 

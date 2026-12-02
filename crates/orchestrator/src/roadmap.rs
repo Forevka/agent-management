@@ -16,7 +16,7 @@
 //! 100% per window), and a ticket bigger than one window is split over the next ones.
 //!
 //! Nothing starts until the owner approves it. New tickets wait as `new` and the owner gets one
-//! card for them all (in the Roadmap topic, and on the roadmap page); once approved, a ticket
+//! card for them all (in the fleet's "needs you", and on the roadmap page); once approved, a ticket
 //! starts on its own when its window opens: a task named after it, with the ticket linked, on the
 //! project's implementor. The project's plan gate still decides who approves that task's plan. A
 //! ticket the owner already handed to the fleet another way (a task linked to it) is adopted, not
@@ -1498,8 +1498,8 @@ async fn start_due(o: &Arc<Orchestrator>, s: &SprintRow, now: usize) -> Result<(
     Ok(())
 }
 
-/// A start that failed: kept on the item (the page shows it), audited, and said once in the
-/// Roadmap topic when it first fails rather than every five minutes it is tried again.
+/// A start that failed: kept on the item (the page shows it), audited, and said once in General
+/// when it first fails rather than every five minutes it is tried again.
 async fn start_failed(o: &Arc<Orchestrator>, i: &ItemRow, e: &anyhow::Error) {
     let why = clip(&format!("{e:#}"), 300);
     tracing::warn!("starting {} failed: {why}", i.jira_key);
@@ -1519,14 +1519,13 @@ async fn start_failed(o: &Arc<Orchestrator>, i: &ItemRow, e: &anyhow::Error) {
         json!({"issue": i.jira_key, "error": why}),
     )
     .await;
-    if first == Some(true)
-        && let Ok(topic) = crate::topics::roadmap(o).await
-    {
+    // Once, in General: the owner planned it, and it is not happening.
+    if first == Some(true) {
         let _ = o
             .chat
             .send(
                 From::Orchestrator,
-                Some(topic),
+                None,
                 &format!(
                     "⚠️ <b>{}</b> could not start, and is tried again every few minutes: {}",
                     esc(&i.jira_key),
@@ -1551,8 +1550,8 @@ fn brief(s: &SprintRow, i: &ItemRow) -> String {
          to the fleet.\n\
          Work it like any task: plan, implement and test, then open a merge request and follow it \
          until it is merged. Link the merge request as soon as it exists (`fleet agent link !<n>`): \
-         the fleet then moves the ticket to In Review and puts the link on it. It has already moved \
-         the ticket to In Progress, so leave Jira's status to the fleet.",
+         the fleet then puts the link on the ticket and moves it on. Its status in Jira is the \
+         fleet's to change, so leave it alone.",
         key = i.jira_key,
         sprint = s.name(),
         kind = i.issue_type.as_deref().unwrap_or("ticket"),
@@ -1638,24 +1637,17 @@ async fn start(o: &Arc<Orchestrator>, s: &SprintRow, i: &ItemRow, now: usize) ->
     if !fresh {
         return Ok(());
     }
-    // The task exists: a Telegram failure from here on is no reason to call the start failed.
-    let topic = crate::topics::roadmap(o).await.ok();
-    let _ = o
-        .chat
-        .send(
-            From::Orchestrator,
-            topic,
-            &format!(
-                "▶️ <b>{}</b> started as <b>{}</b>: {}",
-                esc(&i.jira_key),
-                esc(&task.key()),
-                esc(&clip(&i.title, 120))
-            ),
-            vec![],
-            None,
-            Notify::Silent,
-        )
-        .await;
+    // Noted on the task's page: the roadmap shows it started, and nothing needs the owner.
+    o.note(
+        &task,
+        "note",
+        &format!(
+            "▶️ Started from the roadmap: {} · {}",
+            esc(&i.jira_key),
+            esc(&clip(&i.title, 120))
+        ),
+    )
+    .await;
     move_in_jira(o, i.id, Move::Progress, None).await;
     Ok(())
 }
@@ -1715,20 +1707,15 @@ async fn move_in_jira(o: &Arc<Orchestrator>, id: i64, m: Move, mr: Option<String
         if let Some(t) = &item.task_id
             && let Ok(Some(task)) = o.task(t).await
         {
-            let _ = o
-                .chat
-                .send(
-                    From::Orchestrator,
-                    task.topic_id,
-                    &format!(
-                        "Jira: {} is assigned to someone else, so the fleet leaves its status to them.",
-                        esc(&item.jira_key)
-                    ),
-                    vec![],
-                    None,
-                    Notify::Silent,
-                )
-                .await;
+            o.note(
+                &task,
+                "note",
+                &format!(
+                    "Jira: {} is assigned to someone else, so the fleet leaves its status to them.",
+                    esc(&item.jira_key)
+                ),
+            )
+            .await;
         }
         return;
     }
@@ -1826,17 +1813,7 @@ async fn move_in_jira(o: &Arc<Orchestrator>, id: i64, m: Move, mr: Option<String
     if let Some(t) = &i.task_id
         && let Ok(Some(task)) = o.task(t).await
     {
-        let _ = o
-            .chat
-            .send(
-                From::Orchestrator,
-                task.topic_id,
-                &note,
-                vec![],
-                None,
-                Notify::Silent,
-            )
-            .await;
+        o.note(&task, "note", &note).await;
     }
 }
 

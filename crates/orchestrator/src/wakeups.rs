@@ -23,10 +23,10 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::{
-    chat::{From, Notify, clip, esc},
+    chat::{clip, esc},
     core::Orchestrator,
     model::WakeupRow,
-    tasks, topics,
+    tasks,
 };
 
 /// `created_by` of a wakeup the orchestrator armed itself rather than an agent (see `usage`).
@@ -513,27 +513,15 @@ async fn step(
                 .execute(&o.db)
                 .await?;
             if failed {
-                // The fleet's own plumbing failing: the owner can read it, and the brain is
+                // The fleet's own plumbing failing: noted on its task's page, and the brain is
                 // told so it can rewrite the condition.
                 let html = format!(
                     "⚠️ <b>Wakeup W-{}</b> was disarmed: its condition kept failing.\n{}",
                     w.id,
                     esc(&clip(&format!("{e:#}"), 500))
                 );
-                if let Ok(topic) = topics::agents(o).await
-                    && let Err(e) = o
-                        .chat
-                        .send(
-                            From::Orchestrator,
-                            Some(topic),
-                            &html,
-                            vec![],
-                            None,
-                            Notify::Silent,
-                        )
-                        .await
-                {
-                    tracing::warn!("showing a failed wakeup failed: {e:#}");
+                if let Ok(Some(task)) = o.task(&w.task_id).await {
+                    o.note(&task, "note", &html).await;
                 }
                 let _ = tasks::to_brain(
                     o,

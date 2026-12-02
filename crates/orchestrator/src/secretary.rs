@@ -362,27 +362,11 @@ pub(crate) async fn post_about(
     Ok(msg)
 }
 
-/// The brain relays something the owner said (e.g. in General) to the secretary. Shown in
-/// agent-communication, so the owner can see what the secretary was told in their name without
-/// it crowding the Inbox.
+/// The brain relays something the owner said (e.g. in General) to the secretary. Kept in the
+/// secretary's transcript (`in`), where the web shows what it was told in the owner's name.
 pub async fn note_from_brain(o: &Arc<Orchestrator>, text: &str) -> Result<()> {
     let text = clip(text.trim(), 2000);
     ensure!(!text.is_empty(), "the note is empty");
-    if let Err(e) = async {
-        let topic = topics::agents(o).await?;
-        post_to(
-            o,
-            topic,
-            &format!("🗒 <b>Twilight relayed:</b> {}", esc(&text)),
-            vec![],
-            Notify::Silent,
-        )
-        .await
-    }
-    .await
-    {
-        tracing::warn!("showing a note to the secretary failed: {e:#}");
-    }
     deliver(
         o,
         Origin::Note,
@@ -1040,7 +1024,7 @@ pub async fn tool(o: &Arc<Orchestrator>, name: &str, args: &Value) -> Result<Str
             }
             let msg = post_to(
                 o,
-                topics::rules(o).await?,
+                topics::inbox(o).await?,
                 &html,
                 vec![vec![Button::callback("↩️ Undo", format!("r|{}|u", row.id))]],
                 if asked { Notify::Silent } else { Notify::Sound },
@@ -1096,7 +1080,7 @@ pub async fn tool(o: &Arc<Orchestrator>, name: &str, args: &Value) -> Result<Str
             }
             post_to(
                 o,
-                topics::rules(o).await?,
+                topics::inbox(o).await?,
                 &html,
                 vec![vec![Button::callback(
                     "↩️ Restore",
@@ -1619,7 +1603,7 @@ pub async fn owner_rule(o: &Orchestrator, text: &str) -> Result<RuleRow> {
     .await?;
     let msg = post_to(
         o,
-        topics::rules(o).await?,
+        topics::inbox(o).await?,
         &format!("📝 <b>Rule R-{}</b> added by you: {}", row.id, esc(&text)),
         vec![vec![Button::callback("↩️ Undo", format!("r|{}|u", row.id))]],
         Notify::Silent,
@@ -1700,7 +1684,7 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
             // The new message is the rule's from now on: Undo there removes it again.
             let msg = post_to(
                 o,
-                topics::rules(o).await?,
+                topics::inbox(o).await?,
                 &format!("📝 <b>Rule R-{id}</b> restored: {}", esc(&rule.text)),
                 vec![vec![Button::callback("↩️ Undo", format!("r|{id}|u"))]],
                 Notify::Silent,

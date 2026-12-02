@@ -39,27 +39,30 @@ pub async fn project(o: &Orchestrator, slug: &str) -> Result<ProjectRow> {
         .with_context(|| format!("unknown project {slug:?}; create it in the web UI first"))
 }
 
-/// The project's "needs you" (blocking) or "fyi" topic, created on first use.
-pub async fn human_topic(o: &Orchestrator, slug: &str, blocking: bool) -> Result<i64> {
+/// The project's "needs you" topic, created on first use: the one place in Telegram where a
+/// project asks something of the owner. Tasks have no topics of their own.
+pub async fn needs_you(o: &Orchestrator, slug: &str) -> Result<i64> {
     let p = project(o, slug).await?;
-    let (existing, col, label) = if blocking {
-        (p.needs_you_topic, "needs_you_topic", "needs you")
-    } else {
-        (p.fyi_topic, "fyi_topic", "fyi")
-    };
-    if let Some(t) = existing {
+    if let Some(t) = p.needs_you_topic {
         return Ok(t);
     }
     let topic = o
         .chat
-        .create_topic(&format!("{} · {label}", p.slug))
+        .create_topic(&format!("{} · needs you", p.slug))
         .await?;
-    sqlx::query(&format!("update projects set {col} = $2 where slug = $1"))
-        .bind(slug)
-        .bind(topic)
-        .execute(&o.db)
-        .await?;
-    Ok(topic)
+    // Two first uses at once must not leave two topics: the first one recorded wins.
+    let kept: i64 = sqlx::query_scalar(
+        "update projects set needs_you_topic = coalesce(needs_you_topic, $2) where slug = $1
+         returning needs_you_topic",
+    )
+    .bind(slug)
+    .bind(topic)
+    .fetch_one(&o.db)
+    .await?;
+    if kept != topic {
+        let _ = o.chat.delete_topic(topic).await;
+    }
+    Ok(kept)
 }
 
 pub async fn find_agent(o: &Orchestrator, name_or_id: &str) -> Result<Option<AgentRow>> {
@@ -499,17 +502,16 @@ pub async fn create_task_with(
     if o.task(&id).await?.is_some() {
         bail!("task {id} already exists; use send_to_task to continue it");
     }
-    let topic = o.chat.create_topic(&topic_name(&id, &req.title)).await?;
     // `key_no` is not named here on purpose: the column defaults to the fleet-wide sequence, so
     // every task gets the handle the owner names it by (`F-41`) whichever path creates it.
     let mut tx = o.db.begin().await?;
-    sqlx::query("insert into tasks (id, project, title, brief, agent_id, status, topic_id, model, effort) values ($1, $2, $3, $4, $5, 'queued', $6, $7, $8)")
+    // No topic: a task lives on the web, and Telegram is only where it needs the owner.
+    sqlx::query("insert into tasks (id, project, title, brief, agent_id, status, model, effort) values ($1, $2, $3, $4, $5, 'queued', $6, $7)")
         .bind(&id)
         .bind(&proj.slug)
         .bind(&req.title)
         .bind(&req.brief)
         .bind(&agent.id)
-        .bind(topic)
         .bind(&req.model)
         .bind(&req.effort)
         .execute(&mut *tx)
@@ -527,29 +529,6 @@ pub async fn create_task_with(
     }
     tx.commit().await?;
     let task = o.task(&id).await?.context("task vanished")?;
-    let intro = format!(
-        // The key leads, because it is what the owner will say back to name this task.
-        "🆕 <b>{}</b> · {}\n<code>{}</code>\nAgent: <b>{}</b> ({}) · {}\n<blockquote expandable>{}</blockquote>",
-        esc(&task.key()),
-        esc(&task.title),
-        esc(&task.id),
-        esc(&agent.name),
-        esc(&agent.role),
-        esc(&model_effort_label(&task, &agent, &o.cfg.model, None)),
-        esc(&clip(&task.brief, 3000))
-    );
-    let _ = o
-        .chat
-        // The brief is for reading later; the owner just asked for the work.
-        .send(
-            From::Orchestrator,
-            Some(topic),
-            &intro,
-            vec![],
-            None,
-            Notify::Silent,
-        )
-        .await;
     o.audit(
         "orchestrator",
         "task.create",
@@ -953,17 +932,7 @@ async fn dispatch_locked(
             ),
             None => format!("🔀 <b>{}</b> is taking this.", esc(&agent.name)),
         };
-        let _ = o
-            .chat
-            .send(
-                From::Orchestrator,
-                task.topic_id,
-                &note,
-                vec![],
-                None,
-                Notify::Silent,
-            )
-            .await;
+        o.note(task, "note", &note).await;
     }
     // The run takes the task's waiting messages and the new one. They stay in the queue, tagged
     // with the run, until the node reports it started (then they go); a run that never starts
@@ -1486,28 +1455,6 @@ fn sets_flag(command: &[String], flag: &str) -> bool {
         .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
 }
 
-/// "model X, effort Y" as a task runs, for the owner to see. With the node's Claude command
-/// (once the task has a node), it says where the node's own `--model`/`--effort` take over.
-pub fn model_effort_label(
-    task: &TaskRow,
-    agent: &AgentRow,
-    fleet_model: &str,
-    node_command: Option<&[String]>,
-) -> String {
-    let (model, effort) = crate::model::resolve_model_effort(task, agent, fleet_model);
-    let by_node = |flag: &str| node_command.is_some_and(|c| sets_flag(c, flag));
-    let model = if by_node("--model") {
-        "model set by the node's command".to_owned()
-    } else {
-        format!("model {model}")
-    };
-    match (effort, by_node("--effort")) {
-        (_, true) => format!("{model}, effort set by the node's command"),
-        (Some(e), false) => format!("{model}, effort {e}"),
-        (None, false) => model,
-    }
-}
-
 /// About the most (in bytes) of the secretary's waiting texts its first turn takes.
 const SECRETARY_FIRST_TURN_BYTES: usize = 60_000;
 
@@ -1721,26 +1668,6 @@ pub enum Origin {
     Other,
 }
 
-/// A task topic's name, so a topic made again later looks like the one before it.
-fn topic_name(id: &str, title: &str) -> String {
-    clip(&format!("{id} · {title}"), 120)
-}
-
-/// Gives a task a topic it no longer has, and remembers it. Only for a task whose topic was
-/// deleted after it went quiet: a task is created with one.
-async fn new_topic(o: &Orchestrator, task: &TaskRow) -> Result<i64> {
-    let topic = o
-        .chat
-        .create_topic(&topic_name(&task.id, &task.title))
-        .await?;
-    sqlx::query("update tasks set topic_id = $2 where id = $1")
-        .bind(&task.id)
-        .bind(topic)
-        .execute(&o.db)
-        .await?;
-    Ok(topic)
-}
-
 /// Deletes the topic of a task that is over and has been quiet for a while, so the forum does
 /// not fill up with finished work. Run from housekeeping.
 ///
@@ -1857,7 +1784,7 @@ pub async fn deliver_as(
 /// under it — so what it decided from that copy still holds when the text goes out.
 async fn deliver_locked(
     o: &Arc<Orchestrator>,
-    mut task: TaskRow,
+    task: TaskRow,
     text: String,
     origin: Origin,
 ) -> Result<Delivered> {
@@ -1902,27 +1829,6 @@ async fn deliver_locked(
     if send(&task, text.clone())? {
         o.record_in(&task.id, &text).await;
         return Ok(Delivered::ToRun);
-    }
-    if matches!(
-        task.status.as_str(),
-        status::DONE | status::STOPPED | status::FAILED
-    ) {
-        match task.topic_id {
-            Some(topic) => {
-                let _ = o.chat.reopen_topic(topic).await;
-            }
-            // Its topic was deleted once the task went quiet (`prune_topics`), so the follow-up
-            // gets a new one rather than landing in General. Not for the fleet's own sessions:
-            // the brain has no topic of its own and talks in General on purpose. Nor for a
-            // planner's estimate, which never has one: nobody follows it in Telegram.
-            None if !crate::model::is_builtin_task(&task.id) && !task.is_estimate() => {
-                match new_topic(o, &task).await {
-                    Ok(topic) => task.topic_id = Some(topic),
-                    Err(e) => tracing::warn!("a new topic for {} failed: {e:#}", task.id),
-                }
-            }
-            None => {}
-        }
     }
     match dispatch_locked(
         o,
@@ -2100,7 +2006,7 @@ const PLANNER_SESSION_IS_NOT_WORK: &str = "this is a planner's estimate session:
 
 /// The one task the owner names from the web: any of the fleet's work, never one of its own
 /// standing sessions (the brain, the secretary, the retrospective), which have their own resets.
-async fn owner_task(o: &Orchestrator, id: &str) -> Result<TaskRow> {
+pub(crate) async fn owner_task(o: &Orchestrator, id: &str) -> Result<TaskRow> {
     let task = o.task(id).await?.with_context(|| format!("no task {id}"))?;
     ensure!(
         !crate::model::is_builtin_task(&task.id),
@@ -2228,19 +2134,10 @@ pub async fn owner_edit(o: &Arc<Orchestrator>, id: &str, edit: TaskEdit) -> Resu
         }),
     )
     .await;
-    // Telegram last, outside the lock: it is rate-limited and can take seconds.
     let task = o.task(&task.id).await?.unwrap_or(task);
-    if let (true, Some(topic)) = (changed.contains(&"title"), task.topic_id)
-        && let Err(e) = o
-            .chat
-            .rename_topic(topic, &topic_name(&task.id, &task.title))
-            .await
-    {
-        tracing::info!("renaming {}'s topic failed: {e:#}", task.id);
-    }
-    if task.topic_id.is_some() {
+    if !changed.is_empty() {
         let note = format!(
-            "✏️ You changed this task's {} on the web.{}",
+            "You changed this task's {} on the web.{}",
             changed.join(", "),
             if changed.contains(&"model") || changed.contains(&"effort") {
                 " The model and effort apply from its next run."
@@ -2248,17 +2145,7 @@ pub async fn owner_edit(o: &Arc<Orchestrator>, id: &str, edit: TaskEdit) -> Resu
                 ""
             }
         );
-        o.chat
-            .send(
-                From::Orchestrator,
-                task.topic_id,
-                &esc(&note),
-                vec![],
-                None,
-                Notify::Silent,
-            )
-            .await
-            .ok();
+        o.note(&task, "note", &esc(&note)).await;
     }
     Ok(Edited {
         task,
@@ -2305,44 +2192,20 @@ pub async fn owner_stop(o: &Orchestrator, id: &str) -> Result<(TaskRow, bool)> {
     Ok((task, true))
 }
 
-/// The owner writes to a task from the web: delivered exactly as their message in its Telegram
-/// topic is (see `tg::owner_message`), and shown in that topic first, so the agent's answer there
-/// lands below it.
+/// The owner writes to a task from the web (its page's "Message the agent"): delivered as their
+/// own words, and answered in its session, which the page shows.
 pub async fn owner_send(o: &Arc<Orchestrator>, id: &str, text: &str) -> Result<Delivered> {
     let text = text.trim();
     ensure!(!text.is_empty(), "write something to send");
     let task = owner_task(o, id).await?;
     ensure!(!task.is_estimate(), "{}", PLANNER_SESSION_IS_NOT_WORK);
-    let echo = |topic: Option<i64>| async move {
-        o.chat
-            .send(
-                From::Orchestrator,
-                topic,
-                &format!("💬 <i>You, on the web:</i>\n{}", esc(&clip(text, 3000))),
-                vec![],
-                None,
-                Notify::Silent,
-            )
-            .await
-            .ok();
-    };
-    if task.topic_id.is_some() {
-        echo(task.topic_id).await;
-    }
-    let delivered = deliver_as(
+    deliver_as(
         o,
         &task,
         format!("[Message from the human] {text}"),
         Origin::Owner(text.to_owned()),
     )
-    .await?;
-    // A follow-up to a task whose topic was pruned gave it a new one, which only exists now.
-    if task.topic_id.is_none()
-        && let Some(topic) = o.task(&task.id).await?.and_then(|t| t.topic_id)
-    {
-        echo(Some(topic)).await;
-    }
-    Ok(delivered)
+    .await
 }
 
 /// The owner writes to the brain from the web: exactly as a message of theirs in General is

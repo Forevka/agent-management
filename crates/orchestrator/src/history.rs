@@ -522,7 +522,7 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
         "select id, at, kind, case when kind = 'in' then left(data, 30000) else data end
          from task_events
          where task_id = $1
-           and (kind in ('in', 'exit', 'silent', 'undelivered')
+           and (kind in ('in', 'exit', 'silent', 'undelivered', 'post', 'note')
                 or (kind = 'out' and {MAY_BE_RESULT}))
          order by id desc limit $2"
     ))
@@ -635,6 +635,17 @@ pub async fn of_task(o: &Orchestrator, task_id: &str) -> Result<Option<Value>> {
             // A silent run that was stopped says so in its stop.
             "silent" if !data.trim().starts_with("Stopped after") => {
                 entries.push(Entry::new(*at, "silent", data.trim()));
+            }
+            // What the agent posted, and the orchestrator's notes about the task: what used to go
+            // to its Telegram topic. A note's first line is its title.
+            "post" => entries.push(Entry::new(*at, "post", "Posted").text(data.trim())),
+            "note" => {
+                let (title, rest) = data.trim().split_once('\n').unwrap_or((data.trim(), ""));
+                let mut e = Entry::new(*at, "note", title.trim());
+                if !rest.trim().is_empty() {
+                    e = e.text(rest.trim());
+                }
+                entries.push(e);
             }
             _ => {}
         }

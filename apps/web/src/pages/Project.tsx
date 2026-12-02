@@ -393,7 +393,7 @@ export function ProjectSettings() {
         <Card>
           <CardHeader
             title="Who approves this project's plans"
-            description="Every agent plans before it works. With “ask me”, each plan waits for your approval. With “automatic”, the orchestrator approves it and posts it silently in the task’s topic, unless the plan says it needs you. That covers every task here, including the ones the orchestrator creates after reading a ticket or a Slack message. Workflows have their own setting, on their card in Telegram."
+            description="Every agent plans before it works. With “ask me”, each plan waits for your approval. With “automatic”, the orchestrator approves it and notes it on the task’s page, unless the plan says it needs you. That covers every task here, including the ones the orchestrator creates after reading a ticket or a Slack message. Workflows have their own setting, on their task’s page."
           />
           <CardContent>
             <Row gap="3">

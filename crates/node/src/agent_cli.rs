@@ -36,12 +36,12 @@ pub enum AgentCmd {
         /// A choice to offer as a button (repeat for more).
         #[arg(long = "option")]
         options: Vec<String>,
-        /// Not blocking: post to the project's FYI topic instead of "needs you".
+        /// Not blocking: the item goes to the project's "needs you" without holding you up.
         #[arg(long)]
         fyi: bool,
     },
-    /// Close your own question (Q-12) when it was answered another way: the human wrote in your
-    /// topic, or the orchestrator passed their answer on. Otherwise it stays on their board as
+    /// Close your own question (Q-12) when it was answered another way: the human wrote to you on
+    /// your task's page, or the orchestrator passed their answer on. Otherwise it stays on their board as
     /// waiting on them.
     CloseQuestion {
         /// The question, Q-12.
@@ -115,23 +115,23 @@ pub enum AgentCmd {
     },
     /// Send a message to another agent (by name or id).
     Tell { agent: String, message: String },
-    /// Post a short note in the task's topic. Silent unless --notify.
+    /// Post a short note, kept on the task's page. It never reaches Telegram or makes a sound.
     Post {
         text: String,
-        /// Notify the owner with a sound: only for something they should see now.
+        /// Accepted but does nothing: a post never reaches the owner (use `ask` or `deliver`).
         #[arg(long)]
         notify: bool,
     },
     /// Finish the task with a short summary ("-" reads it from stdin).
     Complete { summary: String },
-    /// Like complete, but the topic stays open and can be triggered again: on a schedule, or
-    /// whenever the owner writes into it. Use this instead of `complete` to turn the task into
+    /// Like complete, but the task can be triggered again: on a schedule, by Run now on
+    /// its page, or by the orchestrator sending it a message. Use this instead of `complete` to turn the task into
     /// a workflow.
     WorkflowFinish {
         /// Short summary of what this workflow does ("-" reads it from stdin).
         summary: String,
         /// How often it runs on its own: every:15m, every:30m, every:1h, every:6h or
-        /// daily:HH:MM. Omit for on-demand only (triggered by writing into the topic).
+        /// daily:HH:MM. Omit for on-demand only (triggered by Run now on its page or by the orchestrator).
         #[arg(long)]
         schedule: Option<String>,
     },
@@ -317,8 +317,13 @@ pub enum AgentCmd {
         #[arg(long)]
         source: Option<String>,
     },
-    /// Reply to the human in Telegram's General topic.
-    Reply { text: String },
+    /// Reply to the human in Telegram: in General, or in a project's "needs you" with --project
+    /// (where they wrote to you about that project).
+    Reply {
+        text: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Pass the owner's wishes on to the secretary (e.g. what to ignore, what is a todo).
     SecretaryNote { text: String },
     /// The owner's habits: report what you did with a standing request.
@@ -1396,7 +1401,10 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             "triage_propose_order",
             json!({"line": line, "scope": scope, "why": why}),
         ),
-        AgentCmd::Reply { text } => ("reply_owner", json!({"text": stdin_if_dash(text)?})),
+        AgentCmd::Reply { text, project } => (
+            "reply_owner",
+            json!({"text": stdin_if_dash(text)?, "project": project}),
+        ),
         AgentCmd::SecretaryNote { text } => {
             ("secretary_note", json!({"text": stdin_if_dash(text)?}))
         }

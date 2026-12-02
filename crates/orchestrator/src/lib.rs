@@ -49,6 +49,7 @@ pub mod roadmap;
 pub mod search;
 pub mod secretary;
 pub mod stuck;
+pub mod switchover;
 pub mod tasks;
 pub mod tg;
 pub mod tools;

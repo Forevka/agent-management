@@ -785,6 +785,10 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
     // The owner sees at once that the message arrived (a reaction) and that work is going on
     // ("typing…" until the agent's turn ends). Fire and forget: delivery never waits for it.
     // In a task topic "typing…" comes from the agent who is working, not the orchestrator.
+    let needs_you = match topic {
+        Some(t) => needs_you_project(o, t).await?,
+        None => None,
+    };
     let (task_id, delivered) = match topic {
         None => {
             o.show_working(msg.message_id, From::Orchestrator, None, BRAIN_TASK);
@@ -811,7 +815,28 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
             )
             .await;
         }
+        // A project's "needs you": the owner talks to the orchestrator about that project (never
+        // to an agent directly), with what is open there for context.
+        Some(t) if needs_you.is_some() => {
+            let slug = needs_you.clone().unwrap_or_default();
+            o.show_working(msg.message_id, From::Orchestrator, Some(t), BRAIN_TASK);
+            o.record_owner_request(text).await;
+            let open = open_there(o, &slug).await?;
+            (
+                BRAIN_TASK.to_owned(),
+                tasks::to_brain_as(
+                    o,
+                    format!(
+                        "[Message from the owner in {slug} · needs you{open}] {text}\n(Answer there: \
+                         `fleet agent reply --project {slug} ...`.)"
+                    ),
+                    tasks::Origin::Owner(text.to_owned()),
+                )
+                .await,
+            )
+        }
         Some(t) => {
+            // A task's topic from before tasks lost theirs, until the switch-over deletes it.
             let task: Option<TaskRow> = sqlx::query_as("select * from tasks where topic_id = $1")
                 .bind(t)
                 .fetch_optional(&o.db)
@@ -829,8 +854,23 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
                     .await;
                     (task.id, r)
                 }
-                // Human and feed topics only take replies to specific items.
-                None => return Ok(()),
+                // Any other topic (one the fleet no longer uses): the orchestrator, told so.
+                None => {
+                    o.show_working(msg.message_id, From::Orchestrator, Some(t), BRAIN_TASK);
+                    o.record_owner_request(text).await;
+                    (
+                        BRAIN_TASK.to_owned(),
+                        tasks::to_brain_as(
+                            o,
+                            format!(
+                                "[Message from the owner, in a Telegram topic the fleet no longer \
+                                 uses; answer in General] {text}"
+                            ),
+                            tasks::Origin::Owner(text.to_owned()),
+                        )
+                        .await,
+                    )
+                }
             }
         }
     };
@@ -854,6 +894,60 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
     delivered.map(drop)
 }
 
+/// The project whose "needs you" topic this is, if it is one.
+async fn needs_you_project(o: &Orchestrator, topic: i64) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("select slug from projects where needs_you_topic = $1")
+            .bind(topic)
+            .fetch_optional(&o.db)
+            .await?,
+    )
+}
+
+/// What waits on the owner in a project's "needs you", as context for the brain: its open cards
+/// and items. Empty when nothing does.
+async fn open_there(o: &Orchestrator, slug: &str) -> Result<String> {
+    let cards: Vec<i64> = sqlx::query_scalar(
+        "select id from triage_cards where project = $1 and state = 'open' order by id",
+    )
+    .bind(slug)
+    .fetch_all(&o.db)
+    .await?;
+    let items: Vec<i64> = sqlx::query_scalar(
+        "select id from human_items where project = $1 and state = 'open'
+           and (route is distinct from 'triage' or carded_at is not null) order by id limit 20",
+    )
+    .bind(slug)
+    .fetch_all(&o.db)
+    .await?;
+    let mut parts = vec![];
+    if !cards.is_empty() {
+        parts.push(format!(
+            "open cards: {}",
+            cards
+                .iter()
+                .map(|c| format!("C-{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !items.is_empty() {
+        parts.push(format!(
+            "open items: {}",
+            items
+                .iter()
+                .map(|i| format!("Q-{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(if parts.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", parts.join("; "))
+    })
+}
+
 async fn command(
     o: &Arc<Orchestrator>,
     msg: &Message,
@@ -874,19 +968,38 @@ async fn command(
             esc(&crate::away::set(o, "owner", until).await?)
         }
         "/back" => esc(&crate::away::clear(o, "owner").await?),
+        // What waits on the owner, and what triage still holds (it comes to them on a card, or
+        // at its deadline).
         "/queue" => {
             let items = human::open_items(o).await?;
-            if items.is_empty() {
+            let cards: Vec<(i64, String)> = sqlx::query_as(
+                "select id, project from triage_cards where state = 'open' order by id",
+            )
+            .fetch_all(&o.db)
+            .await?;
+            if items.is_empty() && cards.is_empty() {
                 "Nothing is waiting on you.".into()
             } else {
                 let mut s = String::from("<b>Waiting on you</b>\n");
-                for i in items.iter().take(30) {
+                for (id, project) in &cards {
+                    s.push_str(&format!("🧭 C-{id} · card · {}\n", esc(project)));
+                }
+                let held = |i: &crate::model::HumanItemRow| {
+                    i.route.as_deref() == Some("triage") && i.carded_at.is_none()
+                };
+                for i in items.iter().filter(|i| !held(i)).take(30) {
                     s.push_str(&format!(
                         "{} Q-{} · {} · {}\n",
                         if i.blocking { "🔴" } else { "🟡" },
                         i.id,
                         esc(&i.kind),
                         esc(i.task_id.as_deref().or(i.project.as_deref()).unwrap_or("-"))
+                    ));
+                }
+                let with_triage = items.iter().filter(|i| held(i)).count();
+                if with_triage > 0 {
+                    s.push_str(&format!(
+                        "\n<i>{with_triage} more with triage, which settles them or brings them to you.</i>"
                     ));
                 }
                 s
@@ -935,8 +1048,8 @@ async fn command(
             } else {
                 // The pointer first: a long list is cut at Telegram's limit from the end.
                 let mut s = String::from(
-                    "<b>Habits</b>\n<i>Each one's card in the Rules topic has Pause and Delete; \
-                     its full log is on the web page (/web).</i>\n",
+                    "<b>Habits</b>\n<i>Pause or delete one, and see its full log, on the web \
+                     page (/web).</i>\n",
                 );
                 if o.away.is_away() {
                     s.push_str("⏸ <i>All of them wait while you are away (/back).</i>\n");
@@ -1005,19 +1118,15 @@ async fn command(
                     .join("\n")
             }
         }
+        // Tasks have no topics to say which one: it is named, as the owner names it (F-41).
         "/stop" => {
-            let id = if arg.is_empty() {
-                let t: Option<String> = match topic {
-                    Some(t) => sqlx::query_scalar("select id from tasks where topic_id = $1").bind(t).fetch_optional(&o.db).await?,
-                    None => None,
-                };
-                t.context("use /stop <task-id> or send it in the task's topic")?
+            anyhow::ensure!(!arg.is_empty(), "say which task: /stop F-41");
+            let (task, stopped) = tasks::owner_stop(o, arg).await?;
+            if stopped {
+                format!("Stopping <b>{}</b>.", esc(&task.key()))
             } else {
-                arg.to_owned()
-            };
-            let task = o.task(&id).await?.with_context(|| format!("no task {id}"))?;
-            tasks::stop(o, &task, false).await?;
-            format!("Stopping <b>{}</b>.", esc(&id))
+                format!("<b>{}</b> was not running.", esc(&task.key()))
+            }
         }
         // `/web` opens the dashboard; `/web /sessions?project=dap` opens exactly that page, so a
         // link can point at whatever is being discussed.
@@ -1105,11 +1214,11 @@ async fn command(
                             .unwrap_or_default()
                     ));
                 }
-                s.push_str("<i>The cards in 📈 Retro have Make task and Dismiss.</i>");
+                s.push_str("<i>Its cards in the fleet's “needs you” have Make task and Dismiss.</i>");
             }
             s
         }
-        "/help" | "/start" => "Write in General to talk to the orchestrator, or in 📋 Inbox to talk to the secretary. Reply in a task topic to talk to its agent; reply to a question to answer it.\n/status /queue /tasks /habits /retro /wakeups /stop [task] /web /invite /brain_reset /secretary_reset /triage_reset /retro_reset\n/away [2026-12-07 | 7d] silences pings and holds new work while the secretary keeps writing todos; /back ends it with a catch-up.".into(),
+        "/help" | "/start" => "Write in General to talk to the orchestrator, in a project's “needs you” to talk to it about that project, or in 📋 Inbox to talk to the secretary. Reply to a card or a question to answer it. A task's work is on its page (/web).\n/status /queue /tasks /habits /retro /wakeups /stop F-n /web /invite /brain_reset /secretary_reset /triage_reset /retro_reset\n/away [2026-12-07 | 7d] silences pings and holds new work while the secretary keeps writing todos; /back ends it with a catch-up.".into(),
         _ => format!("Unknown command {}. Try /help.", esc(cmd)),
     };
     o.chat

@@ -30,11 +30,10 @@ use anyhow::{Result, bail};
 use serde_json::json;
 
 use crate::{
-    chat::{Button, Notify, clip, esc},
+    chat::{clip, esc},
     core::Orchestrator,
     human::{self, Answer},
     model::{HumanItemRow, TaskRow},
-    tasks,
 };
 
 /// Who approves a task's plans.
@@ -199,8 +198,9 @@ pub async fn approve(o: &Arc<Orchestrator>, item: &HumanItemRow, task: &TaskRow,
     }
 }
 
-/// The record of an approved plan in the task's topic: silent (it needs nothing from the owner),
-/// with the plan itself and the one tap that hands plans back to them.
+/// The record of an approved plan, on the task's page (it needs nothing from the owner): the
+/// plan itself, and where to hand plans back to them (the workflow's panel on its page, or the
+/// project's settings).
 async fn post(
     o: &Arc<Orchestrator>,
     item: &HumanItemRow,
@@ -208,60 +208,28 @@ async fn post(
     source: Source,
     plan: &str,
 ) -> Result<()> {
-    let (why, keyboard) = match source {
-        // Telegram refuses callback data over 64 bytes, and a refused send would lose the record
-        // itself: a very long task id gets a link to the task's page instead of the button.
-        Source::Workflow => {
-            let data = format!("wf|{}|gate_owner", task.id);
-            let button = if data.len() <= 64 {
-                Button::callback("🔒 Ask me for plans", data)
-            } else {
-                Button::url(
-                    "Open the task",
-                    crate::web::magic_link(o, &format!("/tasks/{}", task.id)).await?,
-                )
-            };
-            (
-                "This workflow's plans don't wait for you. Tap 🔒 on its settings card to \
-                 approve them yourself again."
-                    .to_owned(),
-                vec![vec![button]],
-            )
-        }
-        Source::Project => (
-            format!(
-                "Plans of {} don't wait for you; change that on its project page.",
-                task.project
-            ),
-            vec![vec![Button::url(
-                "Project settings",
-                crate::web::magic_link(o, &format!("/projects/{}", task.project)).await?,
-            )]],
+    let why = match source {
+        Source::Workflow => "This workflow's plans don't wait for you: its panel on this page \
+                             hands them back to you."
+            .to_owned(),
+        Source::Project => format!(
+            "Plans of {} don't wait for you; change that on its project page.",
+            task.project
         ),
     };
-    let html = format!(
-        "📋 <b>Plan approved automatically</b> · <b>Q-{}</b>\n<blockquote expandable>{}</blockquote>\n<i>{}</i>",
-        item.id,
-        esc(&clip(plan, 2500)),
-        esc(&why)
-    );
-    let topic = match task.topic_id {
-        Some(t) => t,
-        None => tasks::human_topic(o, &task.project, false).await?,
-    };
-    o.chat
-        .send(
-            o.task_sender(task).await,
-            Some(topic),
-            &html,
-            keyboard,
-            None,
-            Notify::Silent,
-        )
-        .await?;
+    o.note(
+        task,
+        "note",
+        &format!(
+            "📋 Plan approved automatically · Q-{}\n{}\n{}",
+            item.id,
+            esc(&clip(plan, 2500)),
+            esc(&why)
+        ),
+    )
+    .await;
     Ok(())
 }
-
 /// Sets a project's gate. The owner's alone: called from the web UI's project page, and
 /// deliberately not an `AdminAction`, so the brain cannot even propose it.
 pub async fn set_project(o: &Orchestrator, slug: &str, gate: Gate) -> Result<String> {
@@ -281,7 +249,7 @@ pub async fn set_project(o: &Orchestrator, slug: &str, gate: Gate) -> Result<Str
     Ok(match gate {
         Gate::Owner => format!("Plans of {slug} wait for your approval."),
         Gate::Auto => {
-            format!("Plans of {slug} are approved automatically and posted in their topic.")
+            format!("Plans of {slug} are approved automatically and noted on their tasks' pages.")
         }
     })
 }

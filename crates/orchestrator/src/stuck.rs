@@ -29,10 +29,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use crate::{
-    chat::{Notify, esc},
-    core::Orchestrator,
-};
+use crate::core::Orchestrator;
 
 /// How many of a task's latest lines in and out are looked at to tell whether a turn is in
 /// progress. A turn longer than this (many tool calls since the message that started it) counts as
@@ -337,16 +334,16 @@ async fn tell(
     } else {
         " Stop it from its page if it is.".to_owned()
     };
-    o.post_task(
+    // On its page (the `silent` line above); the brain hears of it and decides whether the owner
+    // should.
+    crate::tasks::notify_brain(
+        o,
         &task,
-        &format!(
-            "⚠️ <b>{}</b>: no output from its agent for {silent} min in the middle of a turn. It may be stuck (a command that never returns, a tool that hangs).{}",
-            esc(&task.key()),
-            esc(&then)
+        format!(
+            "[Task {} may be stuck] No output from its agent for {silent} min in the middle of a turn (a command that never returns, a tool that hangs).{then}",
+            task.key()
         ),
-        Notify::Sound,
-    )
-    .await;
+    );
     Ok(())
 }
 
@@ -391,15 +388,14 @@ async fn stop(
         &format!("Stopped after {silent} min without output in the middle of a turn"),
     )
     .await?;
-    o.post_task(
+    crate::tasks::notify_brain(
+        o,
         &task,
-        &format!(
-            "🛑 <b>{}</b> stopped: no output from its agent for {silent} min in the middle of a turn. Write to it to carry on.",
-            esc(&task.key())
+        format!(
+            "[Task {} stopped] No output from its agent for {silent} min in the middle of a turn. A message to it carries on.",
+            task.key()
         ),
-        Notify::Sound,
-    )
-    .await;
+    );
     Ok(())
 }
 

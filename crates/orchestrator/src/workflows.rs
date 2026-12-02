@@ -1,13 +1,16 @@
-//! Workflows: a task whose topic is kept open so it can be triggered again, on a schedule or
-//! whenever the owner writes into it.
+//! Workflows: a task that can be triggered again, on a schedule, by Run now on its page, or by
+//! the brain sending it a message.
 //!
 //! A workflow is not a new kind of session or a new approval mechanism: it is an ordinary task
 //! that went through the usual plan-mode approval, except that finishing it with
-//! `workflow_finish` (`tools.rs`) instead of `complete` leaves its topic open and adds this
-//! module's control card (schedule presets, Pause/Resume, Delete). Writing into that topic
-//! already resumes the task through the existing follow-up machinery (`tasks::deliver_as`); the
-//! only new mechanism here is the periodic tick ([`run_due`]), checked from the orchestrator's
-//! housekeeping loop.
+//! `workflow_finish` (`tools.rs`) instead of `complete` records its trigger settings, which the
+//! owner controls on the task's page ([`apply`]: schedule presets, Pause/Resume, Delete, who
+//! approves its plans, Run now). A message resumes it through the existing follow-up machinery
+//! (`tasks::deliver_as`); the only new mechanism here is the periodic tick ([`run_due`]),
+//! checked from the orchestrator's housekeeping loop.
+//!
+//! Workflows set up before tasks lost their topics have a control card there (`wf|` buttons);
+//! it keeps working until those topics are deleted.
 
 use std::sync::Arc;
 
@@ -16,7 +19,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::{
-    chat::{Button, From, Keyboard, Notify},
+    chat::{Button, From, Keyboard},
     core::Orchestrator,
     model::{TaskRow, WorkflowRow},
     plan_gate::{self, Gate},
@@ -45,14 +48,14 @@ pub fn validate_schedule(schedule: &str) -> Result<()> {
 /// How a schedule and enabled/disabled reads on the card and in a button's confirmation.
 fn describe(schedule: Option<&str>, enabled: bool) -> String {
     match (schedule, enabled) {
-        (None, _) => "On-demand only: write into this topic to run it.".into(),
+        (None, _) => "On-demand only: Run now on its page runs it.".into(),
         (Some(_), false) => "Paused: it will not trigger on its own until resumed.".into(),
         (Some(s), true) => {
             let label = SCHEDULES
                 .iter()
                 .find(|(code, _)| *code == s)
                 .map_or(s, |(_, l)| l);
-            format!("Runs {label} (lower case: also whenever you write into this topic).")
+            format!("Runs {label}, and whenever you press Run now on its page.")
         }
     }
 }
@@ -99,8 +102,8 @@ fn card_keyboard(task_id: &str, enabled: bool, gate: Gate) -> Keyboard {
     ]
 }
 
-/// Turns `task` into a workflow: records its trigger settings and posts the control card into
-/// its (still open) topic. Called once, right after `workflow_finish` marks the task done.
+/// Turns `task` into a workflow: records its trigger settings, which the owner controls on its
+/// page. Called once, right after `workflow_finish` marks the task done.
 pub async fn start(o: &Arc<Orchestrator>, task: &TaskRow, schedule: Option<&str>) -> Result<()> {
     if let Some(s) = schedule {
         validate_schedule(s)?;
@@ -118,27 +121,26 @@ pub async fn start(o: &Arc<Orchestrator>, task: &TaskRow, schedule: Option<&str>
     .bind(schedule)
     .fetch_one(&o.db)
     .await?;
-    let gate = Gate::parse(&gate)?;
-    let Some(topic) = task.topic_id else {
-        return Ok(());
-    };
-    let msg = o
-        .chat
-        .send(
-            From::Orchestrator,
-            Some(topic),
-            &card_html(schedule, true, gate),
-            card_keyboard(&task.id, true, gate),
-            None,
-            Notify::Silent,
-        )
-        .await?;
-    sqlx::query("update workflows set tg_msg = $2 where task_id = $1")
-        .bind(&task.id)
-        .bind(msg)
-        .execute(&o.db)
-        .await?;
+    Gate::parse(&gate)?;
     Ok(())
+}
+
+/// A workflow's settings as its page shows them, or `None` for a task that is not one.
+pub async fn info(o: &Orchestrator, task_id: &str) -> Result<Option<serde_json::Value>> {
+    let row: Option<WorkflowRow> = sqlx::query_as("select * from workflows where task_id = $1")
+        .bind(task_id)
+        .fetch_optional(&o.db)
+        .await?;
+    Ok(row.map(|r| {
+        json!({
+            "schedule": r.schedule,
+            "enabled": r.enabled,
+            "plan_gate": r.plan_gate,
+            "last_run_at": r.last_run_at,
+            "says": describe(r.schedule.as_deref(), r.enabled),
+            "schedules": SCHEDULES.iter().map(|(code, label)| json!({"code": code, "label": label})).collect::<Vec<_>>(),
+        })
+    }))
 }
 
 /// Every workflow, newest first: for the brain and the secretary to find one by id when the
@@ -173,7 +175,8 @@ pub fn is_button(data: &str) -> bool {
     data.starts_with("wf|")
 }
 
-/// The owner tapped a workflow's control card. Returns the short confirmation shown to them.
+/// The owner tapped an older workflow's control card. Returns the short confirmation shown to
+/// them.
 pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
     let mut parts = data.splitn(3, '|');
     let (_, task_id, action) = (
@@ -182,6 +185,14 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
         parts.next().unwrap_or_default(),
     );
     ensure!(!task_id.is_empty(), "bad button");
+    apply(o, task_id, action).await
+}
+
+/// The owner changes a workflow (its page, or an older card): a schedule preset (`p15`, `p30`,
+/// `p1h`, `p6h`, `pd9`), `ondemand`, `pause`, `resume`, `del`, `gate_owner` / `gate_auto`
+/// (who approves its plans; the owner's call alone), or `run` (now, whatever its schedule).
+/// Returns what changed, in a sentence.
+pub async fn apply(o: &Arc<Orchestrator>, task_id: &str, action: &str) -> Result<String> {
     let row: Option<WorkflowRow> = sqlx::query_as("select * from workflows where task_id = $1")
         .bind(task_id)
         .fetch_optional(&o.db)
@@ -189,6 +200,26 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
     let Some(row) = row else {
         return Ok("This workflow no longer exists.".into());
     };
+    if action == "run" {
+        let task = o.task(task_id).await?.context("task vanished")?;
+        tasks::deliver_as(
+            o,
+            &task,
+            "[Workflow run] The owner asked for a run now. Check what is needed (e.g. with \
+             `fleet agent feed read`/`search` since your last run) and act, same as any other \
+             time you are asked to."
+                .into(),
+            tasks::Origin::Other,
+        )
+        .await?;
+        sqlx::query("update workflows set last_run_at = now() where task_id = $1")
+            .bind(task_id)
+            .execute(&o.db)
+            .await?;
+        o.audit("owner", "workflow.run", json!({"task": task_id}))
+            .await;
+        return Ok("Running now.".into());
+    }
     if action == "del" {
         sqlx::query("delete from workflows where task_id = $1")
             .bind(task_id)
@@ -250,7 +281,7 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
         "resume" => {
             ensure!(
                 row.schedule.is_some(),
-                "set a schedule first, or just write into the topic"
+                "set a schedule first, or press Run now"
             );
             (row.schedule.clone(), true)
         }

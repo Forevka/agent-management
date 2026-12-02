@@ -558,11 +558,8 @@ async fn secretary_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     );
     assert_eq!(keyboard.concat().len(), 3);
     assert_eq!(notify_of_msg(chat, invoice.tg_msg), Some(Notify::Silent));
-    // Fleet chatter stays out of the Inbox, which is only for third parties reaching the owner:
-    // every rule change has its own topic, and a note the brain relays goes to
-    // agent-communication.
-    let rules_topic = crate::topics::rules(o).await.unwrap();
-    assert_ne!(rules_topic, inbox);
+    // A rule change is posted in the Inbox (silently, with Undo), and a note the brain relays is
+    // kept in the secretary's transcript, not posted anywhere.
     let rule: crate::model::RuleRow =
         sqlx::query_as("select * from secretary_rules order by id limit 1")
             .fetch_one(db)
@@ -573,32 +570,28 @@ async fn secretary_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         .into_iter()
         .find(|(id, ..)| Some(*id) == rule.tg_msg)
         .expect("the rule was posted");
-    assert_eq!(topic, Some(rules_topic), "a rule change goes to Rules");
+    assert_eq!(topic, Some(inbox), "a rule change goes to the Inbox");
     assert!(html.contains("Rule R-"), "{html}");
-    let agents_topic = crate::topics::agents(o).await.unwrap();
-    assert_ne!(agents_topic, inbox);
+    let before = chat.sent().len();
     secretary::note_from_brain(o, "include the ticket key when escalating")
         .await
         .unwrap();
-    wait_for("the relayed note goes to agent-communication", || async {
-        chat.sent()
-            .into_iter()
-            .find(|(_, t, h, _)| *t == Some(agents_topic) && h.contains("Twilight relayed"))
+    wait_for("the relayed note reaches the secretary", || async {
+        sqlx::query_scalar::<_, i64>(
+            "select id from task_events where task_id = 'secretary' and kind = 'in'
+               and data like '%include the ticket key when escalating%'",
+        )
+        .fetch_optional(db)
+        .await
+        .unwrap()
     })
     .await;
-    for (name, id) in [
-        (crate::topics::RULES, rules_topic),
-        (crate::topics::AGENTS, agents_topic),
-    ] {
-        let made = chat
-            .ops
-            .lock()
-            .unwrap()
+    assert!(
+        !chat.sent()[before..]
             .iter()
-            .filter(|op| matches!(op, Op::CreateTopic(n, i) if n == name && *i == id))
-            .count();
-        assert_eq!(made, 1, "{name} is created once, on first use");
-    }
+            .any(|(_, _, h, _)| h.contains("include the ticket key")),
+        "a relayed note is not posted"
+    );
     // The brain got the escalation, framed untrusted, with the refs.
     wait_for("brain gets the escalation", || async {
         (brain_heard(db, "[Escalation from the secretary]").await == 1).then_some(())
@@ -1583,13 +1576,19 @@ async fn model_effort_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fake
     let (id, init) = start("ME-1", Some("sonnet"), Some("high")).await;
     assert_eq!(init["models"].as_array().unwrap().last().unwrap(), "sonnet");
     assert_eq!(init["effort"], "high");
+    // The task's page says what it runs with; Telegram gets no opening message for it.
+    let page = api_get(o, &format!("/api/tasks/{id}")).await;
+    assert_eq!(
+        (&page["task"]["model"], &page["task"]["effort"]),
+        (&json!("sonnet"), &json!("high")),
+        "{page}"
+    );
     assert!(
-        chat.sent()
+        !chat
+            .sent()
             .iter()
-            // The intro leads with the task's key; its id is below, as something to copy.
-            .any(|(_, _, h, _)| h.contains(&format!("<code>{id}</code>"))
-                && h.contains("model sonnet, effort high")),
-        "the opening message says what it runs with"
+            .any(|(_, _, h, _)| h.contains("model sonnet, effort high")),
+        "no opening message"
     );
     // Nothing set on the task: the agent's defaults (set by the owner on the web).
     let alice = tasks::find_agent(o, "Alice").await.unwrap().unwrap();
@@ -1727,10 +1726,10 @@ async fn model_effort_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fake
     assert_eq!(effort.as_deref(), Some("high"), "the owner's edit stands");
 }
 
-/// Workflows (CLAUDE.md: new task/tool flows need e2e coverage): `workflow_finish` keeps a
-/// task's topic open (unlike `complete`) and posts a control card; its buttons change the
-/// schedule and can delete it; a due periodic tick, and the owner writing into the topic,
-/// both resume the task through the ordinary (pre-existing) follow-up machinery.
+/// Workflows (CLAUDE.md: new task/tool flows need e2e coverage): `workflow_finish` records a
+/// workflow (noted on the task's page, no control card in Telegram); its panel on the page changes
+/// the schedule and can delete it, and an older card's buttons still do; a due periodic tick, and
+/// the owner's Run now, both resume the task through the ordinary follow-up machinery.
 async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     let task = tasks::create_task(
         o,
@@ -1754,7 +1753,25 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
             .find(|e| e["subtype"] == "init")
     })
     .await;
-    let topic = o.task(&task.id).await.unwrap().unwrap().topic_id.unwrap();
+    let uri = format!("/api/tasks/{}", task.id);
+    let panel = |action: &'static str| {
+        let uri = uri.clone();
+        async move {
+            api_post(
+                o,
+                &uri,
+                json!({"op": "workflow", "body": {"action": action}}),
+            )
+            .await["done"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        }
+    };
+    assert!(
+        api_get(o, &uri).await["task"]["workflow"].is_null(),
+        "not a workflow yet"
+    );
 
     call_as(
         o,
@@ -1772,15 +1789,6 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
             .filter(|t| t.status == "done")
     })
     .await;
-    assert!(
-        !chat
-            .ops
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|op| matches!(op, Op::Close(t) if *t == topic)),
-        "a workflow's topic is never closed"
-    );
     let row: WorkflowRow = sqlx::query_as("select * from workflows where task_id = $1")
         .bind(&task.id)
         .fetch_one(db)
@@ -1788,18 +1796,36 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
         .unwrap();
     assert_eq!(row.schedule.as_deref(), Some("every:1h"));
     assert!(row.enabled);
-    let card_msg = row.tg_msg.expect("the control card was posted");
+    // Set up on the task's page: noted there, and its panel shows the schedule. Telegram gets no
+    // control card.
+    assert_eq!(row.tg_msg, None, "no control card is posted");
     assert!(
-        chat.sent()
-            .into_iter()
-            .any(|(_, _, h, _)| h.contains("Workflow settings") && h.contains("Runs Every hour")),
-        "the card shows the schedule"
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, h, _)| h.contains("Workflow settings") || h.contains("Workflow set up")),
+        "nothing about it in Telegram"
+    );
+    assert!(
+        task_notes(db, &task.id, "note")
+            .await
+            .iter()
+            .any(|n| n.starts_with("📌 Workflow set up.\n") && n.contains("Watches #code-review")),
+        "the set-up is noted on the task's page"
+    );
+    let shown = api_get(o, &uri).await["task"]["workflow"].clone();
+    assert_eq!(shown["schedule"], "every:1h", "{shown}");
+    assert_eq!(shown["enabled"], true, "{shown}");
+    assert!(
+        shown["says"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Runs Every hour"),
+        "the panel shows the schedule: {shown}"
     );
 
-    // Pause from the card's buttons: the row and the card both update.
-    let reply = crate::workflows::button(o, &format!("wf|{}|pause", task.id))
-        .await
-        .unwrap();
+    // Pause from the panel: the row updates, and the panel says so.
+    let reply = panel("pause").await;
     assert!(reply.contains("Paused"), "{reply}");
     let paused: bool = sqlx::query_scalar("select not enabled from workflows where task_id = $1")
         .bind(&task.id)
@@ -1807,40 +1833,34 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
         .await
         .unwrap();
     assert!(paused);
-    wait_for("the card shows paused", || async {
-        chat.ops
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|op| {
-                matches!(op, Op::Edit { id, html, .. } if *id == card_msg && html.contains("Paused"))
-            })
-            .then_some(())
-    })
-    .await;
+    assert_eq!(api_get(o, &uri).await["task"]["workflow"]["enabled"], false);
 
-    // On-demand: writing into the (still open) topic resumes the finished task, even paused.
-    let nudge: fleet_telegram::Message = serde_json::from_value(json!({
-        "message_id": 9400,
-        "date": 1_700_000_000,
-        "chat": { "id": -100, "type": "supergroup", "is_forum": true },
-        "from": { "id": 42, "is_bot": false, "first_name": "Owner" },
-        "message_thread_id": topic,
-        "is_topic_message": true,
-        "text": "run it now",
-    }))
-    .unwrap();
-    crate::tg::owner_message(o, &nudge).await.unwrap();
+    // On demand: Run now on its page resumes the finished task, even paused.
+    let ran_before: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select last_run_at from workflows where task_id = $1")
+            .bind(&task.id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let reply = panel("run").await;
+    assert_eq!(reply, "Running now.");
     wait_for(&format!("{} resumes on demand", task.id), || async {
         events(db, &task.id).await.into_iter().find(|e| {
             e["type"] == "assistant"
                 && e["message"]["content"][0]["text"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("run it now")
+                    .contains("[Workflow run] The owner asked for a run now")
         })
     })
     .await;
+    let ran: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select last_run_at from workflows where task_id = $1")
+            .bind(&task.id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(ran > ran_before, "a run now counts as a run: {ran:?}");
     let resumed = o.task(&task.id).await.unwrap().unwrap();
     tasks::stop(o, &resumed, false).await.unwrap();
     wait_for(&format!("{} stops again", task.id), || async {
@@ -1868,9 +1888,41 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
         "unchanged from the `now()` set above, not a new tick"
     );
 
+    // A workflow set up before tasks lost their topics has a control card there; its buttons
+    // still work, and keep it current.
+    let card_msg = o
+        .chat
+        .send(
+            From::Orchestrator,
+            None,
+            "⚙️ An older control card",
+            vec![],
+            None,
+            Notify::Silent,
+        )
+        .await
+        .unwrap();
+    sqlx::query("update workflows set tg_msg = $2 where task_id = $1")
+        .bind(&task.id)
+        .bind(card_msg)
+        .execute(db)
+        .await
+        .unwrap();
     crate::workflows::button(o, &format!("wf|{}|resume", task.id))
         .await
         .unwrap();
+    wait_for("the older card shows it resumed", || async {
+        chat.ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| {
+                matches!(op, Op::Edit { id, html, .. }
+                    if *id == card_msg && html.contains("Runs Every hour"))
+            })
+            .then_some(())
+    })
+    .await;
     sqlx::query("update workflows set last_run_at = now() - interval '2 hours' where task_id = $1")
         .bind(&task.id)
         .execute(db)
@@ -1904,10 +1956,9 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
     })
     .await;
 
-    // Delete: the row is gone, the card says so with no buttons, the task and topic stay.
-    let reply = crate::workflows::button(o, &format!("wf|{}|del", task.id))
-        .await
-        .unwrap();
+    // Delete from the panel: the row is gone, the older card says so with no buttons, the task
+    // stays.
+    let reply = panel("del").await;
     assert!(reply.contains("deleted"), "{reply}");
     let gone: Option<WorkflowRow> = sqlx::query_as("select * from workflows where task_id = $1")
         .bind(&task.id)
@@ -1915,6 +1966,8 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
         .await
         .unwrap();
     assert!(gone.is_none());
+    assert!(o.task(&task.id).await.unwrap().is_some());
+    assert!(api_get(o, &uri).await["task"]["workflow"].is_null());
     wait_retired(chat, &[card_msg], "deleted").await;
 }
 
@@ -4641,7 +4694,7 @@ async fn question_closed_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &F
     assert_eq!(task.status, "waiting");
     let note = format!("Your question Q-{q} is still open");
 
-    // The owner writing in the topic, and the orchestrator passing their answer on, both say the
+    // The owner writing to the task, and the orchestrator passing their answer on, both say the
     // question is still open and how to close it; once each.
     crate::tasks::deliver_as(
         o,
@@ -4833,7 +4886,8 @@ async fn question_closed_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &F
 /// and the conversations the orchestrator shared with its task (a colleague's direct message,
 /// which no project maps). Also what it may read of its project's other tasks, and the refusals
 /// that replaced "unknown tool", acting quietly on its own task instead of the one it named, and
-/// "posted" for a post that never reached Telegram (all hit by one agent on 2026-12-01).
+/// "posted" for a post that never reached Telegram (all hit by one agent on 2026-12-01; a post
+/// now stays on the task's page, and says so).
 async fn task_feeds_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     let worker = o.task("demo-BS-1").await.unwrap().unwrap();
     let agent = worker.agent_id.clone().unwrap();
@@ -4927,14 +4981,21 @@ async fn task_feeds_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCh
     );
     let r = brain_share(json!({"task_id": "demo-TAL", "conversation": "Tal"})).await;
     assert!(r.contains("can read Tal (slack:D-TAL)"), "{r}");
-    // The owner sees what the agent was given to read, in the task's topic, once.
+    // The owner sees what the agent was given to read, on the task's page, once.
     brain_share(json!({"task_id": "demo-TAL", "conversation": "D-TAL"})).await;
-    let notes = chat
-        .sent()
+    let notes = task_notes(db, "demo-TAL", "note")
+        .await
         .iter()
-        .filter(|(_, _, html, _)| html.contains("Shared with this task") && html.contains("Tal"))
+        .filter(|n| n.contains("Shared with this task") && n.contains("Tal"))
         .count();
     assert_eq!(notes, 1, "said once, not again for the same conversation");
+    assert!(
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, html, _)| html.contains("Shared with this task")),
+        "not in Telegram"
+    );
 
     // Now the agent reads it, by name, by id and by ref, and finds it.
     for args in [
@@ -5173,14 +5234,36 @@ async fn task_feeds_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCh
             "{name}: {e}"
         );
     }
-    // A post Telegram refused says so, instead of "posted".
+    // A post is kept on the task's page and says so: it never goes to Telegram, so Telegram
+    // refusing messages changes nothing for it, and asking for a sound only gets told where to
+    // turn instead.
     *chat.sends_fail.lock().unwrap() = true;
-    let e = call("demo-TAL", "post", json!({"text": "the reply"})).await;
+    let r = call("demo-TAL", "post", json!({"text": "the reply"})).await;
     *chat.sends_fail.lock().unwrap() = false;
-    let e = e.unwrap_err();
-    assert!(e.to_string().contains("did not reach Telegram"), "{e}");
-    let r = said(call("demo-TAL", "post", json!({"text": "the reply"})).await);
-    assert_eq!(r, "posted");
+    assert_eq!(said(r), "posted on the task's page");
+    let r = said(
+        call(
+            "demo-TAL",
+            "post",
+            json!({"text": "the loud reply", "notify": true}),
+        )
+        .await,
+    );
+    assert!(
+        r.contains("never reaches the owner in Telegram") && r.contains("fleet agent ask"),
+        "{r}"
+    );
+    assert_eq!(
+        task_notes(db, "demo-TAL", "post").await,
+        ["the reply", "the loud reply"]
+    );
+    assert!(
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, html, _)| html.contains("the loud reply")),
+        "--notify posts nothing either"
+    );
 
     sqlx::query(
         "delete from human_items where kind = 'slack_reply'
@@ -6230,8 +6313,7 @@ async fn task_heard(db: &sqlx::PgPool, task: &str, prefix: &str) -> usize {
 }
 
 /// The owner's hand on a task from the web: editing its fields, stopping it, writing to it and
-/// linking it, all through the real router and the same `tasks` entry points Telegram's topic and
-/// `/stop` use.
+/// linking it, all through the real router and the same `tasks` entry points `/stop` uses.
 async fn task_edit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     let task = tasks::create_task(
         o,
@@ -6268,7 +6350,7 @@ async fn task_edit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
             .filter(|t| t.session_id.is_some())
     })
     .await;
-    let topic = started.topic_id.expect("a task has a topic");
+    assert_eq!(started.topic_id, None, "a task has no topic");
 
     // Model and effort are checked exactly as at creation: any valid value (the brain's
     // allow-list is the brain's), and nothing that is not one.
@@ -6324,15 +6406,28 @@ async fn task_edit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         "{audit}"
     );
     assert_eq!(audit["model"], "claude-sonnet-4-5", "{audit}");
+    // The edit is noted on the task's page, among what was said there; there is no topic to
+    // rename or tell.
     assert!(
-        chat.ops
+        task_notes(db, &id, "note").await.contains(
+            &"You changed this task's title, model, effort on the web. The model and effort apply \
+              from its next run."
+                .to_owned()
+        ),
+        "{:?}",
+        task_notes(db, &id, "note").await
+    );
+    assert!(
+        !chat
+            .ops
             .lock()
             .unwrap()
-            .contains(&Op::Rename(topic, format!("{id} · Oil the door hinges"))),
-        "the topic is renamed with the task"
+            .iter()
+            .any(|op| matches!(op, Op::Rename(_, n) if n.contains("Oil the door hinges"))),
+        "no topic is renamed"
     );
 
-    // Stop, as `/stop` in the topic does.
+    // Stop, as `/stop F-n` does.
     let r = api_post(o, &uri, json!({"op": "stop"})).await;
     assert!(
         r["done"]
@@ -6362,8 +6457,8 @@ async fn task_edit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         "{r}"
     );
 
-    // A message resumes it, exactly as the owner's message in its topic does — and the resumed
-    // run uses the model and effort the owner set, the run it replaced did not.
+    // A message resumes it — and the resumed run uses the model and effort the owner set, the
+    // run it replaced did not.
     let r = api_post(
         o,
         &uri,
@@ -6377,10 +6472,11 @@ async fn task_edit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     })
     .await;
     assert!(
-        chat.sent().iter().any(|(_, t, h, _)| *t == Some(topic)
-            && h.contains("on the web")
-            && h.contains("any news on the hinges?")),
-        "the topic shows what the owner wrote, so the agent's answer there reads in order"
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, h, _)| h.contains("any news on the hinges?")),
+        "what the owner wrote on the web is not echoed to Telegram: the page shows it"
     );
     let resumed = wait_for("the resumed run starts", || async {
         let all = inits().await;
@@ -6517,6 +6613,15 @@ async fn task_edit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
             .contains("nothing to stop"),
         "{r}"
     );
+    assert_eq!(stops().await, before);
+    // `/stop` in Telegram goes the same way, and names the task: there is no topic to say which.
+    let err = owner_command(o, 9610, "/stop").await.unwrap_err();
+    assert!(err.to_string().contains("/stop F-41"), "{err:#}");
+    owner_command(o, 9611, &format!("/stop {}", task.key()))
+        .await
+        .unwrap();
+    let (_, said, _) = last_sent(chat, "was not running").expect("/stop answers");
+    assert!(said.contains(&task.key()), "{said}");
     assert_eq!(stops().await, before);
 
     // A task stopped before it ever ran (its agent never read a brief) takes a new one without
@@ -7011,12 +7116,12 @@ async fn wakeup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await;
 }
 
-/// Agents messaging each other is the fleet's own chatter: the copy the owner can read goes to
-/// agent-communication, not into the sending task's topic (which stays that agent's work).
+/// Agents messaging each other is the fleet's own chatter: delivered and kept in the sessions'
+/// transcripts, never posted in Telegram.
 async fn agent_chatter_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     let worker = o.task("demo-BS-1").await.unwrap().unwrap();
     // A second agent of the same project, with a task to receive messages in. Made directly:
-    // this is about where the copy is posted, not about starting another session.
+    // this is about where the message goes, not about starting another session.
     sqlx::query(
         "insert into agents (id, name, role, project) values ('rev-1', 'Reviewer', 'reviewer', 'demo') on conflict do nothing",
     )
@@ -7029,7 +7134,7 @@ async fn agent_chatter_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
     .execute(db)
     .await
     .unwrap();
-    call_as(
+    let r = call_as(
         o,
         worker.agent_id.as_deref().unwrap(),
         &worker.id,
@@ -7037,23 +7142,15 @@ async fn agent_chatter_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
         json!({"agent": "Reviewer", "message": "please review fleet/demo-BS-1"}),
     )
     .await
+    .unwrap()
     .unwrap();
-    let agents_topic = crate::topics::agents(o).await.unwrap();
-    let (_, topic, html, _) = wait_for("the copy of the message to Reviewer", || async {
-        chat.sent()
-            .into_iter()
-            .find(|(_, _, h, _)| h.contains("please review fleet/demo-BS-1"))
-    })
-    .await;
-    assert_eq!(
-        topic,
-        Some(agents_topic),
-        "agent-to-agent copies go to agent-communication, not {:?}",
-        worker.topic_id
-    );
+    assert_eq!(r.result, "Delivered to Reviewer.");
     assert!(
-        html.contains("Alice") && html.contains("Reviewer") && html.contains(&worker.id),
-        "it says who said it to whom, and about which task: {html}"
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, h, _)| h.contains("please review fleet/demo-BS-1")),
+        "agent-to-agent messages are not posted in Telegram"
     );
 }
 
@@ -7289,10 +7386,10 @@ async fn wait_retired(chat: &FakeChat, ids: &[i64], needle: &str) {
     }
 }
 
-/// The plan gate: a workflow's later plans are approved by the orchestrator and posted silently,
-/// because the owner approved the workflow once already; the owner can take that back from its
-/// card, a plan that says it needs them still waits, a project can be set the same way from the
-/// web UI, and nothing the brain can call sets either.
+/// The plan gate: a workflow's later plans are approved by the orchestrator and noted on its
+/// page, because the owner approved the workflow once already; the owner can take that back from
+/// the workflow's panel (or an older card), a plan that says it needs them still waits, a project
+/// can be set the same way from the web UI, and nothing the brain can call sets either.
 async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     use crate::plan_gate::{Gate, set_project};
     // An agent of its own, so this flow waits on nobody else's node slot.
@@ -7345,13 +7442,29 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         let t = o.task(id_ref).await.unwrap().unwrap();
         tasks::deliver(o, &t, text.into()).await.unwrap();
     };
+    // The workflow's panel on its page, as the web UI drives it.
+    let uri = format!("/api/tasks/{id}");
+    let panel = |action: &'static str| {
+        let uri = uri.clone();
+        async move {
+            api_post(
+                o,
+                &uri,
+                json!({"op": "workflow", "body": {"action": action}}),
+            )
+            .await["done"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        }
+    };
 
     // 1. Not a workflow yet, in a project whose plans wait: the plan is the owner's, as always.
     let plan = wait_for("the first plan waits for the owner", || {
         open_item(db, &id, "plan")
     })
     .await;
-    copies(db, plan.id).await;
+    card_of(db, plan.id).await;
     owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     wait_for("the owner's approval reaches the agent", || async {
         (allowed().await == 1).then_some(())
@@ -7359,7 +7472,8 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     .await;
 
     // 2. It becomes a workflow. The agent did that itself, so its plans still wait for the owner,
-    //    and the card says so, with the one tap that hands them to the orchestrator.
+    //    and its panel on the task's page says so; the owner's choice there hands them to the
+    //    orchestrator.
     call_as(
         o,
         "pat-gate",
@@ -7378,34 +7492,26 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         gate, "owner",
         "setting a workflow up, which the agent does itself, does not open the gate"
     );
-    let gate_button = |action: &str| {
-        let data = format!("wf|{id}|{action}");
-        move |kb: &crate::chat::Keyboard| {
-            kb.iter()
-                .flatten()
-                .any(|b| b.data.as_deref() == Some(data.as_str()))
-        }
-    };
-    let has_ask_me = gate_button("gate_owner");
-    let has_auto = gate_button("gate_auto");
-    assert!(
-        chat.ops.lock().unwrap().iter().any(|op| matches!(
-            op,
-            Op::Send { html, keyboard, .. }
-                if html.contains("Plans: wait for your approval") && has_auto(keyboard)
-        )),
-        "the workflow card says who approves its plans, with the button to change it"
+    assert_eq!(
+        api_get(o, &uri).await["task"]["workflow"]["plan_gate"],
+        "owner",
+        "the workflow's panel says who approves its plans"
     );
-    // The owner's tap on 🔓 is what makes it `auto`.
-    let reply = crate::workflows::button(o, &format!("wf|{id}|gate_auto"))
-        .await
-        .unwrap();
+    assert!(
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, h, _)| h.contains("Workflow settings")),
+        "no control card is posted"
+    );
+    // The owner's choice on the panel is what makes it `auto`.
+    let reply = panel("gate_auto").await;
     assert!(reply.contains("approved automatically"), "{reply}");
     rest().await;
 
     // 3. Its next run plans again, and that plan is approved without the owner: no card asks
-    //    them, the session leaves plan mode, the audit says who approved it, and the plan is in
-    //    the topic, silently, with the button that hands plans back to them.
+    //    them, the session leaves plan mode, the audit says who approved it, and the plan is
+    //    noted on the task's page with where to hand plans back to them.
     send("plan-gate: a new ping came in").await;
     wait_for("the workflow's plan is approved by its gate", || async {
         (allowed().await == 2).then_some(())
@@ -7454,38 +7560,29 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         (switches == 2).then_some(())
     })
     .await;
-    let posted = wait_for("the approved plan is posted for the record", || async {
-        chat.ops.lock().unwrap().iter().find_map(|op| match op {
-            Op::Send {
-                html,
-                keyboard,
-                notify,
-                topic,
-                ..
-            } if html.contains("Plan approved automatically") && has_ask_me(keyboard) => {
-                Some((html.clone(), *notify, *topic))
-            }
-            _ => None,
-        })
+    let noted = wait_for("the approved plan is noted for the record", || async {
+        task_notes(db, &id, "note")
+            .await
+            .into_iter()
+            .find(|n| n.starts_with("📋 Plan approved automatically · Q-"))
     })
     .await;
-    assert!(posted.0.contains("Read the new pings"), "{}", posted.0);
-    assert_eq!(
-        posted.1,
-        Notify::Silent,
-        "a record needs nothing from the owner"
+    assert!(noted.contains("Read the new pings"), "{noted}");
+    assert!(
+        noted.contains("its panel on this page hands them back to you"),
+        "it says where to take this back: {noted}"
     );
-    assert_eq!(
-        posted.2,
-        o.task(&id).await.unwrap().unwrap().topic_id,
-        "in the workflow's own topic"
+    assert!(
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, h, _)| h.contains("Plan approved automatically")),
+        "a record needs nothing from the owner, so nothing is posted"
     );
     rest().await;
 
-    // 4. One tap on the card hands plans back to the owner: the next plan waits for them.
-    let reply = crate::workflows::button(o, &format!("wf|{id}|gate_owner"))
-        .await
-        .unwrap();
+    // 4. One choice on the panel hands plans back to the owner: the next plan waits for them.
+    let reply = panel("gate_owner").await;
     assert!(reply.contains("wait for your approval"), "{reply}");
     // The agent finishing a round with `workflow_finish` again does not undo the owner's choice.
     let t = o.task(&id).await.unwrap().unwrap();
@@ -7496,7 +7593,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         open_item(db, &id, "plan")
     })
     .await;
-    copies(db, plan.id).await;
+    card_of(db, plan.id).await;
     owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     wait_for("the owner's approval reaches the agent", || async {
         (allowed().await == 3).then_some(())
@@ -7523,7 +7620,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         open_item(db, &id, "plan")
     })
     .await;
-    copies(db, plan.id).await;
+    card_of(db, plan.id).await;
     owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     wait_for("the owner's approval reaches the agent", || async {
         (allowed().await == 4).then_some(())
@@ -7531,7 +7628,8 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     .await;
     rest().await;
 
-    // 5. Back to `auto`, a plan that says it needs the owner still waits for them.
+    // 5. Back to `auto`, here from the button of a card posted before workflows lost theirs
+    //    (it still works), a plan that says it needs the owner still waits for them.
     let reply = crate::workflows::button(o, &format!("wf|{id}|gate_auto"))
         .await
         .unwrap();
@@ -7541,7 +7639,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         open_item(db, &id, "plan")
     })
     .await;
-    copies(db, plan.id).await;
+    card_of(db, plan.id).await;
     owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     wait_for("the owner's approval reaches the agent", || async {
         (allowed().await == 5).then_some(())
@@ -7550,7 +7648,7 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     rest().await;
 
     // 6. A project set to `auto` from the web UI approves a new task's plan the same way; its
-    //    record points at the project's page rather than at a workflow card.
+    //    note points at the project's page rather than at a workflow's panel.
     let page = api_post(
         o,
         "/api/projects/demo",
@@ -7599,6 +7697,16 @@ async fn plan_gate_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
     .await;
     let (_, detail) = gate_audit(db, &one_off.id).await;
     assert_eq!(detail["gate"], "project", "{detail}");
+    wait_for("the project's approval is noted", || async {
+        task_notes(db, &one_off.id, "note")
+            .await
+            .into_iter()
+            .find(|n| {
+                n.starts_with("📋 Plan approved automatically")
+                    && n.contains("change that on its project page")
+            })
+    })
+    .await;
     let t = o.task(&one_off.id).await.unwrap().unwrap();
     tasks::stop(o, &t, false).await.unwrap();
     wait_for(&format!("{} stops", one_off.id), || async {
@@ -7791,14 +7899,22 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         .await
         .unwrap();
     assert!(habit.active && habit.kind == "decide");
-    // Its card is in the Rules topic, where everything standing lives, with its buttons.
+    // It lives on the web (/habits), where it is paused from; Telegram gets no card for it.
+    assert_eq!(habit.tg_msg, None);
     assert!(
-        chat.ops.lock().unwrap().iter().any(|op| matches!(
-            op,
-            Op::Send { html, keyboard, .. }
-                if html.contains(&format!("Habit H-{}", habit.id)) && !keyboard.is_empty()
-        )),
-        "the habit has a card to pause it from"
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, html, _)| html.contains(&format!("Habit H-{}", habit.id))),
+        "no habit card is posted"
+    );
+    assert!(
+        api_get(o, "/api/habits").await["habits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == habit.id),
+        "the habit is on its page"
     );
 
     // 4. The fourth of that job is approved by the habit: the owner is not asked, the task runs
@@ -7836,10 +7952,15 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     })
     .await;
     assert_eq!(actor, format!("owner (via habit {})", habit.id));
-    // The task's topic says so, with the way back. Waited for too: the post can land a moment
-    // after the audit row.
+    // The project's "needs you" says so, silently, with the way back, and the task's page notes
+    // it. Waited for too: the post can land a moment after the audit row.
+    let needs_you: Option<i64> =
+        sqlx::query_scalar("select needs_you_topic from projects where slug = 'demo'")
+            .fetch_one(db)
+            .await
+            .unwrap();
     wait_for(
-        "the habit's note in the topic, with the way back",
+        "the habit's card in needs you, with the way back",
         || async {
             chat.ops
                 .lock()
@@ -7848,14 +7969,24 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
                 .any(|op| {
                     matches!(
                         op,
-                        Op::Send { html, keyboard, .. }
-                            if html.contains("Plan approved by your habit") && !keyboard.is_empty()
+                        Op::Send { html, keyboard, topic, notify, .. }
+                            if html.contains("Plan approved by your habit")
+                                && !keyboard.is_empty()
+                                && *topic == needs_you
+                                && *notify == Notify::Silent
                     )
                 })
                 .then_some(())
         },
     )
     .await;
+    assert!(
+        task_notes(db, &fourth.id, "note")
+            .await
+            .iter()
+            .any(|n| n.starts_with(&format!("✅ Plan approved by your habit H-{}", habit.id))),
+        "and on the task's page"
+    );
 
     // 5. A plan that says the owner is wanted still waits for them — the stopper beats the habit.
     let unclear = review(5, "Review it. The acceptance criteria are unclear.").await;
@@ -8286,11 +8417,11 @@ async fn disk_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         "held on a full disk: {held:?}"
     );
     assert!(
-        chat.sent()
+        task_notes(db, &held.id, "note")
+            .await
             .iter()
-            .any(|(_, topic, html, _)| *topic == held.topic_id
-                && html.contains("almost out of disk space")),
-        "the task's topic says it is the disk"
+            .any(|n| n.contains("almost out of disk space")),
+        "the task's page says it is the disk"
     );
 
     // 5. What the owner and the brain see of it.
@@ -8398,7 +8529,7 @@ fn temp_clones(root: &std::path::Path, slug: &str) -> Vec<String> {
 /// starts, or handed back when it never does (stopped, or the clone failed); a stop stops git and
 /// leaves nothing behind; two runs share one clone; a node that has the project beats one that
 /// would clone it; and a clone that failed takes no more work there until the owner retries.
-async fn clone_waits_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+async fn clone_waits_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     let base = std::env::temp_dir().join(format!("fleet-e2e-wait-{}", crate::web::random_token()));
     let (bare, root) = (bare_repo(&base), base.join("clones"));
     let good = bare.display().to_string();
@@ -8514,14 +8645,10 @@ async fn clone_waits_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeC
             {
                 Some(t) => t,
                 None => panic!(
-                    "{} was not placed: {:?}; said: {:?}",
+                    "{} was not placed: {:?}; noted: {:?}",
                     t.id,
                     o.task(&t.id).await.unwrap(),
-                    chat.sent()
-                        .iter()
-                        .filter(|(_, topic, _, _)| *topic == t.topic_id)
-                        .map(|(_, _, html, _)| html.clone())
-                        .collect::<Vec<_>>()
+                    task_notes(db, &t.id, "note").await
                 ),
             }
         }
@@ -8673,7 +8800,7 @@ async fn clone_waits_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeC
 
     // 3. A clone that fails ends the run waiting for it with the reason, and the message it was
     //    sent comes back. The failed assignment takes no more work (the message waits, and the
-    //    topic says why) until the owner presses Retry.
+    //    task's page says why) until the owner presses Retry.
     set_url("doomed", hang("doomed")).await;
     let e = new_task("doomed", "DO-1", "Opener", "Wait for the clone.").await;
     wait_state("doomed", Some("cloning")).await;
@@ -8709,12 +8836,11 @@ async fn clone_waits_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeC
     )
     .await;
     assert!(
-        chat.sent()
+        task_notes(db, &waiting.id, "note")
+            .await
             .iter()
-            .any(|(_, topic, html, _)| *topic == waiting.topic_id
-                && html.contains("cloning it failed on <b>e2e-node-3</b>")
-                && html.contains("Retry")),
-        "the topic says the clone failed and how to retry"
+            .any(|n| n.contains("cloning it failed on e2e-node-3") && n.contains("Retry")),
+        "the task's page says the clone failed and how to retry"
     );
     let page = api_get(o, &format!("/api/nodes/{node}")).await;
     let doomed = page["assignments"]
@@ -8808,7 +8934,7 @@ async fn clone_waits_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeC
 /// a node, and the first task for it there clones it (with the machine's own git login), maps it
 /// and starts in the clone. A project nobody assigned is never placed on a node that lacks it,
 /// a clone that fails fails the run with what to do, and the brain cannot assign anything.
-async fn node_projects_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+async fn node_projects_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     use crate::admin::{self, Actor};
 
     // 1. A real repository to clone: a bare one with one commit, in a temp dir. Never the
@@ -8953,12 +9079,12 @@ async fn node_projects_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
         "not placed: {unplaced:?}"
     );
     assert!(
-        chat.sent()
+        task_notes(db, &unplaced.id, "note")
+            .await
             .iter()
-            .any(|(_, topic, html, _)| *topic == unplaced.topic_id
-                && html.contains("Waiting for a node with project <b>not-mine</b>")
-                && html.contains("assign it to a node")),
-        "the topic says how to get it a node"
+            .any(|n| n.contains("Waiting for a node with project not-mine")
+                && n.contains("assign it to a node")),
+        "the task's page says how to get it a node"
     );
 
     // 5. The assigned one is placed on the node, which clones it into the root, maps it, says
@@ -9207,26 +9333,35 @@ async fn retro_flow(
         .unwrap()
     })
     .await;
-    // The cards are in the Retro topic, each with its two buttons.
-    assert!(
-        chat.ops
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|op| matches!(op, Op::CreateTopic(n, _) if n == crate::topics::RETRO)),
-        "the Retro topic exists"
-    );
+    // The cards are in the fleet's own project's "needs you", each with its two buttons; the
+    // verdict is on the Retro page, not posted.
+    let fleet_needs_you: Option<i64> =
+        sqlx::query_scalar("select needs_you_topic from projects where slug = $1")
+            .bind(&o.cfg.brain_project)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(fleet_needs_you.is_some(), "the cards made it");
     for p in &proposals {
         assert!(
             chat.ops.lock().unwrap().iter().any(|op| matches!(
                 op,
-                Op::Send { html, keyboard, .. }
-                    if html.contains(&format!("P-{}", p.0)) && keyboard.len() == 1
+                Op::Send { html, keyboard, topic, .. }
+                    if html.contains(&format!("P-{}", p.0))
+                        && keyboard.len() == 1
+                        && *topic == fleet_needs_you
             )),
             "P-{} has a card with buttons",
             p.0
         );
     }
+    assert!(
+        !chat
+            .sent()
+            .iter()
+            .any(|(_, _, html, _)| html.contains("<b>Retrospective")),
+        "the verdict is not posted"
+    );
     // Nothing it was refused happened: it tried to create a task, answer the owner, ask them a
     // question, propose an administrative change and message another task, and it reads and
     // proposes only. Nothing it proposed is a task yet either.
@@ -10188,8 +10323,6 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     );
 }
 
-/// Housekeeping tidies the forum: a finished task's topic goes once it has been quiet, and
-/// nothing else's does. A topic deleted this way comes back if the task is picked up again.
 /// A project whose only agent is busy grows another instead of queueing, up to the configured
 /// cap, and the bot the new agent has no pool entry for is asked of the owner — not typed by
 /// them. `Config::test()` allows three agents per project.
@@ -10270,14 +10403,13 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         first.running && first.run_id.is_some(),
         "the grown agent's task really started: {first:?}"
     );
-    // The topic says who took it, because its intro named Alice.
+    // The task's page says who took it, because it was given to Alice.
     assert!(
-        chat.sent()
+        task_notes(db, &first.id, "note")
+            .await
             .iter()
-            .any(|(_, topic, html, _)| *topic == first.topic_id
-                && html.contains("Alice 2")
-                && html.contains("Alice is busy")),
-        "the topic is told the task changed hands"
+            .any(|n| n.contains("Alice 2 is taking this") && n.contains("Alice is busy")),
+        "the task's page is told the task changed hands"
     );
     // The pool's one bot is Alice's, so the second agent has none and the owner is asked for
     // one. Nothing was typed or pasted: the ask is a button.
@@ -10381,9 +10513,10 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         "the other roles this test made along the way are still there"
     );
     assert!(
-        chat.sent()
+        task_notes(db, &third.id, "note")
+            .await
             .iter()
-            .any(|(_, topic, html, _)| *topic == third.topic_id && html.contains("is busy with")),
+            .any(|n| n.contains("is busy with")),
         "a queued task says which agent it waits for"
     );
 
@@ -11399,13 +11532,171 @@ async fn planner_flow(
     .await;
 }
 
+/// Housekeeping tidies the forum of the topics tasks had before they lost them: a finished task's
+/// topic goes once it has been quiet, nothing else's does, and a task picked up again gets none
+/// back. Until it is gone, what the owner writes in such a topic still reaches its task; in a
+/// project's "needs you" it reaches the orchestrator, and in any other topic too, told so.
+/// The one-time move to Telegram without tasks' topics (`switchover`): what is open in a topic
+/// that goes away is posted again where it now belongs, every old topic is deleted (never the
+/// Inbox or a "needs you"), each one forgotten only once Telegram confirms, the owner is told
+/// once, and it does not run again. Without the right to delete, it says so once and waits.
+async fn switchover_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    let agent: String = sqlx::query_scalar("select id from agents where name = 'Alice'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    // The old world, built by hand: a finished task's topic, the project's "fyi" with a request
+    // still open on it (and a copy of it in the task's topic), a Slack mirror topic and the
+    // retired Roadmap topic.
+    let task_topic = o.chat.create_topic("demo-SW-1 · Old").await.unwrap();
+    sqlx::query(
+        "insert into tasks (id, project, title, brief, agent_id, status, topic_id)
+         values ('demo-SW-1', 'demo', 'Old', 'nothing to do', $1, 'done', $2)",
+    )
+    .bind(&agent)
+    .bind(task_topic)
+    .execute(db)
+    .await
+    .unwrap();
+    let fyi = o.chat.create_topic("demo · fyi").await.unwrap();
+    sqlx::query("update projects set fyi_topic = $1 where slug = 'demo'")
+        .bind(fyi)
+        .execute(db)
+        .await
+        .unwrap();
+    let mirror = o.chat.create_topic("demo-slack-#old").await.unwrap();
+    sqlx::query(
+        "insert into feed_channels (source, channel_id, name, project, topic_id)
+         values ('slack', 'CSWITCH1', 'old', 'demo', $1)",
+    )
+    .bind(mirror)
+    .execute(db)
+    .await
+    .unwrap();
+    let roadmap = o.chat.create_topic("🗺 Roadmap").await.unwrap();
+    o.kv_set("roadmap_topic", json!(roadmap)).await.unwrap();
+    let old_card = o
+        .chat
+        .send(
+            From::Orchestrator,
+            Some(fyi),
+            "old card",
+            vec![],
+            None,
+            Notify::Silent,
+        )
+        .await
+        .unwrap();
+    let fyi_item: i64 = sqlx::query_scalar(
+        "insert into human_items (project, task_id, kind, blocking, payload, tg_msg, tg_msgs)
+         values ('demo', 'demo-SW-1', 'ask', false, '{\"question\": \"Paint the shed too?\"}', $1, '{1}')
+         returning id",
+    )
+    .bind(old_card)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let inbox = crate::topics::inbox(o).await.unwrap();
+    let needs_you = tasks::needs_you(o, "demo").await.unwrap();
+    // It ran when the fleet started, found nothing to do and finished silently: begin again.
+    sqlx::query("delete from kv where key = 'telegram_v2_switchover'")
+        .execute(db)
+        .await
+        .unwrap();
+
+    // Without the right to delete: said once, then it waits rather than asking every tick.
+    *chat.may_delete_topics.lock().unwrap() = false;
+    let asked = |chat: &FakeChat| {
+        chat.sent()
+            .iter()
+            .filter(|(_, t, h, _)| t.is_none() && h.contains("cannot delete the old topics"))
+            .count()
+    };
+    crate::switchover::run(o).await.unwrap();
+    crate::switchover::run(o).await.unwrap();
+    assert_eq!(asked(chat), 1, "the owner is asked for the right once");
+    let still: Option<i64> =
+        sqlx::query_scalar("select topic_id from tasks where id = 'demo-SW-1'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(
+        still,
+        Some(task_topic),
+        "nothing forgotten that still exists"
+    );
+    // The request was moved already: once, before any topic goes.
+    let r: crate::model::HumanItemRow = sqlx::query_as("select * from human_items where id = $1")
+        .bind(fyi_item)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(
+        r.tg_msg.is_some() && r.tg_msg != Some(old_card),
+        "posted again"
+    );
+    assert!(
+        r.tg_msgs.is_empty(),
+        "its copy in the task's topic is forgotten"
+    );
+    assert!(chat.ops.lock().unwrap().iter().any(|op| matches!(
+        op,
+        Op::Send { id, topic, html, .. }
+            if Some(*id) == r.tg_msg && *topic == Some(needs_you) && html.contains("Paint the shed too?")
+    )));
+
+    // The right granted (and the day it waited over): everything old goes.
+    *chat.may_delete_topics.lock().unwrap() = true;
+    let mut state = o.kv_get("telegram_v2_switchover").await.unwrap().unwrap();
+    state["blocked_until"] = json!(null);
+    o.kv_set("telegram_v2_switchover", state).await.unwrap();
+    let ops_before = chat.ops.lock().unwrap().len();
+    crate::switchover::run(o).await.unwrap();
+    let deleted: Vec<i64> = chat.ops.lock().unwrap()[ops_before..]
+        .iter()
+        .filter_map(|op| match op {
+            Op::Delete(t) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    for t in [task_topic, fyi, mirror, roadmap] {
+        assert!(deleted.contains(&t), "{t} deleted: {deleted:?}");
+    }
+    assert!(
+        !deleted.contains(&inbox) && !deleted.contains(&needs_you),
+        "the Inbox and the projects' needs you stay"
+    );
+    let (task_t, fyi_t, mirror_t): (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "select (select topic_id from tasks where id = 'demo-SW-1'),
+                (select fyi_topic from projects where slug = 'demo'),
+                (select topic_id from feed_channels where channel_id = 'CSWITCH1')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!((task_t, fyi_t, mirror_t), (None, None, None));
+    assert!(o.kv_get("roadmap_topic").await.unwrap().is_none());
+    let told = |chat: &FakeChat| {
+        chat.sent()
+            .iter()
+            .filter(|(_, t, h, _)| t.is_none() && h.contains("Telegram is tidier now"))
+            .count()
+    };
+    assert_eq!(told(chat), 1, "the owner is told once, in General");
+    // Done: it never runs again.
+    let ops_before = chat.ops.lock().unwrap().len();
+    crate::switchover::run(o).await.unwrap();
+    assert_eq!(chat.ops.lock().unwrap().len(), ops_before);
+    assert_eq!(told(chat), 1);
+}
 async fn topic_cleanup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     let agent: String = sqlx::query_scalar("select id from agents where name = 'Alice'")
         .fetch_one(db)
         .await
         .unwrap();
-    // A finished task that has been quiet for two hours, built by hand so this flow does not
-    // depend on an agent being free at the end of the test.
+    // A finished task from before, with its topic, quiet for two hours. Built by hand: a task
+    // is no longer given a topic, and this flow must not depend on an agent being free at the
+    // end of the test.
     let quiet = |id: &'static str, title: &'static str| {
         let agent = agent.clone();
         async move {
@@ -11455,8 +11746,8 @@ async fn topic_cleanup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
         .unwrap();
     assert_eq!(gone, None, "the task no longer points at a topic");
 
-    // Picked up again, it gets a topic named as before instead of talking in General. The
-    // delivery itself may well queue (its agent is busy by now); the topic is what matters.
+    // Picked up again, it gets no topic back: it is followed on its page. The delivery itself
+    // may well queue (its agent is busy by now); the topic is what matters.
     let task = o.task("demo-ZZ-1").await.unwrap().unwrap();
     let _ = tasks::deliver(o, &task, "[Message from the human] one more coat".into()).await;
     let again: Option<i64> =
@@ -11464,10 +11755,7 @@ async fn topic_cleanup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
             .fetch_one(db)
             .await
             .unwrap();
-    assert!(
-        again.is_some() && again != Some(first),
-        "a new topic: {again:?}"
-    );
+    assert_eq!(again, None, "no new topic");
     assert_eq!(
         chat.ops
             .lock()
@@ -11475,8 +11763,51 @@ async fn topic_cleanup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
             .iter()
             .filter(|op| matches!(op, Op::CreateTopic(n, _) if n == "demo-ZZ-1 · Tidy me"))
             .count(),
-        2,
-        "the new topic is named like the one it replaces"
+        1,
+        "only the topic it had from before"
+    );
+    // The owner writing in that deleted topic (or any other the fleet no longer uses) reaches
+    // the orchestrator, told where it was written.
+    let in_topic = |message_id: i64, topic: Option<i64>, text: &'static str| {
+        let msg: fleet_telegram::Message = serde_json::from_value(json!({
+            "message_id": message_id,
+            "date": 1_700_000_000,
+            "chat": { "id": -100, "type": "supergroup", "is_forum": true },
+            "from": { "id": 42, "is_bot": false, "first_name": "Owner" },
+            "message_thread_id": topic,
+            "is_topic_message": true,
+            "text": text,
+        }))
+        .unwrap();
+        async move { crate::tg::owner_message(o, &msg).await }
+    };
+    in_topic(9700, Some(first), "anyone here?").await.unwrap();
+    let told = "[Message from the owner, in a Telegram topic the fleet no longer uses; answer in \
+                General] anyone here?";
+    wait_for(
+        "the brain hears what was written in an old topic",
+        || async { (brain_heard(db, told).await == 1).then_some(()) },
+    )
+    .await;
+    // In a project's "needs you", the owner talks to the orchestrator about that project, never
+    // to an agent, with what is open there named.
+    let needs_you = tasks::needs_you(o, "demo").await.unwrap();
+    in_topic(9701, Some(needs_you), "what is still open here?")
+        .await
+        .unwrap();
+    let heard = wait_for("the brain hears what was written in needs you", || async {
+        events(db, "brain").await.into_iter().find_map(|e| {
+            e["message"]["content"][0]["text"]
+                .as_str()
+                .filter(|t| t.starts_with("got: [Message from the owner in demo · needs you"))
+                .map(str::to_owned)
+        })
+    })
+    .await;
+    assert!(
+        heard.contains("] what is still open here?")
+            && heard.contains("fleet agent reply --project demo"),
+        "{heard}"
     );
 
     // A bot without the right asks the owner to grant it, once, and stops trying for a day
@@ -11503,6 +11834,34 @@ async fn topic_cleanup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
     );
     tasks::prune_topics(o).await.unwrap();
     assert_eq!(deletes(chat).len(), 2, "and it does not ask again today");
+
+    // Until that topic is gone, what the owner writes in it still reaches its task (to a run,
+    // or kept for one), as it did when tasks had topics.
+    in_topic(9702, Some(second), "and this one?").await.unwrap();
+    wait_for("the message in the old topic reaches its task", || async {
+        sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from task_events where task_id = 'demo-ZZ-2' and kind = 'in'
+                             and data like '%[Message from the human] and this one?%')
+                 or exists(select 1 from messages where task_id = 'demo-ZZ-2'
+                             and text like '%[Message from the human] and this one?%')",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+        .then_some(())
+    })
+    .await;
+    // Stopped, running or still queued: a message kept for it would otherwise take the next
+    // free agent of its project, which a later flow counts on having to itself.
+    let zz2 = o.task("demo-ZZ-2").await.unwrap().unwrap();
+    tasks::stop(o, &zz2, false).await.unwrap();
+    wait_for("demo-ZZ-2 stops", || async {
+        o.task("demo-ZZ-2")
+            .await
+            .unwrap()
+            .filter(|t| !t.running && t.status == "stopped")
+    })
+    .await;
 }
 
 /// A file download through the real router, as the owner's browser makes it: status, the
@@ -12378,21 +12737,32 @@ async fn attachments_search_archive_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPoo
     );
 }
 
-/// The card and the pointer of an item, once both are out and recorded.
-async fn copies(db: &sqlx::PgPool, id: i64) -> (i64, i64) {
-    wait_for("the item announced, its pointer recorded", || async {
+/// The card of an item, once it is out and recorded. It is the only copy: a task has no topic of
+/// its own to carry a pointer to it.
+async fn card_of(db: &sqlx::PgPool, id: i64) -> i64 {
+    let (card, copies) = wait_for("the item announced, its card recorded", || async {
         let (msg, copies): (Option<i64>, Vec<i64>) =
             sqlx::query_as("select tg_msg, tg_msgs from human_items where id = $1")
                 .bind(id)
                 .fetch_one(db)
                 .await
                 .unwrap();
-        match (msg, copies.as_slice()) {
-            (Some(card), [pointer]) => Some((card, *pointer)),
-            _ => None,
-        }
+        msg.map(|card| (card, copies))
     })
-    .await
+    .await;
+    assert!(copies.is_empty(), "no other copy of Q-{id}: {copies:?}");
+    card
+}
+
+/// What a task's page keeps in place of what used to be posted in its topic: its `note` lines
+/// (the orchestrator's words) or `post` lines (its agent's), oldest first.
+async fn task_notes(db: &sqlx::PgPool, task: &str, kind: &str) -> Vec<String> {
+    sqlx::query_scalar("select data from task_events where task_id = $1 and kind = $2 order by id")
+        .bind(task)
+        .bind(kind)
+        .fetch_all(db)
+        .await
+        .unwrap()
 }
 
 fn node_status(data_dir: &std::path::Path) -> Option<fleet_node::config::status::Status> {
@@ -12430,8 +12800,9 @@ async fn kit_state(
 /// What runs cost, Claude's usage limit, and a run gone silent. The fake reports two turns' cost
 /// (counted up, as Claude does) and then the usage limit cutting the next turn off: the run
 /// keeps the cost, the node is held until the reset with one notice to the owner, and the task is
-/// woken after the reset to carry on. Then the same session is made to look stuck mid-turn: the
-/// owner is warned once, and the run is stopped once the silence is long enough.
+/// woken after the reset to carry on. Then the same session is made to look stuck mid-turn: its
+/// page says so once and the brain is told, and the run is stopped once the silence is long
+/// enough.
 async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     let task = tasks::create_task(
         o,
@@ -12623,6 +12994,25 @@ async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         (task_heard(db, &id, &heard).await > 0).then_some(())
     })
     .await;
+    // A silence is said on the task's page (its `silent` lines), and the brain is told, to decide
+    // whether the owner should hear of it.
+    let key = o.task(&id).await.unwrap().unwrap().key();
+    let silences = |what: &'static str| {
+        let id = id.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from task_events where task_id = $1 and kind = 'silent'
+                   and data like '%' || $2 || '%'",
+            )
+            .bind(&id)
+            .bind(what)
+            .fetch_one(db)
+            .await
+            .unwrap()
+        }
+    };
+    let warned = format!("[Task {key} may be stuck] No output from its agent for 45 min");
+    let stopped = format!("[Task {key} stopped] No output from its agent");
     // Between turns: the session is idle, not stuck.
     wait_for("the woken turn ends", || async {
         let last: Option<String> = sqlx::query_scalar(
@@ -12638,7 +13028,7 @@ async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     .await;
     crate::stuck::check(o).await.unwrap();
     assert_eq!(
-        told("no output from its agent"),
+        silences("may be stuck").await,
         0,
         "an idle session is not stuck"
     );
@@ -12701,7 +13091,7 @@ async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     node_of(false).await;
     crate::stuck::check(o).await.unwrap();
     assert_eq!(
-        told("no output from its agent"),
+        silences("may be stuck").await,
         0,
         "an away node is not judged"
     );
@@ -12709,10 +13099,14 @@ async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     crate::stuck::check(o).await.unwrap();
     crate::stuck::check(o).await.unwrap();
     assert_eq!(
-        told("no output from its agent for 45 min"),
+        silences("No output for 45 min").await,
         1,
         "told once per silence"
     );
+    wait_for("the brain hears it may be stuck", || async {
+        (brain_heard(db, &warned).await > 0).then_some(())
+    })
+    .await;
     assert!(
         o.task(&id).await.unwrap().unwrap().running,
         "warned, not stopped"
@@ -12720,16 +13114,24 @@ async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     // Three hours: stopped, as the owner's Stop would.
     back(180).await;
     crate::stuck::check(o).await.unwrap();
-    assert_eq!(told("stopped: no output from its agent"), 1);
+    assert_eq!(silences("Stopped after 180 min").await, 1);
     assert_eq!(o.task(&id).await.unwrap().unwrap().status, "stopped");
     // Until its node confirms the exit the run still counts as running; it is not stopped again
     // (a PC asleep overnight would otherwise ring every five minutes).
     crate::stuck::check(o).await.unwrap();
-    assert_eq!(told("stopped: no output from its agent"), 1, "stopped once");
+    assert_eq!(silences("Stopped after").await, 1, "stopped once");
     wait_for("the silent run ends", || async {
         o.task(&id).await.unwrap().filter(|t| !t.running)
     })
     .await;
+    wait_for("the brain hears it was stopped", || async {
+        (brain_heard(db, &stopped).await > 0).then_some(())
+    })
+    .await;
+    // Each said once, and none of it in Telegram: the brain decides what the owner hears.
+    assert_eq!(brain_heard(db, &warned).await, 1);
+    assert_eq!(brain_heard(db, &stopped).await, 1);
+    assert_eq!(told("No output from its agent"), 0);
 }
 
 /// The kit: imported from a node with its MCP secret moved into the vault, installed on the
@@ -14461,6 +14863,10 @@ async fn lifecycle() {
     .await
     .unwrap();
     assert_eq!(task.id, "demo-BS-1");
+    assert_eq!(
+        task.topic_id, None,
+        "a task has no Telegram topic: it lives on the web"
+    );
 
     // 1. AskUserQuestion during planning, answered from the web page.
     let q = wait_for("question item", || open_item(&db, &task.id, "question")).await;
@@ -14489,61 +14895,57 @@ async fn lifecycle() {
             .unwrap()
             .contains("Paint it")
     );
-    // The plan shows twice, both with its buttons: the card in "needs you" (it sounds) and the
-    // pointer in the task topic (silent).
-    // The item exists before it is announced; wait until both messages are out and recorded.
-    let (card, pointer) = copies(&db, plan.id).await;
-    let sent = |id: i64| {
-        chat.ops
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|op| match op {
-                Op::Send {
-                    id: i,
-                    keyboard,
-                    notify,
-                    ..
-                } if *i == id => Some((keyboard.len(), *notify)),
-                _ => None,
-            })
-            .unwrap()
-    };
-    assert!(
-        sent(card).0 > 0 && sent(pointer).0 > 0,
-        "both carry buttons"
-    );
-    assert_eq!(sent(card).1, Notify::Sound);
-    assert_eq!(sent(pointer).1, Notify::Silent);
-    // A plain message in the task topic while the plan waits: it reaches the session (which
-    // answers it after the plan), gets its 👀, but no "typing…": the agent waits on the owner.
-    let topic = o.task(&task.id).await.unwrap().unwrap().topic_id.unwrap();
-    let meanwhile: fleet_telegram::Message = serde_json::from_value(json!({
-        "message_id": 9050,
-        "date": 1_700_000_000,
-        "chat": { "id": -100, "type": "supergroup", "is_forum": true },
-        "from": { "id": 42, "is_bot": false, "first_name": "Owner" },
-        "message_thread_id": topic,
-        "is_topic_message": true,
-        "text": "take your time",
-    }))
-    .unwrap();
-    crate::tg::owner_message(&o, &meanwhile).await.unwrap();
+    // The plan shows once, with its buttons, as a card in the project's "needs you", and it
+    // sounds: the task has no topic of its own for a second copy.
+    // The item exists before it is announced; wait until the card is out and recorded.
+    let card = card_of(&db, plan.id).await;
+    let needs_you: Option<i64> =
+        sqlx::query_scalar("select needs_you_topic from projects where slug = 'demo'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let (keys, notify, topic) = chat
+        .ops
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|op| match op {
+            Op::Send {
+                id,
+                keyboard,
+                notify,
+                topic,
+                ..
+            } if *id == card => Some((keyboard.len(), *notify, *topic)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(keys > 0, "the card carries its buttons");
+    assert_eq!(notify, Notify::Sound);
+    assert_eq!(topic, needs_you, "the card is in demo · needs you");
+    // The owner writes from the task's page while the plan waits: it reaches the session (which
+    // answers it after the plan), but no "typing…" shows: the agent waits on the owner.
+    tasks::owner_send(&o, &task.id, "take your time")
+        .await
+        .unwrap();
     assert!(
         !o.working.is_showing(&task.id),
         "no typing while the plan waits on the owner"
     );
-    wait_for("👀 on the message", || async {
-        chat.ops
-            .lock()
-            .unwrap()
-            .contains(&Op::React(9050, "👀".into()))
-            .then_some(())
+    wait_for("the message reaches the session", || async {
+        sqlx::query_scalar::<_, i64>(
+            "select id from task_events where task_id = $1 and kind = 'in'
+               and data like '%take your time%'",
+        )
+        .bind(&task.id)
+        .fetch_optional(&db)
+        .await
+        .unwrap()
     })
     .await;
     owner_answer(&o, plan.id, Answer::Approve).await.unwrap();
-    // Answered once (here as if on the card), every copy shows it, without buttons.
-    wait_retired(&chat, &[card, pointer], "answered").await;
+    // Answered once (here as if on the web), the card shows it, without buttons.
+    wait_retired(&chat, &[card], "answered").await;
 
     // 3. Milestones and a non-blocking-for-the-process question, answered by button.
     // The third of the three asks by its own words, not "the newest blocking one": the agent
@@ -14660,9 +15062,9 @@ async fn lifecycle() {
     assert!(task.session_id.as_deref().unwrap().starts_with("sess-"));
     let ops = chat.ops.lock().unwrap().clone();
     assert!(
-        ops.iter()
+        !ops.iter()
             .any(|op| matches!(op, Op::CreateTopic(n, _) if n.starts_with("demo-BS-1"))),
-        "task topic"
+        "a task gets no topic"
     );
     assert!(
         ops.iter()
@@ -14674,49 +15076,49 @@ async fn lifecycle() {
             .any(|op| matches!(op, Op::BotProfile(_, n) if n == "Alice · implementor")),
         "bot renamed"
     );
-    // One step done, one skipped by the agent (with its reason, escaped), one left open and so
-    // shown skipped once the task completed: a finished task never shows ☐.
-    let final_checklist = ops
-        .iter()
-        .rev()
-        .find_map(|op| match op {
-            Op::Edit { html, .. } if html.contains("Milestones") => Some(html.clone()),
-            _ => None,
-        })
-        .expect("checklist edited");
+    // One step done, one skipped by the agent (with its reason), one left open and so skipped
+    // once the task completed: a finished task never shows an open step. The checklist is the
+    // task page's, never a Telegram message.
+    let steps: Vec<(String, bool, bool, Option<String>)> = sqlx::query_as(
+        "select title, done, skipped, skip_reason from milestones where task_id = $1 order by idx",
+    )
+    .bind(&task.id)
+    .fetch_all(&db)
+    .await
+    .unwrap();
     assert_eq!(
-        final_checklist,
-        "<b>Milestones</b> · 1/3 · 2 skipped\n☑ Paint\n➖ <s>Prime</s> <i>(already &lt;primed&gt;)</i>\n➖ <s>Ship</s>\n"
+        steps,
+        vec![
+            ("Paint".into(), true, false, None),
+            ("Prime".into(), false, true, Some("already <primed>".into())),
+            ("Ship".into(), false, true, None),
+        ]
     );
-    // Sound only where the owner is needed or a task ended.
-    for (needle, expected) in [
-        ("<b>Milestones</b>", Notify::Silent),
-        // The intro leads with the fleet's own key, which is what the owner says back.
-        ("🆕 <b>F-", Notify::Silent),
-        ("📋 Plan ready", Notify::Silent),
-        ("❓ <b>Q-", Notify::Sound),
-        ("✅ <b>Done.</b>", Notify::Sound),
-        ("Pushed with token", Notify::Silent),
+    assert!(
+        !ops.iter().any(|op| matches!(op,
+            Op::Send { html, .. } | Op::Edit { html, .. } if html.contains("Milestones"))),
+        "no checklist in Telegram"
+    );
+    // Sound only where the owner is needed; what the task says about itself is on its page.
+    assert_eq!(chat.notify_of("❓ <b>Q-"), Some(Notify::Sound));
+    for needle in [
+        "🆕",
+        "📋 Plan ready",
+        "Painted and shipped",
+        "Pushed with token",
     ] {
-        assert_eq!(chat.notify_of(needle), Some(expected), "{needle}");
+        assert_eq!(chat.notify_of(needle), None, "{needle} is not posted");
     }
-    // The key is what the intro leads with, but the long id is still there to copy: an owner
-    // reading the topic should not have to go to the web to find out which task this is.
     assert!(
-        chat.sent()
+        !ops.iter().any(|op| matches!(op, Op::Close(_))),
+        "no topic to close"
+    );
+    let done_notes = task_notes(&db, &task.id, "note").await;
+    assert!(
+        done_notes
             .iter()
-            .any(|(_, _, html, _)| html.starts_with("🆕 <b>F-") && html.contains("demo-BS-1")),
-        "the task's opening message carries both its key and its id"
-    );
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, Op::Close(t) if Some(*t) == task.topic_id)),
-        "topic closed"
-    );
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, Op::Send { html, .. } if html.contains("Painted and shipped"))),
-        "summary"
+            .any(|n| n.starts_with("✅ Done.\n") && n.contains("Painted and shipped")),
+        "the summary is noted on the task's page: {done_notes:?}"
     );
     // The project remembers what was done, without the agent asking: one memory in its shared
     // bank, with the title and the redacted summary.
@@ -14842,34 +15244,27 @@ async fn lifecycle() {
     assert_eq!(task.session_id, follow_session, "same Claude session");
     assert_ne!(task.run_id, first_run, "new run");
     assert!(task.running);
+    assert_eq!(task.topic_id, None, "a follow-up gives the task no topic");
     assert!(
-        chat.ops
+        !chat
+            .ops
             .lock()
             .unwrap()
             .iter()
-            .any(|op| matches!(op, Op::Reopen(t) if Some(*t) == task.topic_id)),
-        "topic reopened"
+            .any(|op| matches!(op, Op::Reopen(_))
+                || matches!(op, Op::CreateTopic(n, _) if n.starts_with("demo-BS-1"))),
+        "no topic is reopened or made for it"
     );
-    // The agent answered the owner in its own session and called nothing: text like that never
-    // leaves the session, so the orchestrator posts it in the topic. Otherwise the owner writes
-    // into a topic and watches nothing happen, while the answer sits in a transcript.
-    wait_for("the agent's answer reached the topic", || async {
-        chat.ops
-            .lock()
-            .unwrap()
+    // The agent answered the owner in its own session and called nothing: that answer is in its
+    // transcript, which the task's page shows, and the owner wrote there; nothing is posted.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !chat
+            .sent()
             .iter()
-            .any(|op| {
-                matches!(
-                    op,
-                    Op::Send { topic, html, notify, .. }
-                        if *topic == task.topic_id
-                            && html.contains("one more coat")
-                            && *notify == Notify::Sound
-                )
-            })
-            .then_some(())
-    })
-    .await;
+            .any(|(_, _, html, _)| html.contains("one more coat")),
+        "the agent's answer stays on the task's page"
+    );
 
     // 6. A late "exited" from the first run must not touch the new one.
     let node_key: fleet_net::EndpointId = node_id.parse().unwrap();
@@ -14955,7 +15350,7 @@ async fn lifecycle() {
     assert_eq!(plans, 1, "no duplicate plan item");
 
     // 7b. A permission prompt: "typing…" stops while the agent waits on the owner, and a typed
-    //     reply to its pointer in the task topic denies it, passing the owner's words on.
+    //     reply to its card in "needs you" denies it, passing the owner's words on.
     let permission_call = |call_id: &str| fleet_proto::ToolCall {
         call_id: call_id.into(),
         agent_id: task.agent_id.clone().unwrap(),
@@ -14973,18 +15368,17 @@ async fn lifecycle() {
         "no typing while the agent waits on the owner"
     );
     let perm = open_item(&db, &task.id, "permission").await.unwrap();
-    let (perm_card, perm_pointer) = copies(&db, perm.id).await;
-    let topic = o.task(&task.id).await.unwrap().unwrap().topic_id.unwrap();
+    let perm_card = card_of(&db, perm.id).await;
     let reply: fleet_telegram::Message = serde_json::from_value(json!({
         "message_id": 9100,
         "date": 1_700_000_000,
         "chat": { "id": -100, "type": "supergroup", "is_forum": true },
         "from": { "id": 42, "is_bot": false, "first_name": "Owner" },
-        "message_thread_id": topic,
+        "message_thread_id": needs_you,
         "is_topic_message": true,
         "text": "not the build dir",
         "reply_to_message": {
-            "message_id": perm_pointer,
+            "message_id": perm_card,
             "date": 1_700_000_000,
             "chat": { "id": -100, "type": "supergroup", "is_forum": true },
         },
@@ -15011,19 +15405,14 @@ async fn lifecycle() {
             .contains("not the build dir"),
         "the agent gets the owner's words: {decision}"
     );
-    wait_retired(
-        &chat,
-        &[perm_card, perm_pointer],
-        "denied: not the build dir",
-    )
-    .await;
-    // Another prompt, left open: when the run ends (step 9) it is cancelled on every copy.
+    wait_retired(&chat, &[perm_card], "denied: not the build dir").await;
+    // Another prompt, left open: when the run ends (step 9) it is cancelled on its card.
     let pending = crate::tools::handle(&o, node_key, permission_call("perm-left-open"))
         .await
         .unwrap();
     assert!(pending.is_none());
     let left = open_item(&db, &task.id, "permission").await.unwrap();
-    let (left_card, left_pointer) = copies(&db, left.id).await;
+    let left_card = card_of(&db, left.id).await;
 
     // 8. A tool call claiming the task from another node is refused.
     let foreign = crate::tools::handle(
@@ -15053,8 +15442,8 @@ async fn lifecycle() {
         leftovers.is_empty(),
         "secrets removed when the runs exit: {leftovers:?}"
     );
-    // The prompt left open in 7b is cancelled with the run, and no copy keeps its buttons.
-    wait_retired(&chat, &[left_card, left_pointer], "cancelled").await;
+    // The prompt left open in 7b is cancelled with the run, and its card keeps no buttons.
+    wait_retired(&chat, &[left_card], "cancelled").await;
     // The brain hears about the stop once, as a stop: the stale exit of step 6 told it nothing.
     wait_for("brain told the task stopped", || async {
         (brain_heard(&db, "[Task demo-BS-1 stopped").await > 0).then_some(())
@@ -15504,16 +15893,25 @@ async fn lifecycle() {
             .all(|(_, _, html, _)| !html.contains("t0k-jira-secret")),
         "no secret in Telegram"
     );
-    assert!(
-        chat.sent()
-            .iter()
-            .any(|(_, _, html, _)| html.contains("Painted and shipped with token [secret]"))
+    let (notes, posts) = (
+        task_notes(&db, &task.id, "note").await,
+        task_notes(&db, &task.id, "post").await,
     );
     assert!(
-        chat.sent()
+        notes
             .iter()
-            .any(|(_, _, html, _)| html.contains("Pushed with token [secret]")),
-        "a post is redacted"
+            .chain(&posts)
+            .all(|n| !n.contains("t0k-jira-secret")),
+        "nor on the task's page: {notes:?} {posts:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("Painted and shipped with token [secret]"))
+    );
+    assert!(
+        posts.iter().any(|p| p == "Pushed with token [secret]"),
+        "a post is kept on the task's page, redacted: {posts:?}"
     );
     assert_eq!(brain_heard(&db, "[Task brain").await, 0);
 
@@ -15666,12 +16064,13 @@ async fn lifecycle() {
     .unwrap();
     assert!(nothing.contains("nothing to revoke"), "{nothing}");
 
-    // 13. With node 1 gone no node has project demo: messages for its task are kept (the owner
-    //     is told once that it waits) and go out when a node with the project connects.
-    let waiting_notes = || {
-        chat.sent()
+    // 13. With node 1 gone no node has project demo: messages for its task are kept (its page
+    //     says once that it waits) and go out when a node with the project connects.
+    let waiting_notes = || async {
+        task_notes(&db, &task.id, "note")
+            .await
             .iter()
-            .filter(|(_, _, html, _)| html.contains("Waiting for a node with project <b>demo</b>"))
+            .filter(|n| n.contains("Waiting for a node with project demo"))
             .count()
     };
     for text in ["kept one", "kept two"] {
@@ -15687,7 +16086,7 @@ async fn lifecycle() {
         .await
         .unwrap();
     assert_eq!(kept, 2, "both messages kept");
-    assert_eq!(waiting_notes(), 1, "the owner is told once per wait");
+    assert_eq!(waiting_notes().await, 1, "the owner is told once per wait");
     // Node 3 is known (and set to run the fake claude) before it connects.
     let data_dir3 = std::env::temp_dir().join(format!("fleet-e2e-{}", crate::web::random_token()));
     let demo_dir3 = data_dir3.join("demo-repo");
@@ -15745,7 +16144,7 @@ async fn lifecycle() {
         .await
         .unwrap();
     assert_eq!(left, 0, "the run took the kept messages");
-    assert_eq!(waiting_notes(), 1);
+    assert_eq!(waiting_notes().await, 1);
     let demo_now = o.task(&task.id).await.unwrap().unwrap();
     tasks::stop(&o, &demo_now, false).await.unwrap();
     // The brain hears of this stop too (its second); let that land before stopping the brain,
@@ -15887,11 +16286,11 @@ async fn lifecycle() {
     // 18. Model and effort: a task's own, an agent's defaults, and the owner's allow-list.
     Box::pin(model_effort_flow(&o, &db, &chat)).await;
 
-    // 19. Workflows: `workflow_finish` keeps the topic open and posts a control card.
+    // 19. Workflows: `workflow_finish` sets one up, which the owner controls on the task's page.
     Box::pin(workflow_flow(&o, &db, &chat)).await;
 
-    // 20. Jira per project; waiting without a session; fleet chatter has its own topic; a Slack
-    //     channel can be mapped by name; and a todo can nudge an existing workflow.
+    // 20. Jira per project; waiting without a session; fleet chatter is kept, never posted; a
+    //     Slack channel can be mapped by name; and a todo can nudge an existing workflow.
     Box::pin(jira_flow(&o, &db)).await;
     Box::pin(deliverable_flow(&o, &db)).await;
     Box::pin(triage_flow(&o, &db, &chat)).await;
@@ -15967,9 +16366,11 @@ async fn lifecycle() {
     //      agents by role.
     Box::pin(planner_flow(&o, &db, &chat, &hindsight_calls, &demo_dir3)).await;
 
-    // 25. Housekeeping deletes a finished task's topic once it goes quiet, and nothing else's.
-    //     After the API flow: it leaves a task without a topic, which the API no longer reads.
+    // 25. Housekeeping deletes the topic a finished task had from before once it goes quiet, and
+    //     nothing else's; what the owner writes in a topic still finds its way. After the API
+    //     flow.
     Box::pin(topic_cleanup_flow(&o, &db, &chat)).await;
+    Box::pin(switchover_flow(&o, &db, &chat)).await;
 
     // 26. Free disk space: the real node reports it, and a node about to fill up warns the owner
     //     and holds new task runs until space is freed. Last: it adds a node and a project.
@@ -15978,8 +16379,8 @@ async fn lifecycle() {
     // 27. Projects assigned to a node are cloned there when a task first needs them; nothing
     //     unassigned is placed there, a clone that fails says what to do, and only the owner
     //     assigns.
-    Box::pin(node_projects_flow(&o, &db, &chat)).await;
-    Box::pin(clone_waits_flow(&o, &db, &chat)).await;
+    Box::pin(node_projects_flow(&o, &db)).await;
+    Box::pin(clone_waits_flow(&o, &db)).await;
 
     // 27b. Away: pings silent, new work held, todos still captured, and a catch-up on return.
     Box::pin(away_flow(&o, &db, &chat)).await;

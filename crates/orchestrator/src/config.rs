@@ -77,7 +77,7 @@ pub struct TriageConfig {
     /// How long a blocking item (a plan, a question, an agent's question) waits for triage to
     /// decide before the orchestrator shows it to the owner itself.
     pub deadline_minutes: i64,
-    /// The same for an item nobody waits on (a deliverable, a reply to approve).
+    /// The same for an item nobody waits on (an `ask --fyi`, a reply draft).
     pub deadline_fyi_minutes: i64,
     /// At most this many batches an hour.
     pub turns_per_hour: i64,

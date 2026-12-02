@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 
 use crate::{
-    chat::{Notify, clip, esc},
+    chat::{clip, esc},
     core::Orchestrator,
     model::TaskRow,
 };
@@ -802,33 +802,14 @@ pub async fn sweep_stale(o: &Orchestrator) -> Result<u64> {
     .rows_affected())
 }
 
-/// Says so in the task's topic, while the work is still going on there. A finished task's topic
-/// is closed (or gone), and the web page shows the attachment either way, so nothing is posted
-/// for one. Best effort: the attachment is there whatever Telegram does.
+/// Notes it on the task's page, among what was said there (the attachments list has it too).
 async fn announce(o: &Orchestrator, task: &TaskRow, a: &AttachmentRow) {
-    if task.topic_id.is_none() || task.status == crate::model::status::DONE {
-        return;
-    }
-    let title = esc(&clip(&a.title, 200));
-    let html = match (&a.url, &a.file_name) {
-        (Some(u), _) => format!("📎 <a href=\"{}\">{title}</a>", esc(u)),
-        (None, Some(f)) => {
-            let page = crate::web::magic_link(o, &format!("/tasks/{}", task.id))
-                .await
-                .ok();
-            let what = format!(
-                "📎 <b>{title}</b> — {} ({})",
-                esc(f),
-                human_size(a.size.unwrap_or(0))
-            );
-            match page {
-                Some(link) => format!("{what}\n<a href=\"{}\">On the task's page</a>", esc(&link)),
-                None => what,
-            }
-        }
-        _ => return,
-    };
-    o.post_task(task, &html, Notify::Silent).await;
+    o.note(
+        task,
+        "note",
+        &format!("📎 Attached A-{}: {}", a.id, esc(&clip(&a.title, 200))),
+    )
+    .await;
 }
 
 #[cfg(test)]

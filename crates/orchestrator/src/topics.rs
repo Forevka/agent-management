@@ -1,16 +1,12 @@
-//! The fleet's standing Telegram topics: created on first use and remembered in `kv`, so a
-//! fleet that never uses one never has it.
+//! The fleet's standing Telegram topics. There is one: the **Inbox**, for someone reaching the
+//! owner on a third-party platform (todos, digests and answers about those messages, reply
+//! drafts, the secretary's rules), created on first use and remembered in `kv`.
 //!
-//! What goes where is a product decision (see `docs/plan.md`): the **Inbox** is only for someone
-//! reaching the owner on a third-party platform (todos, digests and answers about those
-//! messages, reply drafts, and what was passed to the orchestrator about them);
-//! **agent-communication** is the fleet talking to itself (the brain's notes to the secretary,
-//! agents' messages to each other), which the owner can read but never has to;
-//! **Rules** is the log of the secretary's triage rules and the owner's habits, so everything
-//! standing is searchable in one place; **Retro** is the daily retrospective's: what the fleet
-//! concluded about its own day and what it proposes to do better; **Roadmap** is the sprint
-//! plan's: the cards that approve tickets and a line for each ticket the fleet starts.
-//! A task's own topic stays that agent's work, and General stays what needs the owner.
+//! The rest of Telegram is General (the owner and the orchestrator) and each project's "needs you"
+//! (`tasks::needs_you`), where the fleet asks the owner something. What used to have a topic of
+//! its own lives on the web: agents' messages to each other, habits, the retrospective's verdicts,
+//! what the roadmap started (see `docs/plan.md`). Those topics are deleted at the switch-over, by
+//! the keys in [`RETIRED`].
 
 use anyhow::Result;
 use serde_json::json;
@@ -18,16 +14,17 @@ use serde_json::json;
 use crate::core::Orchestrator;
 
 pub const INBOX: &str = "📋 Inbox";
-pub const AGENTS: &str = "🤖 agent-communication";
-pub const RULES: &str = "📜 Rules";
-pub const RETRO: &str = "📈 Retro";
-pub const ROADMAP: &str = "🗺 Roadmap";
 
 const INBOX_KEY: &str = "inbox_topic";
-const AGENTS_KEY: &str = "agents_topic";
-const RULES_KEY: &str = "rules_topic";
-const RETRO_KEY: &str = "retro_topic";
-const ROADMAP_KEY: &str = "roadmap_topic";
+
+/// The `kv` keys of the standing topics there no longer are (agent-communication, Rules, Retro,
+/// Roadmap): the switch-over deletes each topic and then its key.
+pub const RETIRED: [&str; 4] = [
+    "agents_topic",
+    "rules_topic",
+    "retro_topic",
+    "roadmap_topic",
+];
 
 /// The topic id remembered under `key`, if it was created already.
 async fn topic_if_any(o: &Orchestrator, key: &str) -> Result<Option<i64>> {
@@ -57,22 +54,4 @@ pub async fn inbox_if_any(o: &Orchestrator) -> Result<Option<i64>> {
 
 pub async fn inbox(o: &Orchestrator) -> Result<i64> {
     topic(o, INBOX_KEY, INBOX).await
-}
-
-pub async fn agents(o: &Orchestrator) -> Result<i64> {
-    topic(o, AGENTS_KEY, AGENTS).await
-}
-
-pub async fn rules(o: &Orchestrator) -> Result<i64> {
-    topic(o, RULES_KEY, RULES).await
-}
-
-/// Where the daily retrospective puts its verdict and its proposals.
-pub async fn retro(o: &Orchestrator) -> Result<i64> {
-    topic(o, RETRO_KEY, RETRO).await
-}
-
-/// Where the roadmap asks the owner to approve tickets and says what it started.
-pub async fn roadmap(o: &Orchestrator) -> Result<i64> {
-    topic(o, ROADMAP_KEY, ROADMAP).await
 }

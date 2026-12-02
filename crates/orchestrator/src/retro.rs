@@ -29,7 +29,7 @@ use crate::{
     chat::{Button, From, Keyboard, Notify, clip, esc},
     core::Orchestrator,
     model::{RETRO_AGENT, RETRO_TASK, TaskRow},
-    tasks, topics,
+    tasks,
 };
 
 /// Its own tools. Everything else it may call is the read-only set in `tools::handle`.
@@ -136,22 +136,15 @@ pub async fn ensure(o: &Orchestrator) -> Result<TaskRow> {
     .bind(slug)
     .execute(&o.db)
     .await?;
-    let topic = match topics::retro(o).await {
-        Ok(t) => Some(t),
-        Err(e) => {
-            tracing::warn!("creating the Retro topic failed: {e:#}");
-            None
-        }
-    };
+    // No topic: its verdicts are on the web (Retro), its proposals in the fleet's "needs you".
     sqlx::query(
-        "insert into tasks (id, project, title, brief, agent_id, status, topic_id)
-         values ($1, $2, 'Retrospective', '', $3, 'running', $4)
-         on conflict (id) do update set topic_id = coalesce(tasks.topic_id, excluded.topic_id)",
+        "insert into tasks (id, project, title, brief, agent_id, status)
+         values ($1, $2, 'Retrospective', '', $3, 'running')
+         on conflict (id) do nothing",
     )
     .bind(RETRO_TASK)
     .bind(slug)
     .bind(RETRO_AGENT)
-    .bind(topic)
     .execute(&o.db)
     .await?;
     o.task(RETRO_TASK)
@@ -219,8 +212,9 @@ pub async fn run_now(o: &Arc<Orchestrator>, days: i64) -> Result<String> {
     )
     .await;
     Ok(format!(
-        "Reviewing the last {days} day(s); it posts what it concludes in {}.",
-        topics::RETRO
+        "Reviewing the last {days} day(s): what it concludes shows on the Retro page, and what it \
+         proposes in {} · needs you.",
+        o.cfg.brain_project
     ))
 }
 
@@ -897,20 +891,8 @@ async fn finish(o: &Arc<Orchestrator>, args: &Value) -> Result<String> {
         .bind(&verdict)
         .execute(&o.db)
         .await?;
-    // Posted whatever it concluded: a day with no proposals must still be visibly reviewed.
-    let html = format!(
-        "📈 <b>Retrospective · {}</b>\n{}\n<i>{}</i>",
-        esc(&day),
-        esc(&verdict),
-        match made {
-            0 => "Nothing proposed today.".to_owned(),
-            1 => "1 proposal above.".to_owned(),
-            n => format!("{n} proposals above."),
-        }
-    );
-    if let Err(e) = post(o, &html, vec![], Notify::Silent).await {
-        tracing::warn!("posting the retrospective's verdict failed: {e:#}");
-    }
+    // The verdict is on the Retro page (`retro_runs`), whatever it concluded: a day with no
+    // proposals is still visibly reviewed there, without a message about it.
     o.audit(
         "retro",
         "retro.finish",
@@ -994,11 +976,12 @@ async fn get(o: &Orchestrator, id: i64) -> Result<Proposal> {
         .with_context(|| format!("no proposal P-{id}"))
 }
 
+/// A proposal's card, in the fleet's own project's "needs you": it waits for the owner's tap.
 async fn post(o: &Orchestrator, html: &str, keyboard: Keyboard, notify: Notify) -> Result<i64> {
     o.chat
         .send(
             From::Orchestrator,
-            Some(topics::retro(o).await?),
+            Some(tasks::needs_you(o, &o.cfg.brain_project).await?),
             html,
             keyboard,
             None,

@@ -75,10 +75,13 @@ Do the same in your provider's cloud firewall if it has one.
 2. **Group.** Create a group, then in its settings turn on **Topics** (this
    makes it a supergroup with forum topics).
 3. Add the bot to the group and **promote it to admin** with at least
-   *Manage Topics*, *Delete Messages* and *Pin Messages*. *Delete Messages* is
-   what lets it delete a finished task's topic once that topic goes quiet
-   (`FLEET_TOPIC_DELETE_AFTER_MINUTES`, an hour by default); without the right
-   it says so once and leaves every topic alone.
+   *Manage Topics*, *Delete Messages* and *Pin Messages*. The fleet uses only
+   General, one "<project> · needs you" topic per project and the 📋 Inbox, and
+   creates the topics itself. *Delete Messages* is what lets it delete the topics
+   an older release made (task topics, "fyi", Slack mirrors, agent-communication,
+   Rules, Retro, Roadmap) when it moves to this layout (see "The switch-over to
+   the cut-down Telegram" in section 8); without the right it tells you once a
+   day and waits.
 4. **Chat ID and your user ID.** Send any message in the group, then:
 
    ```sh
@@ -437,13 +440,46 @@ If the refresh token is revoked, or its scopes no longer cover what the
 secretary needs, the orchestrator says so in General and the feed stays off
 until the `gchat` folder changes.
 
+### Triage
+
+Every request an agent makes of you (a plan, a question, a permission prompt,
+an `ask`, a Slack reply it drafted) goes first to **triage**, a fourth standing
+session in `FLEET_BRAIN_PROJECT` (so on the brain's node). It settles what your
+standing orders cover, sends back to the agent what misses the brief, and brings
+the rest to the project's "needs you", alone or several on one card of its own.
+Whatever it has not decided reaches you anyway after a deadline, and everything
+does at once while it is off or no node can run it. Some answers are yours
+whatever the orders say: a reply sent in your name, a change to the fleet's
+setup, starting work, a deliverable, and a permission that touches credentials.
+
+It is on by default and needs nothing set up. Write its **standing orders** on
+the web UI's **Triage** page (one text for every project, one per project); until
+you write the fleet-wide ones, a narrow default stands. The same page turns it
+off and on (your switch there wins over `.env`), shows what it holds and what it
+settled, and starts a fresh session (also `/triage_reset` in Telegram). `/queue`
+lists its cards. It runs sealed like the secretary: no secrets, no kit, an empty
+directory, only `fleet agent`, and only on a node that runs the orchestrator's
+release, so the brain's node must not add permission-widening flags to Claude's
+command either. While triage runs, it also decides when a roadmap ticket moves
+in Jira (see "The roadmap").
+
+```sh
+FLEET_TRIAGE=on                          # off turns it off
+FLEET_TRIAGE_MODEL=sonnet
+FLEET_TRIAGE_EFFORT=medium
+FLEET_TRIAGE_DEADLINE_MINUTES=10         # a request the agent is blocked on
+FLEET_TRIAGE_DEADLINE_FYI_MINUTES=120    # any other request
+FLEET_TRIAGE_TURNS_PER_HOUR=30
+FLEET_TRIAGE_DEBOUNCE_SECS=20            # requests that come together go together
+```
+
 ### The daily retrospective
 
 Once a day the fleet reviews its own day — tasks, your decisions and requests,
 the agents' chatter, and what went wrong — and proposes improvements **to the
-fleet itself** in the **📈 Retro** topic. One tap on a proposal turns it into a
-task on the fleet's own code; `/retro` lists them, and the web UI has a Retro
-page.
+fleet itself**, as cards in the fleet project's "needs you" (its verdict is on
+the web UI's Retro page). One tap on a proposal turns it into a task on the
+fleet's own code; `/retro` lists them.
 
 It is off until you give it an hour, and a proposal cannot become a task until
 it has somewhere to work:
@@ -535,8 +571,9 @@ reset. The Nodes page shows how much of each node's 5-hour and weekly windows is
 used. Every session's cost at API prices is kept and shown on its task (on a
 subscription that measures use; it is not a bill).
 
-A run that writes nothing for 30 minutes in the middle of a turn is reported in
-its topic as possibly stuck, and stopped after 2 hours (a message resumes it).
+A run that writes nothing for 30 minutes in the middle of a turn is marked on its
+task's page as possibly stuck, and the orchestrator is told (it tells you if it
+matters); the run is stopped after 2 hours (a message resumes it).
 It is not judged while it waits on you, between turns, or while its node is
 away. Change or turn off (`0`) either in `.env`:
 
@@ -567,10 +604,13 @@ Nothing to set up beyond a Jira key on each project. Every 15 minutes the
 orchestrator reads each project's sprint (the tickets assigned to the Jira
 account, on the project's board when one is set) into the fleet's own two-week
 sprint. New tickets go to the orchestrator to estimate, then to you as one card
-in the 🗺 Roadmap topic and on the Roadmap page. An approved ticket starts on its
-own when its usage window opens (at most two per window), and its Jira ticket is
-moved to In Progress, then to In Review with the merge request linked. Tune it
-in `.env`; the windows are local times in `FLEET_TIMEZONE`:
+in the fleet project's "needs you" and on the Roadmap page. An approved ticket
+starts on its own when its usage window opens (at most two per window). The
+merge request's link goes on the Jira ticket as soon as the task links it; while
+triage runs, triage decides when the ticket moves (it is told when the work
+starts and when the MR is out, with the ticket's status); with triage off, the
+ticket is moved to In Progress, then to In Review. Tune it in `.env`; the windows
+are local times in `FLEET_TIMEZONE`:
 
 ```sh
 FLEET_ROADMAP=1                          # 0 turns it off
@@ -583,8 +623,8 @@ FLEET_ROADMAP_START=2026-11-23           # optional: the first sprint's first da
 
 The account needs the transitions your workflow names *In Progress* and *In
 Review* (also accepted: *Start Progress*, *Code Review*, *Review*, *Ready for
-Review*). When a workflow has neither, the task's topic says so and the ticket
-is left where it is.
+Review*). When a workflow has neither, a note on the task's page says so and the
+ticket is left where it is.
 
 ### Planner sessions (off by default)
 
@@ -593,8 +633,8 @@ release runs is estimated by that project's **planner** (`<slug> planner` on
 the Agents page) instead of by the orchestrator: one short session per ticket in
 the project's checkout, with Read, Grep and Glob and only `fleet agent` in its
 shell, in `dontAsk` mode, with no secrets, no kit MCP servers and no settings
-files. It is a task of its own (`<slug>-<KEY>.estimate`) with no Telegram topic,
-shown nowhere but the ticket's panel on the Roadmap page. Once the ticket's work
+files. It is a task of its own (`<slug>-<KEY>.estimate`), shown nowhere but the
+ticket's panel on the Roadmap page. Once the ticket's work
 is over, the same session is resumed to say why its estimate held or did not;
 the numbers are the orchestrator's. A ticket the planner cannot estimate (no
 free node within `FLEET_PLANNER_WAIT_MINUTES`, a session that ends twice
@@ -752,6 +792,37 @@ printf '%s\n' 'aui_…' > /opt/fleet/deploy/affectui.token   # the key from affe
 
 CI and the release workflow read the same key from the repository secret `AFFECTUI_TOKEN`
 (`gh secret set AFFECTUI_TOKEN`), and a developer builds with it in the environment.
+
+### The switch-over to the cut-down Telegram
+
+The release that introduced triage also cut Telegram down to General, one "<project> · needs
+you" per project and the 📋 Inbox. Tasks have no topics any more (their work is on their web
+pages), and the "fyi", Slack mirror, agent-communication, Rules, Retro and Roadmap topics go
+away. **Before deploying it, give the orchestrator bot the *Delete messages* admin right** in
+the group (group settings → Administrators → the bot).
+
+Once it runs, the orchestrator moves an existing fleet over by itself, from housekeeping:
+
+1. what is still open in a topic that goes away is posted again where it now belongs
+   (non-blocking requests and the sprint plan in their "needs you", the retrospective's open
+   proposals in the fleet project's "needs you"); copies in task topics and the habit and
+   workflow cards are dropped, since the web has them;
+2. every task's topic, the "fyi" topics, the Slack mirror topics and the retired standing
+   topics are deleted, 25 at a time. The 📋 Inbox and the "needs you" topics stay;
+3. it says so once in General, silently. A fleet that never had those topics is told nothing.
+
+Its progress is kept in the database, so a restart resumes it. Without *Delete messages* it
+tells you so in General once a day and waits; grant the right and it carries on at its next
+attempt, a day after the refusal. Agents' requests go to triage from the start, and to you as
+before until a node on this release can run triage (a Windows node updates itself once its
+agents are idle).
+
+**Rolling back** past this release is safe for the data (every change in its migration is an
+addition), but noisy: the previous release opens topics again, a topic for each new task and
+the standing topics on their first use, and the switch-over does not run a second time after
+you roll forward again. Task topics it made are deleted once their task is over and quiet
+(`FLEET_TOPIC_DELETE_AFTER_MINUTES`); delete any standing topic it made by hand. Requests
+triage was still holding were never posted to Telegram: find them on the web.
 
 ### By hand
 

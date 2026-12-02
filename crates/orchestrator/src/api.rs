@@ -693,6 +693,8 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
     v["effort"] = json!(t.effort);
     v["run_id"] = json!(t.run_id);
     v["topic_id"] = json!(t.topic_id);
+    // A workflow's settings, which the owner controls here (`workflows::apply`).
+    v["workflow"] = json!(crate::workflows::info(&o, &t.id).await?);
     v["links"] = json!(
         crate::links::of_task(&o, &t.id)
             .await?
@@ -856,6 +858,14 @@ async fn task_act(
                     format!("{} has nothing to stop: it is {}.", t.key(), t.status)
                 },
             })))
+        }
+        // A workflow's controls (`workflows::apply`): a schedule preset, pause, resume, delete,
+        // who approves its plans, or run it now.
+        "workflow" => {
+            let action = need(&a.body, "action")?;
+            let t = crate::tasks::owner_task(&o, &id).await?;
+            let said = crate::workflows::apply(&o, &t.id, &action).await?;
+            Ok(Json(json!({"done": said})))
         }
         "send" => {
             let text = need(&a.body, "text")?;

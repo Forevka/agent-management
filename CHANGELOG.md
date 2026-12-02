@@ -7,6 +7,70 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Telegram is three places now: General, each project's “needs you”, and the 📋 Inbox.** Tasks
+  have no topics any more: a task's work is on its page.
+  - What an agent posts (`fleet agent post`), and the fleet's own notes about a task (started,
+    handed over, done, session ended, a plan approved automatically, an attachment, a Jira
+    move), are kept on its page, in its History and its session. Nothing of a task is posted in
+    Telegram, and no checklist either: milestones are on its page and board card.
+  - You write to a task's agent from its page, or tell the orchestrator. Anything you write in a
+    project's “needs you” goes to the orchestrator, with what is open there, and it answers there.
+    A reply to a card or a question still answers it.
+  - Gone with the topics: the “fyi” topics (a request that does not block goes to “needs you”,
+    silently), the Slack mirror topics (channels are read on the web and by agents),
+    agent-communication (agents' messages to each other are kept, not posted), Rules (the
+    secretary's rule changes post in the Inbox, with Undo; habits are on the web), Retro (its
+    verdict is on the Retro page, its proposals in the fleet project's “needs you”) and Roadmap
+    (the sprint card goes to “needs you”).
+  - A workflow is controlled on its task's page: its schedule, Pause and Resume, who approves its
+    plans, **Run now**, Delete.
+  - `/stop` names the task (`/stop F-41`); `/queue` also shows triage's cards and what it still
+    holds.
+  - **Once, after the update**, the old topics are deleted (what is still open in one is posted
+    again where it now belongs first), and you are told in General. **Give the orchestrator bot
+    the Delete messages admin right before updating**; without it, it asks once a day and waits.
+    Rolling back to the previous release works, but it makes topics again.
+- **Agents' requests go to triage first.** A fourth standing session, beside the brain, the
+  secretary and the retrospective, reads every plan, question, permission prompt, `ask` and
+  reply draft an agent makes, and settles what your standing orders cover (the answer says it was
+  triage's, and why, on the web), sends back what misses the brief, or brings it to you, several
+  related ones on one card with its own buttons (“Approve both”). A reply to a card of one request
+  answers it. It brings a waiting card up again at most once a day, never while you are away.
+  - What only you may answer is enforced in code, whatever the orders say: a reply in your name,
+    a change to the fleet's setup, starting work, changing the orders, a result handed to you, a
+    permission that touches credentials, and a plan with a stopper phrase.
+  - Anything it has not decided in 10 minutes (2 hours for what does not block) comes to you
+    anyway, and everything does while it is off or cannot run.
+  - **Standing orders** are your words for what it may settle: one text for every project and
+    one per project, edited on the new **Triage** page, every change kept. Until you write the
+    fleet-wide ones, a narrow default stands: it settles questions it can answer from the task
+    and your earlier answers, sends back drafts that miss the brief, and passes every plan and
+    permission to you. It may propose a line from what you keep deciding; you add it or not.
+  - Where a roadmap ticket goes in Jira is its call now: it is told when the work starts and when
+    its merge request is out, and moves the ticket to the status the project's workflow uses. With
+    triage off, the fixed moves stay.
+  - The Triage page also has its switch, what it holds, its cards and what it settled lately, and
+    a fresh session (`/triage_reset` in Telegram).
+  - Settings: `FLEET_TRIAGE` (on; `off` turns it off, and the page's switch wins),
+    `FLEET_TRIAGE_MODEL` (sonnet), `FLEET_TRIAGE_EFFORT` (medium),
+    `FLEET_TRIAGE_DEADLINE_MINUTES` (10), `FLEET_TRIAGE_DEADLINE_FYI_MINUTES` (120),
+    `FLEET_TRIAGE_TURNS_PER_HOUR` (30), `FLEET_TRIAGE_DEBOUNCE_SECS` (20).
+  - Migration `0041_triage` (new columns and tables only).
+- **Agents act on merge requests and Jira themselves.** They comment, reply and approve on their
+  merge requests and comment on their project's tickets without asking; a follow-up ticket they
+  propose waits for your approval, and its key comes back to them. Only a reply on Slack or
+  Google Chat in your name, and anything about access or money, still needs your press.
+  - `fleet agent deliver`: an agent hands you a result (a text, ready to copy, or one of its
+    task's files), which you mark Done or Not needed.
+  - The orchestrator can read a task's attachments (`read-attachment`).
+- **Standing rules for agents.** Say how you want the work done (“always resolve MR threads once
+  the fix is pushed”) for one project or every one, and every agent session gets it in its
+  instructions. Said to the orchestrator in your own message, it is recorded at once and posted
+  with Undo; otherwise it proposes it. Edit them on the new **Rules** page. Habits are only for
+  scheduled work now. Migration `0042_agent_rules`.
+
+## v0.2.40 — 2026-12-02
+
 - **Every task has a History, the first tab on its page.** It is the task's own story, whichever
   agents and sessions it went through: made (and from what), taken into work, the plan and its
   approval, your questions and answers, the checklist's steps, the merge request linked, whom it

@@ -133,12 +133,25 @@ export type Task = {
   effort?: string | null
   run_id?: string | null
   topic_id?: number | null
+  /** Its trigger settings, when the task is a workflow (`workflows`). */
+  workflow?: Workflow | null
   /** What its runs have cost so far, all together; `null` before the first turn ended. */
   cost?: TaskCost | null
   /** The ticket it works on, with that ticket's estimate; `null` for a task with none. */
   ticket?: TaskTicket | null
   /** Whom it waits on outside the fleet, other than the owner; `null` while it waits on nobody. */
   external?: TaskExternal | null
+}
+
+/** A workflow's settings (`workflows::info`): a schedule preset or on-demand, paused or not, and who
+ * approves its plans. */
+export type Workflow = {
+  schedule: string | null
+  enabled: boolean
+  plan_gate: 'owner' | 'auto'
+  last_run_at: string | null
+  says: string
+  schedules: { code: string; label: string }[]
 }
 
 /** What an open task waits on outside the fleet: a teammate's review, a BA, a reply. Set by its

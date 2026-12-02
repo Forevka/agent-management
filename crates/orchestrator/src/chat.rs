@@ -131,6 +131,34 @@ pub fn esc(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// The text of a Telegram HTML message, for where it is kept as plain text (a task's notes):
+/// tags dropped, a line break for `<br>`, entities read back.
+pub fn unhtml(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        match rest[i..].find('>') {
+            Some(j) => {
+                if rest[i + 1..i + j].trim_end_matches('/').trim() == "br" {
+                    out.push('\n');
+                }
+                rest = &rest[i + j + 1..];
+            }
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
 /// Shortens text to `max` characters (not bytes), marking the cut.
 pub fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
