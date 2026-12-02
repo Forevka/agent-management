@@ -257,22 +257,22 @@ mod tests {
         let w = Working::new(chat.clone());
         w.show(Some(1), From::Orchestrator, None, "t");
         settle().await;
-        w.show(Some(2), From::Bot(9), None, "t");
+        w.show(Some(2), From::Orchestrator, Some(9), "t");
         settle().await;
         // Two loops ran once each; at the next tick only the newer one goes on.
         tokio::time::advance(TYPING_EVERY).await;
         settle().await;
-        let typings: Vec<From> = chat
+        let typings: Vec<Option<i64>> = chat
             .ops
             .lock()
             .unwrap()
             .iter()
             .filter_map(|o| match o {
-                Op::Typing(f, _) => Some(*f),
+                Op::Typing(_, topic) => Some(*topic),
                 _ => None,
             })
             .collect();
-        assert_eq!(typings, [From::Orchestrator, From::Bot(9), From::Bot(9)]);
+        assert_eq!(typings, [None, Some(9), Some(9)]);
         w.stop("t");
         tokio::time::advance(TYPING_EVERY * 2).await;
         settle().await;

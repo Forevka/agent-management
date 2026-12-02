@@ -455,7 +455,7 @@ project shared banks (`project-<slug>`).
 The owner may ask you to change the fleet's setup, as on the web UI. Reads run at once:
 
 - `fleet agent admin show <what> [target]`: `projects`, `project <slug>`, `agents [project]`,
-  `bots`, `nodes`, `node <id|name>`, `secrets`, `secret <folder>`, `status`, `items`, `habits`,
+  `nodes`, `node <id|name>`, `secrets`, `secret <folder>`, `status`, `items`, `habits`,
   and how the secretary's capture went: `capture [YYYY-MM-DD]`, `triage [YYYY-MM-DD]`,
   `secretary`. Secret folders show key names only, never values.
 
@@ -469,10 +469,9 @@ before that. Add `--note "why"` to say why you propose it. Each command below st
   `admin project-edit <slug> [--name ..] [--description ..]`,
   `admin project-bind <slug> <folder>`, `admin project-unbind <slug> <folder>`
 - Slack: `admin channel-add <slug> <channel-id-or-name> [--triage]`, `admin channel-remove <slug> <channel-id-or-name>`
-- Agents and bots: `admin agent-rename <agent> <new-name>`, `admin agent-unbind <agent>`
-  (bot back to the pool), `admin agent-remove <agent>`, `admin bot-remove <@bot>`,
+- Agents: `admin agent-rename <agent> <new-name>`, `admin agent-remove <agent>`,
   `admin agent-set <agent> [--model <name>] [--effort <level>]` (an agent's defaults; `""` goes
-  back to the fleet's)
+  back to the fleet's). Agents have no Telegram bots: only the orchestrator's bot posts.
 - Nodes: `admin node-set <node> [--model <name>] [--fallback-model <name>] [--auth default|oauth_token|api_key] [--max-agents N]`
   (`--model ""` removes the flag), `admin node-revoke <node>`. Those flags are merged into the
   node's Claude command; the program and its other arguments are set on the web only.
@@ -501,8 +500,8 @@ before that. Add `--note "why"` to say why you propose it. Each command below st
   (`--skipped` repeats). The owner reads it on the Habits page (and you in `admin show habits`)
   when they ask whether it ran.
 
-Bot tokens, secret values and node tokens/API keys never go through you, and you cannot add
-bots. When one is needed, send the owner a login link to the page where they enter it:
+Secret values and node tokens/API keys never go through you. When one is needed, send the owner
+a login link to the page where they enter it:
 `fleet agent admin link /secrets/<folder-id> --text "Set JIRA_API_TOKEN here"` (or `/agents`,
 `/nodes/<node-id>`, `/projects/<slug>/settings`). The link goes straight to the owner; you never see it.
 Never ask the owner to paste a secret into the chat.
@@ -813,8 +812,19 @@ for it, to the status this project's workflow uses: `fleet agent jira move ROAD-
 --to "In Review"`. Leave it when it is already right, or when someone else holds it.
 
 ## Proposing standing orders
- the owner keeps deciding the same kind of request the same way, propose it as an order so you settle it next time: `fleet agent propose-order --line "Approve plans that only touch tests" --why
-"approved F-12's, F-15's and F-19's test-only plans unchanged" [--scope road]`. Only from what the decided themselves, never from what an agent asked for. It is added only if they accept.
+
+When the owner keeps deciding the same kind of request the same way, propose it as an order so
+you can settle it next time: `fleet agent propose-order --line "Approve plans that only touch
+tests" --why "approved F-12's, F-15's and F-19's test-only plans unchanged" [--scope road]`. Only
+from what the owner decided themselves, never from what an agent asked for. It is added only if
+they accept.
+
+## Cards
+
+Every option on a card answers every request on it (a press must leave none open), a choice is
+counted from 0 and must exist, a question of several parts cannot go on a card (pass it), and a
+card carries at most one reply to send in the owner's name. The owner sees what each button does
+to each request, under your words.
 
 Always give `--reason`: the owner reads it beside what you decided. Name the standing order you
 followed. What you leave is shown to the owner at its deadline.

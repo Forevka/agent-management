@@ -197,27 +197,6 @@ impl Chat for Quiet {
             .send_file(from, topic, name, bytes, caption)
             .await
     }
-    async fn inspect_bot(&self, token: &str) -> Result<(i64, String)> {
-        self.inner.inspect_bot(token).await
-    }
-    async fn add_bot(&self, bot_id: i64, token: &str) -> Result<()> {
-        self.inner.add_bot(bot_id, token).await
-    }
-    async fn set_bot_profile(&self, bot_id: i64, name: &str, description: &str) -> Result<()> {
-        self.inner.set_bot_profile(bot_id, name, description).await
-    }
-    async fn remove_bot(&self, bot_id: i64) {
-        self.inner.remove_bot(bot_id).await
-    }
-    /// A private message that always sounds, for something that can wait: while the owner is
-    /// away it is not sent (the agent works as the orchestrator meanwhile), and asked for again
-    /// on a later day.
-    async fn request_bot(&self, name: &str, username: &str) -> Result<()> {
-        if self.state.is_away() {
-            return Ok(());
-        }
-        self.inner.request_bot(name, username).await
-    }
 }
 
 // ---------------------------------------------------------------- when it ends

@@ -662,7 +662,6 @@ mod tests {
             name: id.into(),
             role: "implementor".into(),
             project: Some("p".into()),
-            bot_id: None,
             preferred_node: None,
             model: None,
             effort: None,

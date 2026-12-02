@@ -27,6 +27,10 @@ const KEY: &str = "telegram_v2_switchover";
 /// How many topics go per tick: Telegram limits how fast a bot may delete them.
 const PER_TICK: usize = 25;
 
+/// How many times deleting one topic may fail (not "gone", not "no right") before it is given up
+/// on, so one topic cannot keep the rest from finishing.
+const MAX_FAILURES: i64 = 5;
+
 /// One topic to delete, and where it is remembered.
 enum Place {
     Task(String),
@@ -47,18 +51,32 @@ pub async fn run(o: &Arc<Orchestrator>) -> Result<()> {
     {
         return Ok(());
     }
-    if state["moved"] != json!(true) {
-        let moved = move_open(o).await?;
-        state["moved"] = json!(true);
-        state["items"] = json!(moved);
+    // What was there before it began is what it moves; anything newer is posted where it belongs
+    // already.
+    if state["started_at"].is_null() {
+        state["started_at"] = json!(Utc::now().to_rfc3339());
         o.kv_set(KEY, state.clone()).await?;
     }
-    let places = places(o).await?;
+    if state["moved"] != json!(true) {
+        move_open(o, &mut state).await?;
+        state["moved"] = json!(true);
+        o.kv_set(KEY, state.clone()).await?;
+    }
+    // One delete per topic, however many places remember it (the Retro topic was the
+    // retrospective's task's and a standing key at once); a topic that keeps failing is given up
+    // on, so it cannot keep the rest from finishing.
+    let failed = |state: &Value, t: i64| state["failures"][t.to_string()].as_i64().unwrap_or(0);
+    let todo: Vec<(i64, Vec<Place>)> = grouped(places(o).await?)
+        .into_iter()
+        .filter(|(t, _)| failed(&state, *t) < MAX_FAILURES)
+        .collect();
     let mut deleted = state["deleted"].as_i64().unwrap_or(0);
-    for (topic, place) in places.iter().take(PER_TICK) {
+    for (topic, places) in todo.iter().take(PER_TICK) {
         match o.chat.delete_topic(*topic).await {
             Ok(Deleted::Gone) => {
-                forget(o, *topic, place).await?;
+                for place in places {
+                    forget(o, *topic, place).await?;
+                }
                 deleted += 1;
             }
             Ok(Deleted::NotAllowed) => {
@@ -83,19 +101,23 @@ pub async fn run(o: &Arc<Orchestrator>) -> Result<()> {
                     .ok();
                 return Ok(());
             }
-            Err(e) => tracing::warn!("deleting topic {topic} failed: {e:#}"),
+            Err(e) => {
+                tracing::warn!("deleting topic {topic} failed: {e:#}");
+                state["failures"][topic.to_string()] = json!(failed(&state, *topic) + 1);
+            }
         }
     }
     state["deleted"] = json!(deleted);
-    if places.len() > PER_TICK {
+    // More to delete, or a failure to try again: the next tick.
+    let left: Vec<i64> = grouped(places(o).await?)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    if left.iter().any(|t| failed(&state, *t) < MAX_FAILURES) {
         o.kv_set(KEY, state).await?;
         return Ok(());
     }
-    // Something failed this tick (an ordinary error): try those again next time.
-    if !self::places(o).await?.is_empty() {
-        o.kv_set(KEY, state).await?;
-        return Ok(());
-    }
+    state["given_up"] = json!(left.len());
     state["done"] = json!(true);
     state["done_at"] = json!(Utc::now().to_rfc3339());
     o.kv_set(KEY, state.clone()).await?;
@@ -114,11 +136,15 @@ pub async fn run(o: &Arc<Orchestrator>) -> Result<()> {
             &format!(
                 "🧹 Telegram is tidier now: General is where we talk, each project's “needs you” \
                  is where the fleet asks you something, and the 📋 Inbox stays the secretary's. \
-                 Tasks have no topics any more: their work is on their pages. {}{}{}",
+                 Tasks have no topics any more: their work is on their pages. {}{}{}{}",
                 if deleted > 0 {
                     format!("I deleted {deleted} old topics. ")
                 } else {
                     String::new()
+                },
+                match state["given_up"].as_i64().unwrap_or(0) {
+                    0 => String::new(),
+                    n => format!("{n} would not go: delete them by hand. "),
                 },
                 if items > 0 {
                     format!("{items} open requests moved to their “needs you”. ")
@@ -144,8 +170,13 @@ pub async fn run(o: &Arc<Orchestrator>) -> Result<()> {
 /// Puts what is still open in a topic that goes away where it now belongs: a request posted in a
 /// "fyi" or the Roadmap topic is posted again in its "needs you", a retrospective's proposal in
 /// the fleet's own "needs you". Copies in tasks' topics and cards in the Rules topic are simply
-/// forgotten (each is on the web). Returns how many requests moved.
-async fn move_open(o: &Arc<Orchestrator>) -> Result<i64> {
+/// forgotten (each is on the web). Each one moved is recorded at once (`state`), so a restart
+/// half-way neither posts one twice nor skips one.
+async fn move_open(o: &Arc<Orchestrator>, state: &mut Value) -> Result<()> {
+    let started: DateTime<Utc> = state["started_at"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(Utc::now);
     // A copy of a request in a task's topic goes with the topic.
     sqlx::query("update human_items set tg_msgs = '{}' where state = 'open' and tg_msgs <> '{}'")
         .execute(&o.db)
@@ -167,42 +198,65 @@ async fn move_open(o: &Arc<Orchestrator>) -> Result<i64> {
             and (task_id is not null
                  or (project is not null and not blocking)
                  or kind = 'sprint_plan')
+            and id > $1 and created_at < $2
           order by id",
     )
+    .bind(state["items_upto"].as_i64().unwrap_or(0))
+    .bind(started)
     .fetch_all(&o.db)
     .await?;
-    let mut moved = 0;
     for row in rows {
-        sqlx::query("update human_items set tg_msg = null where id = $1")
-            .bind(row.id)
-            .execute(&o.db)
-            .await?;
         let task = match &row.task_id {
             Some(t) => o.task(t).await?,
             None => None,
         };
-        // Silently: the owner has seen it before. The old card goes, where it is not gone with
-        // its topic anyway, so its buttons cannot be pressed for nothing.
+        // Silently: the owner has seen it before. Its new card replaces the old one's id; the
+        // old card goes, where it is not gone with its topic anyway, so its buttons cannot be
+        // pressed for nothing.
         match crate::human::announce_quietly(o, &row, task.as_ref()).await {
-            Ok(()) => moved += 1,
+            Ok(()) => {
+                state["items"] = json!(state["items"].as_i64().unwrap_or(0) + 1);
+                if let Some(old) = row.tg_msg
+                    && let Err(e) = o.chat.delete_message(old).await
+                {
+                    tracing::info!("deleting Q-{}'s old card failed: {e:#}", row.id);
+                }
+            }
             Err(e) => tracing::warn!("moving Q-{} to its needs you failed: {e:#}", row.id),
         }
-        if let Some(old) = row.tg_msg
-            && let Err(e) = o.chat.delete_message(old).await
-        {
-            tracing::info!("deleting Q-{}'s old card failed: {e:#}", row.id);
-        }
+        state["items_upto"] = json!(row.id);
+        o.kv_set(KEY, state.clone()).await?;
     }
     let proposals: Vec<crate::retro::Proposal> = sqlx::query_as(
-        "update retro_proposals set tg_msg = null where state = 'open' and tg_msg is not null
-         returning *",
+        "select * from retro_proposals
+          where state = 'open' and tg_msg is not null and id > $1 and created_at < $2
+          order by id",
     )
+    .bind(state["proposals_upto"].as_i64().unwrap_or(0))
+    .bind(started)
     .fetch_all(&o.db)
     .await?;
-    for p in &proposals {
-        crate::retro::show(o, p).await;
+    for mut p in proposals {
+        // Shown afresh (not edited where it was), in the fleet's own "needs you".
+        p.tg_msg = None;
+        crate::retro::show(o, &p).await;
+        state["items"] = json!(state["items"].as_i64().unwrap_or(0) + 1);
+        state["proposals_upto"] = json!(p.id);
+        o.kv_set(KEY, state.clone()).await?;
     }
-    Ok(moved + proposals.len() as i64)
+    Ok(())
+}
+
+/// The places to delete, one entry per topic with every place that remembers it.
+fn grouped(places: Vec<(i64, Place)>) -> Vec<(i64, Vec<Place>)> {
+    let mut out: Vec<(i64, Vec<Place>)> = Vec::new();
+    for (t, place) in places {
+        match out.iter_mut().find(|(seen, _)| *seen == t) {
+            Some((_, v)) => v.push(place),
+            None => out.push((t, vec![place])),
+        }
+    }
+    out
 }
 
 /// Every topic still to delete: tasks' own (never the secretary's, which is the Inbox), the

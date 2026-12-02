@@ -94,14 +94,11 @@ Do the same in your provider's cloud firewall if it has one.
    Do this before starting the orchestrator: `getUpdates` returns nothing (or
    a 409 conflict) while another client is polling the same bot. If the result
    is empty, send another message and retry.
-5. Agent bots (the bot pool) are created the same way and added to the group;
-   their tokens are entered in the web UI later, not in `.env`. One is enough to
-   start: when the fleet needs another and the pool is empty, it asks you in a
-   private chat with a button that creates the bot and hands it over, so you
-   never copy a token (see "Bot pool" in `docs/plan.md`). For that to work, open
-   a private chat with the orchestrator bot once (`/start`), and leave **bot
-   management** enabled for it in the @BotFather Mini App — `getMe` shows it as
-   `can_manage_bots`. Without either, agents simply speak as the orchestrator.
+5. **No agent bots.** Only the orchestrator's bot posts; agents have no bots of
+   their own (see "Agent bots" in `docs/plan.md`). A fleet that had them keeps
+   their records and tokens in the database, unused, so a rollback to an older
+   release still finds them; the bots stay in the group until you remove them by
+   hand, which you may do once you will not roll back.
 
 ## 5. Configure and start the stack
 
@@ -276,12 +273,10 @@ a restart.
   `apps/tray/README.md`.
 
 
-### After the first node: projects, bots, Claude
+### After the first node: projects, agents, Claude
 
 1. In Telegram, send `/web` to get a login link for the web UI.
-2. **Agents** page: register the agent bots' tokens (each bot must already be a
-   member of the group).
-   The same page sets each agent's default Claude model and effort (empty: the
+2. **Agents** page: sets each agent's default Claude model and effort (empty: the
    fleet's `FLEET_MODEL` and Claude's default effort). The orchestrator may pick a
    model and effort per task only from `FLEET_ALLOWED_MODELS` and
    `FLEET_ALLOWED_EFFORTS` (see `deploy/.env.example`); a node whose Claude command
@@ -344,9 +339,9 @@ a restart.
 
 Steps 3, 5 and 6 can also be done by asking the orchestrator in General (for
 example "create project web and bind the Jira folder to it"). It proposes each
-change in `fleet · needs you` and applies it only when you tap Approve. Bot
-tokens, secret values and node tokens are still entered on the web pages: the
-orchestrator sends you a login link to the right one.
+change in `fleet · needs you` and applies it only when you tap Approve. Secret
+values and node tokens are still entered on the web pages: the orchestrator
+sends you a login link to the right one.
 
 ### Slack and the secretary
 
@@ -817,12 +812,15 @@ attempt, a day after the refusal. Agents' requests go to triage from the start, 
 before until a node on this release can run triage (a Windows node updates itself once its
 agents are idle).
 
-**Rolling back** past this release is safe for the data (every change in its migration is an
-addition), but noisy: the previous release opens topics again, a topic for each new task and
-the standing topics on their first use, and the switch-over does not run a second time after
-you roll forward again. Task topics it made are deleted once their task is over and quiet
-(`FLEET_TOPIC_DELETE_AFTER_MINUTES`); delete any standing topic it made by hand. Requests
-triage was still holding were never posted to Telegram: find them on the web.
+**Do not roll back past this release** unless you must. The data is safe (every change in its
+migrations is an addition), but the previous release works badly on it: a task this release
+made, or whose topic the switch-over deleted, has no topic, and the previous release posts
+such a task's checklist, progress and "Done" into General; what you write in a "needs you"
+topic (other than a reply to an item) is dropped there; it opens a topic for each new task and
+the standing topics again on their first use; and the switch-over does not run a second time
+after you roll forward again. Task topics it made are deleted once their task is over and
+quiet (`FLEET_TOPIC_DELETE_AFTER_MINUTES`); delete any standing topic it made by hand.
+Requests triage was still holding were never posted to Telegram: find them on the web.
 
 ### By hand
 

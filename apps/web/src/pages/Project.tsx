@@ -256,7 +256,7 @@ export function ProjectAgents() {
         )}
       </Loaded>
       <Text size="1" tone="muted">
-        Bots and agents of every project are on{' '}
+        The agents of every project are on{' '}
         <Link to="/agents" className="fx-link">
           Agents
         </Link>

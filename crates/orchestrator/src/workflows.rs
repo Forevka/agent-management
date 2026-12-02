@@ -55,6 +55,8 @@ fn describe(schedule: Option<&str>, enabled: bool) -> String {
                 .iter()
                 .find(|(code, _)| *code == s)
                 .map_or(s, |(_, l)| l);
+            // "Every hour" reads "every hour" mid-sentence.
+            let label = label.to_lowercase();
             format!("Runs {label}, and whenever you press Run now on its page.")
         }
     }

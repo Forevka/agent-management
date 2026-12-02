@@ -297,7 +297,6 @@ fn agent_json(a: &AgentRow) -> Value {
         "name": a.name,
         "role": a.role,
         "project": a.project,
-        "bot": a.bot_id,
         "preferred_node": a.preferred_node,
         "model": a.model,
         "effort": a.effort,
@@ -1885,16 +1884,8 @@ async fn agents(State(o): State<O>, h: HeaderMap) -> Api {
     let agents: Vec<AgentRow> = sqlx::query_as("select * from agents order by id")
         .fetch_all(&o.db)
         .await?;
-    // Bots: the pool of Telegram identities agents speak as. Tokens stay in the vault.
-    let bots: Vec<(i64, String, Option<String>)> =
-        sqlx::query_as("select b.id, b.username, a.id from bots b left join agents a on a.bot_id = b.id order by b.id")
-            .fetch_all(&o.db)
-            .await?;
     Ok(Json(json!({
         "agents": agents.iter().map(agent_json).collect::<Vec<_>>(),
-        "bots": bots.iter().map(|(id, username, agent)| json!({
-            "id": id, "username": username, "agent": agent,
-        })).collect::<Vec<_>>(),
         "efforts": crate::model::EFFORTS,
         // The model is free text (the owner is not held to the brain's allow-list); these are
         // what the UI offers as the default and as suggestions.
@@ -1906,20 +1897,6 @@ async fn agents(State(o): State<O>, h: HeaderMap) -> Api {
 async fn agents_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
     guard!(o, h, write);
     match a.op.as_str() {
-        "add" => {
-            admin::add_bot(&o, a.body["token"].as_str().unwrap_or_default()).await?;
-            Ok(Json(json!({"done": "the bot joined the pool"})))
-        }
-        "delete" => {
-            let id = a.body["id"].as_i64().context("id is required")?;
-            admin::execute(
-                &o,
-                Actor::Owner,
-                &AdminAction::BotRemove { bot: Ref::Id(id) },
-            )
-            .await?;
-            Ok(Json(json!({"done": "the bot is out of the pool"})))
-        }
         // The owner may pick any valid model and effort; the allow-list is the brain's.
         "settings" => {
             admin::execute(

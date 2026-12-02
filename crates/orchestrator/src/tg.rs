@@ -1,15 +1,14 @@
 //! Telegram: the [`Chat`] implementation and the update loops that turn the owner's messages
 //! and button presses into orchestrator actions.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use fleet_telegram::{
-    Bot, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ParseMode,
-    ReplyKeyboardMarkup, SendMessage, Throttled, Update,
+    Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message, ParseMode, SendMessage, Throttled,
+    Update,
 };
-use tokio::sync::RwLock;
 
 use crate::{
     chat::{Chat, Deleted, From, Keyboard, Notify, clip, esc},
@@ -19,152 +18,20 @@ use crate::{
     tasks,
 };
 
+/// The group, as the orchestrator's bot: the only bot that posts. Agents once had bots of their
+/// own and are retired from Telegram (see `docs/plan.md`); their rows and tokens stay in the
+/// database, unused, so a rollback to the release before still finds them.
 pub struct TelegramChat {
     chat_id: i64,
-    /// The owner's own user id, for the one thing that cannot happen in the forum group: the
-    /// managed-bot button, which Telegram allows in a private chat only.
-    owner_id: i64,
-    /// Bot API base URL when not api.telegram.org (a self-hosted Bot API server).
-    api_url: Option<String>,
     orchestrator: Throttled,
-    bots: RwLock<HashMap<i64, Throttled>>,
-    /// Agent bots Telegram would not let write to the group (see [`ShutOut`]).
-    shut_out: std::sync::Mutex<ShutOut>,
-}
-
-/// Why Telegram takes nothing from an agent bot in the group, whatever is sent.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Refusal {
-    /// It is not a member, was removed, or may not send there.
-    NotInGroup,
-    /// Its token was revoked (the bot deleted, or its token replaced in BotFather).
-    BadToken,
-}
-
-/// The refusal in `e`, if it is one; `None` for an ordinary failure, which is the caller's to
-/// report or retry and is never handed to another bot (a timeout may have delivered it).
-fn refused(e: &fleet_telegram::TgError) -> Option<Refusal> {
-    match e {
-        _ if e.is_not_in_chat() => Some(Refusal::NotInGroup),
-        fleet_telegram::TgError::Api { code: 401, .. } => Some(Refusal::BadToken),
-        _ => None,
-    }
-}
-
-/// How long an agent bot Telegram shut out of the group is left alone before it is tried again.
-/// Its agent speaks as the orchestrator meanwhile, so all a retry costs is one refused call.
-const SHUT_OUT_RETRY: Duration = Duration::from_secs(30 * 60);
-/// How often the owner is told about the same bot.
-const SHUT_OUT_RETELL: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Agent bots that may not write to the group, by the fleet's bot id: when to try each again, and
-/// when the owner was last told. A bot the owner created through the managed-bot button is in no
-/// group until they add it, and everything it sends there fails ("chat not found"): its agent's
-/// questions, plans, posts and checklist would all be lost. In memory: a restart only tries
-/// every bot once more.
-#[derive(Default)]
-struct ShutOut {
-    until: HashMap<i64, tokio::time::Instant>,
-    told: HashMap<i64, tokio::time::Instant>,
 }
 
 impl TelegramChat {
-    pub fn new(orchestrator: Bot, chat_id: i64, owner_id: i64, api_url: Option<String>) -> Self {
+    pub fn new(orchestrator: Bot, chat_id: i64) -> Self {
         Self {
             chat_id,
-            owner_id,
-            api_url,
             orchestrator: Throttled::new(orchestrator),
-            bots: RwLock::new(HashMap::new()),
-            shut_out: Default::default(),
         }
-    }
-
-    fn bot(&self, token: &str) -> Result<Bot> {
-        Ok(match &self.api_url {
-            Some(url) => Bot::with_base_url(token, url.clone())?,
-            None => Bot::new(token)?,
-        })
-    }
-
-    /// The agent's own bot, when `from` names one that is loaded and not shut out of the group.
-    /// `None` means the message goes out as the orchestrator.
-    async fn agent_bot(&self, from: From) -> Option<(i64, Throttled)> {
-        let From::Bot(id) = from else { return None };
-        let now = tokio::time::Instant::now();
-        if self
-            .shut_out
-            .lock()
-            .unwrap()
-            .until
-            .get(&id)
-            .is_some_and(|t| now < *t)
-        {
-            return None;
-        }
-        Some((id, self.bots.read().await.get(&id)?.clone()))
-    }
-
-    /// Telegram refused agent bot `id` for good (see [`refused`]): leave it alone for a while (its
-    /// agent speaks as the orchestrator), and tell the owner, at most once a day per bot, the one
-    /// thing that fixes it. Silent: only they can act on it, and not urgently, since nothing is
-    /// lost meanwhile.
-    async fn shut_out(&self, id: i64, bot: &Throttled, e: &fleet_telegram::TgError) {
-        let now = tokio::time::Instant::now();
-        let tell = {
-            let mut s = self.shut_out.lock().unwrap();
-            s.until.insert(id, now + SHUT_OUT_RETRY);
-            let due = s
-                .told
-                .get(&id)
-                .is_none_or(|t| now.duration_since(*t) >= SHUT_OUT_RETELL);
-            if due {
-                s.told.insert(id, now);
-            }
-            due
-        };
-        tracing::warn!(
-            bot = id,
-            "an agent bot may not write to the group ({e}); its agent speaks as the orchestrator"
-        );
-        if !tell {
-            return;
-        }
-        let name = match bot.bot().get_me().await {
-            Ok(me) => me.username.map(|u| format!("@{u}")),
-            Err(_) => None,
-        }
-        .unwrap_or_else(|| format!("agent bot {id}"));
-        let fix = match refused(e) {
-            Some(Refusal::BadToken) => format!(
-                "Its token no longer works: give {} a new token on the Agents page, or remove it.",
-                esc(&name)
-            ),
-            _ => format!(
-                "Add {} to the group as an admin and its agent speaks for itself again.",
-                esc(&name)
-            ),
-        };
-        let html = format!(
-            "⚠️ <b>{}</b> cannot post in this group (Telegram says: {}), so the orchestrator \
-             speaks for its agent. {fix}",
-            esc(&name),
-            esc(&clip(&e.to_string(), 200)),
-        );
-        let msg = SendMessage::new(self.chat_id, html).html().silent();
-        if let Err(e) = self.orchestrator.send_message(&msg).await {
-            tracing::warn!("telling the owner that {name} is shut out failed: {e:#}");
-        }
-    }
-
-    /// Bots whose button presses must be polled (agent bots; the orchestrator polls itself).
-    pub async fn agent_bots(&self) -> Vec<(i64, Bot)> {
-        self.bots
-            .read()
-            .await
-            .iter()
-            .map(|(id, t)| (*id, t.bot().clone()))
-            .collect()
     }
 }
 
@@ -243,7 +110,7 @@ impl Chat for TelegramChat {
     }
     async fn send(
         &self,
-        from: From,
+        _from: From,
         topic: Option<i64>,
         html: &str,
         keyboard: Keyboard,
@@ -263,15 +130,6 @@ impl Chat for TelegramChat {
         if let Some(r) = reply_to {
             msg = msg.reply_to(r);
         }
-        // An agent's bot that may not write here hands its message to the orchestrator, so a
-        // question, plan or post is never lost to a bot nobody added to the group.
-        if let Some((id, bot)) = self.agent_bot(from).await {
-            match bot.send_message(&msg).await {
-                Ok(m) => return Ok(m.message_id),
-                Err(e) if refused(&e).is_some() => self.shut_out(id, &bot, &e).await,
-                Err(e) => return Err(e.into()),
-            }
-        }
         Ok(self.orchestrator.send_message(&msg).await?.message_id)
     }
     // Through the orchestrator bot's rate limiter like any call to the group: it waits for room
@@ -285,19 +143,15 @@ impl Chat for TelegramChat {
             })
             .await?)
     }
-    // A hint renewed every few seconds: it only takes room under the sending bot's rate limit
-    // that is free right now (real messages come first), and backs off when Telegram asks to.
-    async fn typing(&self, from: From, topic: Option<i64>) -> Result<()> {
-        let agent = self.agent_bot(from).await;
-        let sender = match &agent {
-            Some((_, bot)) => bot.clone(),
-            None => self.orchestrator.clone(),
-        };
-        let limiter = sender.limiter(self.chat_id);
+    // A hint renewed every few seconds: it only takes room under the bot's rate limit that is
+    // free right now (real messages come first), and backs off when Telegram asks to.
+    async fn typing(&self, _from: From, topic: Option<i64>) -> Result<()> {
+        let limiter = self.orchestrator.limiter(self.chat_id);
         if !limiter.try_acquire() {
             return Ok(());
         }
-        match sender
+        match self
+            .orchestrator
             .bot()
             .send_chat_action(self.chat_id, topic, "typing")
             .await
@@ -306,55 +160,23 @@ impl Chat for TelegramChat {
                 limiter.block_for(Duration::from_secs(secs)).await;
                 Ok(())
             }
-            // The first sign of a bot nobody added to the group is often its "typing…", which
-            // comes before anything it says: the messages that follow go out as the orchestrator.
-            Err(e) if refused(&e).is_some() => match &agent {
-                Some((id, bot)) => {
-                    self.shut_out(*id, bot, &e).await;
-                    Ok(())
-                }
-                None => Err(e.into()),
-            },
             other => Ok(other?),
         }
     }
     async fn edit(
         &self,
-        from: From,
+        _from: From,
         message_id: i64,
         html: &str,
         keyboard: Keyboard,
     ) -> Result<()> {
         let m = markup(&keyboard);
-        let html = limit(html);
-        // The agent's message may have gone out as the orchestrator (its bot was shut out when
-        // it was sent), and only the bot that sent a message may edit it. So when the agent's
-        // bot cannot edit it, whatever Telegram's words for that, the orchestrator tries; a
-        // message that is really gone fails the same way for it. An edit is idempotent, so
-        // trying twice cannot say anything twice.
-        if let Some((id, bot)) = self.agent_bot(from).await {
-            match bot
-                .edit_message_text(
-                    self.chat_id,
-                    message_id,
-                    &html,
-                    Some(ParseMode::Html),
-                    m.as_ref(),
-                )
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(e) if refused(&e).is_some() => self.shut_out(id, &bot, &e).await,
-                Err(fleet_telegram::TgError::Api { code: 400, .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
         Ok(self
             .orchestrator
             .edit_message_text(
                 self.chat_id,
                 message_id,
-                &html,
+                &limit(html),
                 Some(ParseMode::Html),
                 m.as_ref(),
             )
@@ -362,7 +184,7 @@ impl Chat for TelegramChat {
     }
     async fn send_file(
         &self,
-        from: From,
+        _from: From,
         topic: Option<i64>,
         name: &str,
         bytes: Vec<u8>,
@@ -370,79 +192,11 @@ impl Chat for TelegramChat {
     ) -> Result<i64> {
         let caption =
             fleet_telegram::html::truncate_for_message(caption, fleet_telegram::MAX_CAPTION_LEN);
-        if let Some((id, bot)) = self.agent_bot(from).await {
-            match bot
-                .send_document(self.chat_id, topic, name, bytes.clone(), Some(&caption))
-                .await
-            {
-                Ok(m) => return Ok(m.message_id),
-                Err(e) if refused(&e).is_some() => self.shut_out(id, &bot, &e).await,
-                Err(e) => return Err(e.into()),
-            }
-        }
         Ok(self
             .orchestrator
             .send_document(self.chat_id, topic, name, bytes, Some(&caption))
             .await?
             .message_id)
-    }
-    async fn inspect_bot(&self, token: &str) -> Result<(i64, String)> {
-        let me = self
-            .bot(token)?
-            .get_me()
-            .await
-            .context("Telegram rejected this bot token")?;
-        Ok((me.id, me.username.unwrap_or_default()))
-    }
-    async fn add_bot(&self, bot_id: i64, token: &str) -> Result<()> {
-        self.bots
-            .write()
-            .await
-            .insert(bot_id, Throttled::new(self.bot(token)?));
-        // A bot given again (a new token, or the owner adding it once more after putting it in
-        // the group) is tried at once rather than after its wait.
-        self.shut_out.lock().unwrap().until.remove(&bot_id);
-        Ok(())
-    }
-    async fn set_bot_profile(&self, bot_id: i64, name: &str, description: &str) -> Result<()> {
-        let bot = self
-            .bots
-            .read()
-            .await
-            .get(&bot_id)
-            .map(|t| t.bot().clone())
-            .context("bot not loaded")?;
-        bot.set_my_name(name).await?;
-        bot.set_my_description(description).await?;
-        bot.set_my_short_description(&clip(description, 120))
-            .await?;
-        Ok(())
-    }
-    async fn request_bot(&self, name: &str, username: &str) -> Result<()> {
-        // A reply keyboard in the owner's private chat: `request_managed_bot` is refused in
-        // groups, so this is the one message the fleet does not send into its forum.
-        let text = format!(
-            "The fleet needs one more agent bot, so {} can work while the others are busy.\n\n\
-             Tap below and Telegram will create it — name and username are filled in, and I get \
-             the token myself. Nothing to copy.",
-            esc(name)
-        );
-        let msg = SendMessage::new(self.owner_id, text).html().reply_keyboard(
-            ReplyKeyboardMarkup::one_button(KeyboardButton::request_managed_bot(
-                "🤖 Create the bot",
-                1,
-                name,
-                username,
-            )),
-        );
-        self.orchestrator.send_message(&msg).await?;
-        Ok(())
-    }
-    async fn remove_bot(&self, bot_id: i64) {
-        self.bots.write().await.remove(&bot_id);
-        let mut s = self.shut_out.lock().unwrap();
-        s.until.remove(&bot_id);
-        s.told.remove(&bot_id);
     }
 }
 
@@ -457,16 +211,11 @@ pub async fn run_updates(o: Arc<Orchestrator>, bot: Bot, chat_id: i64) {
             .ok()
             .flatten()
             .and_then(|v| v.as_i64());
-    // `managed_bot` has to be named: Telegram sends every kind only for an *empty*
-    // allowed_updates, and this list is not empty. An older Bot API server — which
-    // `TELEGRAM_API_URL` is there to allow — rejects a value it does not know, and that would
-    // fail every poll rather than just this feature, so the first rejection drops it for good
-    // and the fleet carries on without the one-tap bot flow.
-    const WITH_BOTS: &[&str] = &["message", "callback_query", "managed_bot"];
-    const PLAIN: &[&str] = &["message", "callback_query"];
-    let mut kinds = WITH_BOTS;
+    // Named, so Telegram sends nothing else: `managed_bot` (a bot the owner created for the
+    // fleet) is left out on purpose, since agents have no bots any more.
+    const KINDS: &[&str] = &["message", "callback_query"];
     loop {
-        match bot.get_updates(offset, 50, kinds).await {
+        match bot.get_updates(offset, 50, KINDS).await {
             Ok(updates) => {
                 crate::integrations::report("telegram", "connected", None);
                 for u in updates {
@@ -482,18 +231,6 @@ pub async fn run_updates(o: Arc<Orchestrator>, bot: Bot, chat_id: i64) {
                 }
             }
             Err(e) => {
-                // Only a 400 means the request itself was wrong; a 409 (another poller) or a
-                // network error says nothing about whether the server knows `managed_bot`.
-                if kinds == WITH_BOTS
-                    && matches!(&e, fleet_telegram::TgError::Api { code: 400, .. })
-                {
-                    tracing::warn!(
-                        "this Bot API server does not accept the `managed_bot` update ({e}); \
-                         polling without it, so a new agent bot has to be added by hand"
-                    );
-                    kinds = PLAIN;
-                    continue;
-                }
                 tracing::warn!("telegram getUpdates failed: {e}");
                 crate::integrations::report("telegram", "error", Some(e.to_string()));
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -502,100 +239,7 @@ pub async fn run_updates(o: Arc<Orchestrator>, bot: Bot, chat_id: i64) {
     }
 }
 
-/// Polls agent bots for button presses on the messages they sent. Bots added later are picked
-/// up on the next round.
-pub async fn run_agent_bot_callbacks(o: Arc<Orchestrator>, chat: Arc<TelegramChat>, chat_id: i64) {
-    let mut running: HashMap<i64, tokio::task::JoinHandle<()>> = HashMap::new();
-    loop {
-        let bots = chat.agent_bots().await;
-        // Bots removed from the pool stop being polled with their (deleted) token.
-        running.retain(|id, h| {
-            let keep = bots.iter().any(|(b, _)| b == id);
-            if !keep {
-                h.abort();
-            }
-            keep
-        });
-        for (id, bot) in bots {
-            if running.get(&id).is_some_and(|h| !h.is_finished()) {
-                continue;
-            }
-            let o = o.clone();
-            running.insert(
-                id,
-                tokio::spawn(async move {
-                    let mut offset = None;
-                    loop {
-                        match bot.get_updates(offset, 50, &["callback_query"]).await {
-                            Ok(updates) => {
-                                for u in updates {
-                                    offset = Some(u.update_id + 1);
-                                    // Only button presses. allowed_updates does not drop updates
-                                    // queued before it took effect, and agent bots that are group
-                                    // admins receive every group message: handling those here
-                                    // would run the owner's commands once per agent bot.
-                                    if u.callback_query.is_some() {
-                                        handle_update(&o, &bot, chat_id, u).await;
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::debug!("agent bot {id} getUpdates failed: {e}");
-                                tokio::time::sleep(Duration::from_secs(10)).await;
-                            }
-                        }
-                    }
-                }),
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(30)).await;
-    }
-}
-
 async fn handle_update(o: &Arc<Orchestrator>, bot: &Bot, chat_id: i64, u: Update) {
-    if let Some(mb) = u.managed_bot {
-        // Only the owner's own bots: the update names who created it, and nobody else may add to
-        // the fleet's pool.
-        if mb.user.id != o.cfg.owner_id {
-            tracing::warn!("ignoring a managed bot created by {}", mb.user.id);
-            return;
-        }
-        // The token goes straight from Telegram into the vault; it is never logged and never
-        // shown, not even to the owner who caused it to exist.
-        let taken = match bot.get_managed_bot_token(mb.bot.id).await {
-            Ok(token) => crate::admin::adopt_managed_bot(o, mb.bot.id, &token).await,
-            Err(e) => Err(anyhow::anyhow!("Telegram would not give me its token: {e}")),
-        };
-        let reply = match taken {
-            Ok(said) => said,
-            Err(e) => {
-                // The owner has really made a bot, and it is now in their account counting
-                // against Telegram's cap on how many they may own. Releasing today's ask lets
-                // the fleet offer again rather than leave them with a bot it never took, and
-                // the message says the one thing they can do with it in the meantime.
-                crate::tasks::release_bot_ask(o).await;
-                tracing::warn!("adopting managed bot {} failed: {e:#}", mb.bot.id);
-                format!(
-                    "@{} was created but I could not take it into the pool: {e:#}\n\nIt is yours \
-                     either way. Either wait for me to offer again, or get its token from \
-                     @BotFather and paste it on the Agents page.",
-                    mb.bot.username.as_deref().unwrap_or("the new bot")
-                )
-            }
-        };
-        let _ = o
-            .chat
-            .send(
-                From::Orchestrator,
-                None,
-                &esc(&reply),
-                vec![],
-                None,
-                Notify::Silent,
-            )
-            .await;
-        return;
-    }
     if let Some(cb) = u.callback_query {
         if cb.from.id != o.cfg.owner_id {
             let _ = bot
@@ -791,7 +435,6 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
     }
     // The owner sees at once that the message arrived (a reaction) and that work is going on
     // ("typing…" until the agent's turn ends). Fire and forget: delivery never waits for it.
-    // In a task topic "typing…" comes from the agent who is working, not the orchestrator.
     let needs_you = match topic {
         Some(t) => needs_you_project(o, t).await?,
         None => None,
@@ -850,8 +493,7 @@ pub(crate) async fn owner_message(o: &Arc<Orchestrator>, msg: &Message) -> Resul
                 .await?;
             match task {
                 Some(task) => {
-                    let from = o.task_sender(&task).await;
-                    o.show_working(msg.message_id, from, Some(t), &task.id);
+                    o.show_working(msg.message_id, From::Orchestrator, Some(t), &task.id);
                     let r = tasks::deliver_as(
                         o,
                         &task,
@@ -1299,13 +941,9 @@ async fn status(o: &Orchestrator) -> Result<String> {
     let open: i64 = sqlx::query_scalar("select count(*) from human_items where state = 'open'")
         .fetch_one(&o.db)
         .await?;
-    let free_bots: i64 = sqlx::query_scalar("select count(*) from bots where agent_id is null")
-        .fetch_one(&o.db)
-        .await?;
-    s.push_str(&format!("\n<b>Tasks</b>: {active} active, {waiting} queued\n<b>Waiting on you</b>: {open}\n<b>Free bots</b>: {free_bots}"));
-    if free_bots < 2 {
-        s.push_str(" ⚠️ add bots on the web Agents page");
-    }
+    s.push_str(&format!(
+        "\n<b>Tasks</b>: {active} active, {waiting} queued\n<b>Waiting on you</b>: {open}"
+    ));
     Ok(s)
 }
 
@@ -1326,231 +964,5 @@ mod tests {
         assert!(matches!(callback("x|5|n").unwrap(), (5, Answer::Dismiss)));
         assert!(callback("zz|5|n").is_err());
         assert!(callback("h|x|1").is_err());
-    }
-
-    /// An agent bot nobody added to the group (what a managed bot is when Telegram creates it)
-    /// gets "chat not found" for everything it sends there. Its message goes out as the
-    /// orchestrator instead, the owner is told once, and the bot is left alone for a while.
-    #[tokio::test]
-    async fn a_bot_outside_the_group_hands_its_message_to_the_orchestrator() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let sent = |id: i64| {
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ok": true,
-                "result": {"message_id": id, "date": 0, "chat": {"id": -100, "type": "supergroup"}}
-            }))
-        };
-        Mock::given(method("POST"))
-            .and(path("/bot1:orch/sendMessage"))
-            .respond_with(sent(42))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/bot2:agent/sendMessage"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "ok": false, "error_code": 400, "description": "Bad Request: chat not found"
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/bot2:agent/getMe"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ok": true,
-                "result": {"id": 77, "is_bot": true, "first_name": "dev 2", "username": "dev_2_bot"}
-            })))
-            .mount(&server)
-            .await;
-        let orch = Bot::with_base_url("1:orch", server.uri()).unwrap();
-        let chat = TelegramChat::new(orch, -100, 1, Some(server.uri()));
-        chat.add_bot(9, "2:agent").await.unwrap();
-
-        let id = chat
-            .send(
-                From::Bot(9),
-                Some(5),
-                "plan ready",
-                vec![],
-                None,
-                Notify::Sound,
-            )
-            .await
-            .unwrap();
-        assert_eq!(id, 42, "the orchestrator's copy is the message");
-        // Again: the bot is not asked a second time, and the owner is not told twice.
-        chat.send(
-            From::Bot(9),
-            Some(5),
-            "a post",
-            vec![],
-            None,
-            Notify::Silent,
-        )
-        .await
-        .unwrap();
-
-        let calls = server.received_requests().await.unwrap();
-        let to = |p: &str| calls.iter().filter(|r| r.url.path() == p).count();
-        assert_eq!(
-            to("/bot2:agent/sendMessage"),
-            1,
-            "tried once, then left alone"
-        );
-        let orch_bodies: Vec<String> = calls
-            .iter()
-            .filter(|r| r.url.path() == "/bot1:orch/sendMessage")
-            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
-            .collect();
-        assert_eq!(
-            orch_bodies.len(),
-            3,
-            "two messages and one notice: {orch_bodies:?}"
-        );
-        let notices: Vec<&String> = orch_bodies
-            .iter()
-            .filter(|b| b.contains("as an admin"))
-            .collect();
-        assert_eq!(notices.len(), 1, "{orch_bodies:?}");
-        assert!(
-            notices[0].contains("@dev_2_bot"),
-            "it names the bot: {}",
-            notices[0]
-        );
-        assert!(
-            orch_bodies
-                .iter()
-                .any(|b| b.contains("plan ready") && b.contains("\"message_thread_id\":5")),
-            "the message keeps its topic: {orch_bodies:?}"
-        );
-
-        // Given again (the owner put it in the group, then added it once more), it is tried at
-        // once.
-        chat.add_bot(9, "2:agent").await.unwrap();
-        chat.send(From::Bot(9), None, "again", vec![], None, Notify::Silent)
-            .await
-            .unwrap();
-        let calls = server.received_requests().await.unwrap();
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|r| r.url.path() == "/bot2:agent/sendMessage")
-                .count(),
-            2
-        );
-    }
-
-    /// The other ways an agent's bot meets the group: editing a message the orchestrator sent
-    /// in its place, "typing…" from a bot nobody added, and a bot whose token was revoked. Each
-    /// lands with the orchestrator, and the owner is told the fix that applies.
-    #[tokio::test]
-    async fn edits_typing_and_a_revoked_token_fall_back_too() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let ok = |result: serde_json::Value| {
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"ok": true, "result": result}))
-        };
-        let message = |id: i64| serde_json::json!({"message_id": id, "date": 0, "chat": {"id": -100, "type": "supergroup"}});
-        let refusal = |code: u16, description: &str| {
-            ResponseTemplate::new(code).set_body_json(serde_json::json!({
-                "ok": false, "error_code": code, "description": description
-            }))
-        };
-        let me = |name: &str| {
-            ok(serde_json::json!({"id": 1, "is_bot": true, "first_name": name, "username": name}))
-        };
-        for (p, r) in [
-            ("/bot1:orch/sendMessage", ok(message(42))),
-            ("/bot1:orch/editMessageText", ok(serde_json::json!(true))),
-            (
-                "/bot3:edit/editMessageText",
-                refusal(400, "Bad Request: message can't be edited"),
-            ),
-            ("/bot3:edit/sendMessage", ok(message(7))),
-            (
-                "/bot4:typing/sendChatAction",
-                refusal(403, "Forbidden: bot is not a member of the supergroup chat"),
-            ),
-            ("/bot4:typing/getMe", me("typing_bot")),
-            ("/bot5:revoked/sendMessage", refusal(401, "Unauthorized")),
-            ("/bot5:revoked/getMe", refusal(401, "Unauthorized")),
-        ] {
-            Mock::given(method("POST"))
-                .and(path(p))
-                .respond_with(r)
-                .mount(&server)
-                .await;
-        }
-        let orch = Bot::with_base_url("1:orch", server.uri()).unwrap();
-        let chat = TelegramChat::new(orch, -100, 1, Some(server.uri()));
-        for (id, token) in [(3, "3:edit"), (4, "4:typing"), (5, "5:revoked")] {
-            chat.add_bot(id, token).await.unwrap();
-        }
-        let count = |calls: &[wiremock::Request], p: &str| {
-            calls.iter().filter(|r| r.url.path() == p).count()
-        };
-
-        // An edit the bot may not make is the orchestrator's, and shuts nothing out: the bot's
-        // next message is its own.
-        chat.edit(From::Bot(3), 77, "answered", vec![])
-            .await
-            .unwrap();
-        assert_eq!(
-            chat.send(From::Bot(3), None, "next", vec![], None, Notify::Silent)
-                .await
-                .unwrap(),
-            7
-        );
-        // "Typing…" refused: the bot is shut out before it says anything, and its first message
-        // goes out as the orchestrator.
-        chat.typing(From::Bot(4), Some(2)).await.unwrap();
-        assert_eq!(
-            chat.send(
-                From::Bot(4),
-                Some(2),
-                "first words",
-                vec![],
-                None,
-                Notify::Silent
-            )
-            .await
-            .unwrap(),
-            42
-        );
-        // A revoked token: the same, with the fix that applies to it.
-        assert_eq!(
-            chat.send(From::Bot(5), None, "lost?", vec![], None, Notify::Silent)
-                .await
-                .unwrap(),
-            42
-        );
-
-        let calls = server.received_requests().await.unwrap();
-        assert_eq!(count(&calls, "/bot1:orch/editMessageText"), 1);
-        assert_eq!(count(&calls, "/bot3:edit/sendMessage"), 1);
-        assert_eq!(count(&calls, "/bot4:typing/sendMessage"), 0);
-        let notices: Vec<String> = calls
-            .iter()
-            .filter(|r| r.url.path() == "/bot1:orch/sendMessage")
-            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
-            .filter(|b| b.contains("cannot post in this group"))
-            .collect();
-        assert_eq!(notices.len(), 2, "one per shut-out bot: {notices:?}");
-        assert!(
-            notices
-                .iter()
-                .any(|n| n.contains("@typing_bot") && n.contains("as an admin")),
-            "{notices:?}"
-        );
-        assert!(
-            notices
-                .iter()
-                .any(|n| n.contains("agent bot 5") && n.contains("a new token")),
-            "{notices:?}"
-        );
     }
 }

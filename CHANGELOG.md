@@ -29,7 +29,12 @@ below is one release. How to add to this file is in `CLAUDE.md`
   - **Once, after the update**, the old topics are deleted (what is still open in one is posted
     again where it now belongs first), and you are told in General. **Give the orchestrator bot
     the Delete messages admin right before updating**; without it, it asks once a day and waits.
-    Rolling back to the previous release works, but it makes topics again.
+    **Do not roll back past this release** unless you must: the data is safe, but the previous
+    release posts tasks' progress into General and makes topics again (`deploy/README.md` §8).
+- **Only the orchestrator's bot posts.** Agents' own Telegram bots are retired: no bot pool on
+  the Agents page, no button asking you to create one, no agent bot is read. Their records and
+  tokens are kept, unused (a rollback finds them); remove the bots from the group by hand when you
+  like. A proposal still waiting to unbind or remove a bot is refused when approved.
 - **Agents' requests go to triage first.** A fourth standing session, beside the brain, the
   secretary and the retrospective, reads every plan, question, permission prompt, `ask` and
   reply draft an agent makes, and settles what your standing orders cover (the answer says it was
@@ -55,7 +60,7 @@ below is one release. How to add to this file is in `CLAUDE.md`
     `FLEET_TRIAGE_MODEL` (sonnet), `FLEET_TRIAGE_EFFORT` (medium),
     `FLEET_TRIAGE_DEADLINE_MINUTES` (10), `FLEET_TRIAGE_DEADLINE_FYI_MINUTES` (120),
     `FLEET_TRIAGE_TURNS_PER_HOUR` (30), `FLEET_TRIAGE_DEBOUNCE_SECS` (20).
-  - Migration `0041_triage` (new columns and tables only).
+  - Migrations `0041_triage` and `0043_triage_event_data` (new columns and tables only).
 - **Agents act on merge requests and Jira themselves.** They comment, reply and approve on their
   merge requests and comment on their project's tickets without asking; a follow-up ticket they
   propose waits for your approval, and its key comes back to them. Only a reply on Slack or

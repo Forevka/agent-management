@@ -151,7 +151,7 @@ pub struct ReviewRow {
 // ---------------------------------------------------------------- requests
 
 /// The project's planner agent, created on first use the way the retrospective's is: by direct
-/// insert, with no bot (it never speaks) and a role no task or growth path hands out.
+/// insert, with a role no task or growth path hands out.
 async fn ensure_agent(o: &Orchestrator, project: &str) -> Result<String> {
     let id = agent_id(project);
     let name = clip(&format!("{project} planner"), 40);

@@ -43,7 +43,8 @@ function ItemRow({ i }: { i: TriageItem }) {
 /// The owner's standing orders for one scope: what triage may settle without them.
 function Orders({ d, reload }: { d: TriageT; reload: () => void }) {
   const [scope, setScope] = useState(EVERY)
-  const current = d.orders.find((o) => o.scope === scope)
+  // Orders saved empty count as not written: triage follows the default then, so it is shown.
+  const current = d.orders.find((o) => o.scope === scope && o.text.trim() !== '')
   const [text, setText] = useState<string | null>(null)
   const shown = text ?? current?.text ?? (scope === EVERY ? d.default_orders.replace(/^\[every project\] /, '') : '')
   return (

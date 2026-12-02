@@ -74,8 +74,8 @@ pub async fn find_agent(o: &Orchestrator, name_or_id: &str) -> Result<Option<Age
     )
 }
 
-/// Agent names show up in Telegram, bot profiles, summaries the owner approves and messages to
-/// other agents, so they are kept plain: 1-40 letters, digits, spaces and `_.-`.
+/// Agent names show up in Telegram, summaries the owner approves and messages to other agents,
+/// so they are kept plain: 1-40 letters, digits, spaces and `_.-`.
 pub fn check_agent_name(name: &str) -> Result<()> {
     let n = name.chars().count();
     ensure!(
@@ -88,7 +88,8 @@ pub fn check_agent_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Creates an agent identity with a free bot from the pool.
+/// Creates an agent identity. It has no Telegram bot of its own: only the orchestrator's bot
+/// posts, and nothing of a task's work goes to Telegram anyway.
 pub async fn create_agent(o: &Orchestrator, project: &str, new: &NewAgent) -> Result<AgentRow> {
     let name = new.name.trim();
     check_agent_name(name)?;
@@ -98,49 +99,22 @@ pub async fn create_agent(o: &Orchestrator, project: &str, new: &NewAgent) -> Re
     if find_agent(o, name).await?.is_some() {
         bail!("an agent named {name} already exists; reuse it or pick another name");
     }
-    let mut tx = o.db.begin().await?;
-    let bot: Option<(i64, String)> =
-        sqlx::query_as("select id, username from bots where agent_id is null order by id limit 1 for update skip locked")
-            .fetch_optional(&mut *tx)
-            .await?;
-    // An agent with no bot still works: it speaks as the orchestrator (`task_sender`), and its
-    // buttons are the orchestrator's, so they are even answered more reliably. A missing bot is
-    // therefore a cosmetic shortfall, not a reason to refuse the agent the fleet needs — so the
-    // agent is created either way, and the owner is asked for one more bot (at most daily, so
-    // the one send here costs a growing project a moment at most, and only once a day).
-    let Some((bot_id, username)) = bot else {
-        tx.rollback().await?;
-        let agent = create_agent_without_bot(o, project, name, &new.role).await?;
-        ask_for_bot(o, &agent.id, name).await;
-        return Ok(agent);
-    };
     let id = format!(
         "{}-{}",
         slugify(name),
         crate::web::random_token()[..6].to_lowercase()
     );
-    sqlx::query("insert into agents (id, name, role, project, bot_id) values ($1, $2, $3, $4, $5)")
+    sqlx::query("insert into agents (id, name, role, project) values ($1, $2, $3, $4)")
         .bind(&id)
         .bind(name)
         .bind(&new.role)
         .bind(project)
-        .bind(bot_id)
-        .execute(&mut *tx)
+        .execute(&o.db)
         .await?;
-    sqlx::query("update bots set agent_id = $2 where id = $1")
-        .bind(bot_id)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    let (display, description) = bot_profile(name, &new.role, project);
-    if let Err(e) = o.chat.set_bot_profile(bot_id, &display, &description).await {
-        tracing::warn!("renaming bot @{username} failed: {e:#}");
-    }
     o.audit(
         "orchestrator",
         "agent.create",
-        json!({"agent": id, "bot": username, "project": project}),
+        json!({"agent": id, "project": project}),
     )
     .await;
     Ok(sqlx::query_as("select * from agents where id = $1")
@@ -327,121 +301,6 @@ async fn project_has_room(o: &Orchestrator, project: &str) -> Result<bool> {
             && !crate::disk::held(n, project)
             && !crate::usage::held(n)
     }))
-}
-
-/// Creates an agent with no Telegram identity of its own; it speaks as the orchestrator.
-async fn create_agent_without_bot(
-    o: &Orchestrator,
-    project: &str,
-    name: &str,
-    role: &str,
-) -> Result<AgentRow> {
-    let id = format!(
-        "{}-{}",
-        slugify(name),
-        crate::web::random_token()[..6].to_lowercase()
-    );
-    sqlx::query("insert into agents (id, name, role, project) values ($1, $2, $3, $4)")
-        .bind(&id)
-        .bind(name)
-        .bind(role)
-        .bind(project)
-        .execute(&o.db)
-        .await?;
-    o.audit(
-        "orchestrator",
-        "agent.create",
-        json!({"agent": id, "bot": Value::Null, "project": project}),
-    )
-    .await;
-    Ok(sqlx::query_as("select * from agents where id = $1")
-        .bind(&id)
-        .fetch_one(&o.db)
-        .await?)
-}
-
-/// Asks the owner for one more agent bot, at most once a day.
-///
-/// The ask is a Telegram button that creates the bot and hands it to the orchestrator to manage
-/// (see [`Chat::request_bot`]); the owner never sees a token. It is rate-limited because the
-/// fleet may grow several botless agents in a row, and because the owner may simply have hit
-/// Telegram's cap on how many bots one account can own.
-async fn ask_for_bot(o: &Orchestrator, agent_id: &str, for_agent: &str) {
-    const KEY: &str = "bot_pool_asked_on";
-    // Claiming the day and reading it back is one statement, so two agents created at once ask
-    // once between them. The day is claimed even if the send then fails, because the usual
-    // reason it fails (no private chat with the bot, or Telegram's cap on owned bots) will not
-    // have changed by the next task.
-    let claimed: Option<String> = sqlx::query_scalar(
-        "insert into kv (key, value)
-         values ($1, to_jsonb(to_char(now() at time zone $2, 'YYYY-MM-DD')))
-         on conflict (key) do update set value = excluded.value
-           where kv.value <> excluded.value
-         returning value->>0",
-    )
-    .bind(KEY)
-    .bind(&o.cfg.secretary.timezone)
-    .fetch_optional(&o.db)
-    .await
-    .unwrap_or(None);
-    if claimed.is_none() {
-        return;
-    }
-    let username = suggested_bot_username(for_agent, &crate::web::random_token()[..4]);
-    // Remembered so the bot that arrives goes to the agent the owner was told about, rather
-    // than to whichever botless agent happens to be oldest (see `admin::adopt_managed_bot`).
-    let _ = sqlx::query(
-        "insert into kv (key, value) values ($1, $2)
-         on conflict (key) do update set value = $2",
-    )
-    .bind(ASKED_FOR)
-    .bind(json!(agent_id))
-    .execute(&o.db)
-    .await;
-    // Not fatal: the agent works without a bot, so a failed ask only costs it its own face.
-    if let Err(e) = o.chat.request_bot(for_agent, &username).await {
-        tracing::info!("asking the owner for an agent bot failed: {e:#}");
-    }
-}
-
-/// A username Telegram will accept for a new bot: lowercase, ending in `bot`, and unlikely to be
-/// taken. `salt` keeps a second attempt for the same agent from colliding with the first.
-///
-/// **At most 32 characters**, which Telegram enforces. An agent name may be 40 on its own
-/// (`check_agent_name`), so the name is the part that gets truncated — the `fleet_` prefix, the
-/// salt and the `bot` suffix all have to survive or the name is unusable.
-fn suggested_bot_username(for_agent: &str, salt: &str) -> String {
-    const MAX: usize = 32;
-    let salt = salt.to_lowercase();
-    let fixed = "fleet_".len() + 1 + salt.len() + "bot".len();
-    let mut name = slugify(for_agent).replace('-', "_");
-    name.truncate(MAX.saturating_sub(fixed));
-    // A trailing `_` would leave `fleet_alice__ab12bot`; harmless, but ugly in a message the
-    // owner reads.
-    let name = name.trim_end_matches('_');
-    format!("fleet_{name}_{salt}bot")
-}
-
-/// `kv` key holding the id of the agent the owner's outstanding bot ask was made for.
-pub const ASKED_FOR: &str = "bot_pool_asked_for";
-
-/// Gives back today's bot ask, so the fleet may offer again before tomorrow.
-///
-/// Used when the owner did tap the button and a bot really was created, but the fleet could not
-/// take it in: holding the day then would leave them with a bot nothing uses and no second
-/// chance until the next one.
-pub async fn release_bot_ask(o: &Orchestrator) {
-    let _ = sqlx::query("delete from kv where key = 'bot_pool_asked_on'")
-        .execute(&o.db)
-        .await;
-}
-
-/// The Telegram name and description of an agent's bot.
-pub fn bot_profile(name: &str, role: &str, project: &str) -> (String, String) {
-    (
-        format!("{name} · {role}"),
-        format!("Fleet agent {name}: {role} for project {project}."),
-    )
 }
 
 pub async fn create_task(o: &Arc<Orchestrator>, req: CreateTask) -> Result<TaskRow> {
@@ -2747,32 +2606,7 @@ mod tests {
 
 #[cfg(test)]
 mod growth_tests {
-    use super::{agent_name_base, suggested_bot_username};
-
-    #[test]
-    fn a_suggested_bot_username_is_one_telegram_accepts() {
-        // Telegram's rules: at most 32 characters, and it must end in `bot`.
-        let ordinary = suggested_bot_username("Alice 2", "AB12");
-        assert_eq!(ordinary, "fleet_alice_2_ab12bot");
-        // An agent name may be 40 characters on its own, so the name is what gives way. The
-        // prefix, the salt and the suffix must all still be there, or the bot cannot be made.
-        let long = suggested_bot_username(&"a".repeat(40), "CDEF");
-        assert_eq!(long.len(), 32, "{long} must fit Telegram's limit");
-        assert!(
-            long.starts_with("fleet_") && long.ends_with("cdefbot"),
-            "{long}"
-        );
-        for name in ["Alice 2", &"a".repeat(40), "x", "Bob-the-Builder", "r2d2"] {
-            let u = suggested_bot_username(name, "0f9e");
-            assert!(u.len() <= 32, "{u} is {} characters", u.len());
-            assert!(u.ends_with("bot"), "{u}");
-            assert!(
-                u.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
-                "{u} has a character Telegram will not take"
-            );
-        }
-    }
+    use super::agent_name_base;
 
     #[test]
     fn a_grown_agent_is_numbered_from_the_first_of_its_kind() {

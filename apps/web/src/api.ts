@@ -393,7 +393,6 @@ export type Integration = {
     account?: string | null
     last_read?: string | null
     projects?: { slug: string; name: string; key: string | null; color: string }[]
-    bots?: number
     link?: string
     nodes?: number | unknown[]
     installed?: number
@@ -763,12 +762,10 @@ export type Agents = {
     name: string
     role: string
     project: string | null
-    bot: number | null
     preferred_node: string | null
     model: string | null
     effort: string | null
   }[]
-  bots: { id: number; username: string; agent: string | null }[]
   efforts: string[]
   default_model: string
   suggested_models: string[]

@@ -171,10 +171,6 @@ async fn announce_with(
     task: Option<&TaskRow>,
     quiet: bool,
 ) -> Result<()> {
-    let from = match task {
-        Some(t) => o.task_sender(t).await,
-        None => From::Orchestrator,
-    };
     let task_ref = task
         .map(|t| format!(" · <b>{}</b>", esc(&t.id)))
         .unwrap_or_default();
@@ -358,7 +354,14 @@ async fn announce_with(
     };
     let msg = o
         .chat
-        .send(from, Some(topic), &html, keyboard, None, notify)
+        .send(
+            From::Orchestrator,
+            Some(topic),
+            &html,
+            keyboard,
+            None,
+            notify,
+        )
         .await?;
     let state: String =
         sqlx::query_scalar("update human_items set tg_msg = $2 where id = $1 returning state")
@@ -366,7 +369,7 @@ async fn announce_with(
             .bind(msg)
             .fetch_one(&o.db)
             .await?;
-    settle_late_copy(o, from, row.id, msg, &state).await;
+    settle_late_copy(o, row.id, msg, &state).await;
     Ok(())
 }
 
@@ -475,12 +478,12 @@ async fn edit_reply(o: &Orchestrator, id: i64, text: &str) -> Result<String> {
 
 /// A copy recorded after its item was already answered or cancelled (the owner was quick, or
 /// the run ended meanwhile) missed the update of all copies: it gets the outcome here.
-async fn settle_late_copy(o: &Orchestrator, from: From, id: i64, msg: i64, state: &str) {
+async fn settle_late_copy(o: &Orchestrator, id: i64, msg: i64, state: &str) {
     if state == "open" {
         return;
     }
     let html = format!("<b>Q-{id}</b> is {}.", esc(state));
-    if let Err(e) = o.chat.edit(from, msg, &html, vec![]).await {
+    if let Err(e) = o.chat.edit(From::Orchestrator, msg, &html, vec![]).await {
         tracing::debug!("updating a late copy of Q-{id} failed: {e:#}");
     }
 }
@@ -1109,17 +1112,9 @@ pub fn retire_copies(o: &Arc<Orchestrator>, rows: Vec<HumanItemRow>, outcome: &s
     };
     tokio::spawn(async move {
         for row in rows {
-            // All copies of an item were sent by the same bot: its task's, or the orchestrator.
-            let from = match &row.task_id {
-                Some(t) => match o.task(t).await {
-                    Ok(Some(task)) => o.task_sender(&task).await,
-                    _ => From::Orchestrator,
-                },
-                None => From::Orchestrator,
-            };
             let html = format!("{icon} <b>Q-{}</b> {}", row.id, esc(&clip(&outcome, 500)));
             for msg in row.tg_msg.iter().chain(&row.tg_msgs) {
-                if let Err(e) = o.chat.edit(from, *msg, &html, vec![]).await {
+                if let Err(e) = o.chat.edit(From::Orchestrator, *msg, &html, vec![]).await {
                     tracing::debug!("updating a copy of Q-{} failed: {e:#}", row.id);
                 }
             }
@@ -1404,7 +1399,11 @@ pub async fn remind(o: &Orchestrator) -> Result<()> {
         return Ok(());
     }
     let due: Vec<HumanItemRow> = sqlx::query_as(
+        // What triage holds has not been put to the owner yet, and what it put on a card is
+        // reminded of with the card, at most once a day (`triage::remind`): only a request on a
+        // message of its own is reminded of here.
         "select * from human_items where state = 'open' and blocking
+         and (route is distinct from 'triage' or tg_msg is not null)
          and coalesce(reminded_at, created_at) < now() - make_interval(mins => $1::int)
          and not (kind = 'admin_change' and created_at < now() - make_interval(hours => $2::int))",
     )

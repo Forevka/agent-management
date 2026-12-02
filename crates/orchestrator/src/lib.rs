@@ -2,7 +2,7 @@
 //!
 //! It keeps all state in Postgres, talks to nodes over the iroh control link, to the owner
 //! through Telegram (behind the [`Chat`] trait, so the core is testable without Telegram), and
-//! serves a small web UI for plans, projects, secrets, nodes and bots.
+//! serves a small web UI for plans, projects, secrets, nodes and agents.
 
 // Query results are read into tuples matching each SELECT; naming every one would add types
 // that are used exactly once.

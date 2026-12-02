@@ -396,7 +396,7 @@ pub struct AdminArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AdminCmd {
-    /// Read the fleet's setup: projects, project <slug>, agents [project], bots, nodes,
+    /// Read the fleet's setup: projects, project <slug>, agents [project], nodes,
     /// node <id|name>, secrets, secret <folder>, status, items. Never shows secret values.
     Show {
         what: String,
@@ -434,10 +434,8 @@ pub enum AdminCmd {
     },
     /// Propose removing a Slack channel from a project.
     ChannelRemove { project: String, channel: String },
-    /// Propose renaming an agent (its bot's Telegram name follows).
+    /// Propose renaming an agent.
     AgentRename { agent: String, name: String },
-    /// Propose giving an agent's bot back to the pool.
-    AgentUnbind { agent: String },
     /// Propose removing an agent that has no active tasks.
     AgentRemove { agent: String },
     /// Propose an agent's default Claude model and effort ("" goes back to the default).
@@ -449,8 +447,6 @@ pub enum AdminCmd {
         #[arg(long)]
         effort: Option<String>,
     },
-    /// Propose removing a free bot from the pool.
-    BotRemove { bot: String },
     /// Propose new settings for a node. Tokens and API keys are set on the web only.
     /// The rest of the Claude command (program, other arguments) is set on the web only.
     NodeSet {
@@ -1574,7 +1570,6 @@ fn admin_call(a: AdminArgs) -> Result<(&'static str, Value)> {
         AdminCmd::AgentRename { agent, name } => {
             propose("agent_rename", json!({"agent": agent, "name": name}))
         }
-        AdminCmd::AgentUnbind { agent } => propose("agent_unbind", json!({"agent": agent})),
         AdminCmd::AgentRemove { agent } => propose("agent_remove", json!({"agent": agent})),
         AdminCmd::AgentSet {
             agent,
@@ -1584,7 +1579,6 @@ fn admin_call(a: AdminArgs) -> Result<(&'static str, Value)> {
             "agent_settings",
             json!({"agent": agent, "model": model, "effort": effort}),
         ),
-        AdminCmd::BotRemove { bot } => propose("bot_remove", json!({"bot": bot})),
         AdminCmd::NodeSet {
             node,
             model,

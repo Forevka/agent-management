@@ -1661,7 +1661,14 @@ enum Move {
 /// Moves an item's ticket in Jira, once per kind of move: a failure (no such transition in this
 /// project's workflow, Jira down) is said in the task's topic and audited, and not retried.
 async fn move_in_jira(o: &Arc<Orchestrator>, id: i64, m: Move, mr: Option<String>) {
-    let (col, names, label): (&str, &[&str], &str) = match m {
+    let (col, _, label) = targets(m);
+    move_claimed(o, id, m, mr, col, label).await
+}
+
+/// Where a move goes: the item's column that claims it, the transitions tried in order, and what
+/// it is called.
+fn targets(m: Move) -> (&'static str, &'static [&'static str], &'static str) {
+    match m {
         Move::Progress => (
             "jira_progress_at",
             &["In Progress", "Start Progress", "Start progress", "Doing"],
@@ -1678,7 +1685,18 @@ async fn move_in_jira(o: &Arc<Orchestrator>, id: i64, m: Move, mr: Option<String
             ],
             "In Review",
         ),
-    };
+    }
+}
+
+/// The work of [`move_in_jira`] once `targets` named the move.
+async fn move_claimed(
+    o: &Arc<Orchestrator>,
+    id: i64,
+    m: Move,
+    mr: Option<String>,
+    col: &str,
+    label: &str,
+) {
     // A ticket someone else holds in Jira is theirs to move: the owner put it on the roadmap to
     // have it worked on, not to take it over in the tracker. Decided before the move is claimed,
     // so a ticket the owner takes over later can still be moved by a later step. One nobody holds
@@ -1766,7 +1784,7 @@ async fn move_in_jira(o: &Arc<Orchestrator>, id: i64, m: Move, mr: Option<String
             (Move::Review, Some(mr)) => format!("its merge request is out for review ({mr})"),
             (Move::Review, None) => "its work is out for review".to_owned(),
         };
-        crate::triage::event(
+        crate::triage::event_with(
             o,
             "jira",
             None,
@@ -1780,10 +1798,37 @@ async fn move_in_jira(o: &Arc<Orchestrator>, id: i64, m: Move, mr: Option<String
                     .unwrap_or_default(),
                 status = status.as_deref().unwrap_or("unknown"),
             ),
+            // So the roadmap can make the fixed move itself if triage never reads it.
+            Some(json!({"roadmap_item": i.id, "move": match m {
+                Move::Progress => "progress",
+                Move::Review => "review",
+            }})),
         )
         .await;
         return;
     }
+    transition(o, &i, m, mr).await;
+}
+
+/// Triage never read where a ticket should go (it was turned off, or cannot run): the fixed move
+/// after all, as without triage. The merge request's link went on the ticket already.
+pub(crate) async fn take_back(o: &Arc<Orchestrator>, id: i64, m: &str) {
+    let m = match m {
+        "progress" => Move::Progress,
+        "review" => Move::Review,
+        _ => return,
+    };
+    match item(o, id).await {
+        Ok(i) => transition(o, &i, m, None).await,
+        Err(e) => tracing::warn!("roadmap item {id} to move: {e:#}"),
+    }
+}
+
+/// Moves the ticket to the first of the move's transitions the project's workflow has (and puts
+/// a merge request's link on it), says so on the task's page and audits it. Once: the item's
+/// column was claimed by the caller.
+async fn transition(o: &Arc<Orchestrator>, i: &ItemRow, m: Move, mr: Option<String>) {
+    let (_, names, label) = targets(m);
     let outcome: Result<String> = async {
         let j = crate::jira::for_project(o, &i.project).await?;
         let moved = j.transition_any(&i.jira_key, names).await?;

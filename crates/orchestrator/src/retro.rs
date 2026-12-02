@@ -1166,11 +1166,6 @@ pub async fn make_task(o: &Arc<Orchestrator>, id: i64) -> Result<String> {
 
 /// The agent that works on the fleet itself, by name. An existing implementor of that project is
 /// reused, so it keeps what it has learned about this codebase; otherwise one is made.
-///
-/// It takes a pool bot when one is free, and does without when none is — the owner's tap must not
-/// fail because every bot is taken. That fallback now lives in [`tasks::create_agent`], which
-/// every grown agent shares: an agent with no bot speaks as the orchestrator, and the owner is
-/// asked for one more bot in the background.
 async fn mechanic(o: &Arc<Orchestrator>, project: &str) -> Result<String> {
     let existing: Option<String> = sqlx::query_scalar(
         "select name from agents where project = $1 and role = 'implementor' order by id limit 1",

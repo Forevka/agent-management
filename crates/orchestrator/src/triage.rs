@@ -182,13 +182,27 @@ pub async fn event(
     project: Option<&str>,
     text: &str,
 ) {
+    event_with(o, kind, item, project, text, None).await
+}
+
+/// [`event`], with what it stands for, for the code that takes it back if triage never reads
+/// it (`jira_back`).
+pub async fn event_with(
+    o: &Orchestrator,
+    kind: &str,
+    item: Option<i64>,
+    project: Option<&str>,
+    text: &str,
+    data: Option<Value>,
+) {
     if let Err(e) = sqlx::query(
-        "insert into triage_events (kind, item_id, project, text) values ($1, $2, $3, $4)",
+        "insert into triage_events (kind, item_id, project, text, data) values ($1, $2, $3, $4, $5)",
     )
     .bind(kind)
     .bind(item)
     .bind(project)
     .bind(text)
+    .bind(data)
     .execute(&o.db)
     .await
     {
@@ -212,6 +226,7 @@ pub async fn run(o: Arc<Orchestrator>) {
 pub async fn tick(o: &Arc<Orchestrator>) -> Result<()> {
     hygiene(o).await?;
     fallback(o).await?;
+    jira_back(o).await?;
     close_settled_cards(o).await?;
     if enabled(o).await {
         open_cards_event(o).await?;
@@ -240,6 +255,28 @@ async fn hygiene(o: &Orchestrator) -> Result<()> {
     .bind(TRIAGE_TASK)
     .execute(&o.db)
     .await?;
+    Ok(())
+}
+
+/// Where a roadmap ticket goes was handed to triage (`roadmap::move_in_jira`); while triage is off
+/// or cannot run, nobody would read it, so the roadmap makes its fixed move after all.
+async fn jira_back(o: &Arc<Orchestrator>) -> Result<()> {
+    if enabled(o).await && runnable(o).await {
+        return Ok(());
+    }
+    // Claimed as sent in one statement, so one hand-back happens once.
+    let back: Vec<Value> = sqlx::query_scalar(
+        "update triage_events set sent_at = now()
+          where kind = 'jira' and sent_at is null and data is not null
+          returning data",
+    )
+    .fetch_all(&o.db)
+    .await?;
+    for d in back {
+        if let (Some(item), Some(m)) = (d["roadmap_item"].as_i64(), d["move"].as_str()) {
+            crate::roadmap::take_back(o, item, m).await;
+        }
+    }
     Ok(())
 }
 
@@ -667,8 +704,9 @@ pub fn permission_denial() -> Value {
 }
 
 /// Moves a ticket in Jira: triage's call when work on it moves (the roadmap tells it, see
-/// `roadmap::move_in_jira`). Within the named project's key, at once, audited as the owner's
-/// by way of triage.
+/// `roadmap::move_in_jira`). Only a ticket on the roadmap that the fleet works on (a task is
+/// linked to it): triage reads what agents wrote all day, so it moves nothing else. Within the
+/// named project's key, at once, audited as the owner's by way of triage.
 async fn jira_move(o: &Orchestrator, args: &Value) -> Result<String> {
     let project = args["project"].as_str().context("project required")?.trim();
     let issue = args["issue"].as_str().context("issue required")?.trim();
@@ -679,6 +717,18 @@ async fn jira_move(o: &Orchestrator, args: &Value) -> Result<String> {
     ensure!(
         !to.is_empty(),
         "say where to: the transition or status name"
+    );
+    let ours: bool = sqlx::query_scalar(
+        "select exists(select 1 from roadmap_items
+                        where project = $1 and jira_key = $2 and task_id is not null)",
+    )
+    .bind(project)
+    .bind(issue)
+    .fetch_one(&o.db)
+    .await?;
+    ensure!(
+        ours,
+        "{issue} is not a roadmap ticket the fleet works on in {project}: only those are yours to move"
     );
     let j = crate::jira::for_project(o, project).await?;
     j.transition(issue, to).await?;
@@ -776,20 +826,93 @@ fn option_answer(row: &HumanItemRow, spec: &str) -> Result<Answer> {
             Some(r) => Answer::Text(r.to_owned()),
             None => Answer::Deny,
         },
-        ("ask" | "question", "choice") => Answer::Choice(
-            rest.and_then(|r| r.parse().ok())
-                .context("choice needs its number: \"choice: 1\"")?,
-        ),
-        ("ask" | "question", "text") => Answer::Text(
-            rest.filter(|r| !r.is_empty())
-                .context("text needs the words: \"text: ...\"")?
-                .to_owned(),
-        ),
+        ("ask" | "question", "choice") => {
+            let n: usize = rest
+                .and_then(|r| r.parse().ok())
+                .context("choice needs its number: \"choice: 0\" (the first)")?;
+            let offered = choices(row)?;
+            ensure!(
+                n < offered.len(),
+                "Q-{}: there is no choice {n}; it offers {} (counted from 0)",
+                row.id,
+                offered.len()
+            );
+            Answer::Choice(n)
+        }
+        ("ask" | "question", "text") => {
+            choices(row)?;
+            Answer::Text(
+                rest.filter(|r| !r.is_empty())
+                    .context("text needs the words: \"text: ...\"")?
+                    .to_owned(),
+            )
+        }
         ("slack_reply", "accept") => Answer::Accept,
         ("slack_reply", "dismiss") => Answer::Dismiss,
         (kind, _) => bail!("Q-{}: a {kind} cannot be answered with {spec:?}", row.id),
     })
 }
+
+/// What an `ask` or a one-question `question` offers to choose from. A question of several parts
+/// is answered on the web, part by part, so a card cannot answer it.
+fn choices(row: &HumanItemRow) -> Result<Vec<String>> {
+    let p = &row.payload.0;
+    if row.kind == "ask" {
+        return Ok(p["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o.as_str().map(str::to_owned))
+            .collect());
+    }
+    let qs = p["input"]["questions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    ensure!(
+        qs.len() == 1,
+        "Q-{} asks {} questions: pass it to the owner, who answers them on the web",
+        row.id,
+        qs.len()
+    );
+    Ok(qs[0]["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["label"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// What an option does to one request, in the owner's words, for the card.
+fn effect(row: &HumanItemRow, spec: &str) -> String {
+    let (word, rest) = spec
+        .split_once(':')
+        .map(|(w, r)| (w.trim(), r.trim()))
+        .unwrap_or((spec.trim(), ""));
+    match (row.kind.as_str(), word) {
+        ("plan", "approve") => "approve the plan".into(),
+        ("plan", "revise") => format!("send the plan back: “{rest}”"),
+        ("permission", "allow") => "allow it".into(),
+        ("permission", "deny") if rest.is_empty() => "deny it".into(),
+        ("permission", "deny") => format!("deny it: “{rest}”"),
+        (_, "choice") => {
+            let label = rest
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| choices(row).ok()?.get(n).cloned())
+                .unwrap_or_else(|| rest.to_owned());
+            format!("answer “{label}”")
+        }
+        (_, "text") => format!("answer “{rest}”"),
+        ("slack_reply", "accept") => "send the reply as you".into(),
+        ("slack_reply", "dismiss") => "drop the reply".into(),
+        _ => spec.to_owned(),
+    }
+}
+
+/// The longest a card may be (Telegram cuts a message at 4096 characters; its tags count here,
+/// so this errs on the short side): a card cut short would hide what its buttons do.
+const CARD_MAX_CHARS: usize = 3800;
 
 /// Composes a card and puts it in front of the owner, in its project's "needs you". Every request
 /// on it must be one triage holds, open, not shown to the owner yet, of one project, its task not
@@ -876,9 +999,44 @@ async fn card(o: &Arc<Orchestrator>, args: &Value) -> Result<String> {
             option_answer(row, spec)?;
             normalised.insert(id.to_string(), json!(spec.trim()));
         }
-        ensure!(!normalised.is_empty(), "option {label:?} answers nothing");
+        // Every option answers every request: a press that left one open would leave it with
+        // nobody (off triage's hands, and its card closed).
+        ensure!(
+            normalised.len() == rows.len(),
+            "option {label:?} must answer every request on the card ({} of {})",
+            normalised.len(),
+            rows.len()
+        );
         stored.push(json!({"label": label, "answers": normalised}));
     }
+    // One reply in the owner's name per card: its words are shown whole, and two would not fit.
+    ensure!(
+        rows.iter().filter(|r| r.kind == "slack_reply").count() <= 1,
+        "a card carries at most one reply to send as the owner: card the others on their own"
+    );
+    // What the owner will read, checked before anything is claimed: a card too long to show
+    // whole is refused rather than cut.
+    let preview = CardRow {
+        id: 0,
+        project: project.clone(),
+        items: ids.clone(),
+        text: text.clone(),
+        options: sqlx::types::Json(json!(stored)),
+        state: "open".into(),
+        tg_msg: None,
+        created_by: "triage".into(),
+        reminded_at: None,
+        reminders: 0,
+        answer: None,
+        created_at: chrono::Utc::now(),
+        closed_at: None,
+    };
+    let (html, _) = render_card(o, &preview).await?;
+    ensure!(
+        html.chars().count() <= CARD_MAX_CHARS,
+        "the card would be {} characters, more than Telegram shows ({CARD_MAX_CHARS}): fewer requests or shorter words",
+        html.chars().count()
+    );
     // The requests are claimed for the card in one statement: one triage meanwhile passed, or
     // the owner answered, is not put on a card behind their back.
     let mut tx = o.db.begin().await?;
@@ -948,13 +1106,22 @@ async fn render_card(o: &Orchestrator, card: &CardRow) -> Result<(String, crate:
             }
             None => None,
         };
+        let link = crate::web::magic_link(o, &format!("/items/{}", row.id)).await?;
         html.push_str(&format!(
-            "\n\n<b>Q-{}</b> {} from {}: {}",
+            "\n\n<a href=\"{}\"><b>Q-{}</b></a> {} from {}: {}",
+            esc(&link),
             row.id,
             esc(&row.kind),
             esc(agent.as_deref().unwrap_or("an agent")),
             esc(&clip(&crate::web::item_summary(&row), 300))
         ));
+        // What a permission would let it do, not only the tool's name.
+        if row.kind == "permission" {
+            html.push_str(&format!(
+                "\n<code>{}</code>",
+                esc(&clip(&human::shown(&row.payload.0).to_string(), 400))
+            ));
+        }
         if row.kind == "slack_reply" {
             html.push_str(&format!(
                 "\n<i>Sent as you, word for word:</i>\n<blockquote expandable>{}</blockquote>",
@@ -965,8 +1132,37 @@ async fn render_card(o: &Orchestrator, card: &CardRow) -> Result<(String, crate:
             ));
         }
     }
+    // Each button's effect on each request, in words: a label is triage's, the effect is what
+    // the press does.
+    let rows: Vec<HumanItemRow> = {
+        let mut v = Vec::new();
+        for id in &card.items {
+            v.push(human::item(o, *id).await?);
+        }
+        v
+    };
+    html.push_str("\n\n<b>Buttons</b>");
+    for opt in card.options.0.as_array().into_iter().flatten() {
+        let effects: Vec<String> = opt["answers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(q, spec)| {
+                let row = rows.iter().find(|r| r.id.to_string() == *q)?;
+                Some(format!(
+                    "Q-{q}: {}",
+                    effect(row, spec.as_str().unwrap_or_default())
+                ))
+            })
+            .collect();
+        html.push_str(&format!(
+            "\n• <b>{}</b>: {}",
+            esc(opt["label"].as_str().unwrap_or("?")),
+            esc(&effects.join(" · "))
+        ));
+    }
     html.push_str("\n\n<i>Reply to this card to answer it in your own words.</i>");
-    let mut kb: crate::chat::Keyboard = card
+    let kb: crate::chat::Keyboard = card
         .options
         .0
         .as_array()
@@ -980,12 +1176,6 @@ async fn render_card(o: &Orchestrator, card: &CardRow) -> Result<(String, crate:
             )]
         })
         .collect();
-    if let Some(first) = card.items.first() {
-        kb.push(vec![Button::url(
-            "Open on the web",
-            crate::web::magic_link(o, &format!("/items/{first}")).await?,
-        )]);
-    }
     Ok((html, kb))
 }
 
@@ -1074,6 +1264,22 @@ pub async fn press(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
         .bind(json!({"option": i, "label": label, "results": results}))
         .execute(&o.db)
         .await?;
+    // A request the press could not answer is not left with nobody (its card closed, triage's
+    // hands off it): it is put to the owner on its own.
+    let mut left = Vec::new();
+    for q in &card.items {
+        let row = human::item(o, *q).await?;
+        if row.state == "open" {
+            sqlx::query("update human_items set carded_at = null where id = $1 and state = 'open'")
+                .bind(row.id)
+                .execute(&o.db)
+                .await?;
+            if let Err(e) = show_owner(o, &row, "a card's press did not answer it").await {
+                tracing::warn!("showing Q-{} after C-{id} failed: {e:#}", row.id);
+            }
+            left.push(format!("Q-{}", row.id));
+        }
+    }
     close_message(o, &card, &format!("✅ You chose: {label}")).await;
     event(
         o,
@@ -1083,7 +1289,14 @@ pub async fn press(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
         &format!("C-{id}: the owner chose \"{label}\". {}", results.join(" ")),
     )
     .await;
-    Ok(format!("C-{id}: {label}"))
+    Ok(if left.is_empty() {
+        format!("C-{id}: {label}")
+    } else {
+        format!(
+            "C-{id}: {label}. Not answered by it, so put to you on their own: {}",
+            left.join(", ")
+        )
+    })
 }
 
 /// The card's message, closed: what it showed, and how it ended, without its buttons.
@@ -1149,6 +1362,14 @@ pub async fn card_reply(o: &Arc<Orchestrator>, card: &CardRow, text: &str) -> Re
             .await;
             return Ok(said);
         }
+    }
+    // Triage off (or unable to run) would never read it: the owner is told how else to answer.
+    if !(enabled(o).await && runnable(o).await) {
+        return Ok(format!(
+            "Triage is not running, so nobody would read that: press one of C-{}'s buttons, or \
+             answer each request on the web.",
+            card.id
+        ));
     }
     event(
         o,

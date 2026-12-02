@@ -274,10 +274,10 @@ pub async fn json(o: &Orchestrator) -> Result<Value> {
     // Configured in deploy/.env: shown, never edited here.
     out.push(json!({
         "id": "telegram", "kind": "telegram", "category": "messaging", "name": "Telegram",
-        "description": "How you command the fleet: the forum group, its topics and the agents' bots. Set in deploy/.env.",
+        "description": "How you command the fleet: the forum group and its topics, where only the orchestrator's bot posts. Set in deploy/.env.",
         "editable": false, "configured": true, "keys": [],
         "status": status_json(status("telegram"), "starting"),
-        "meta": {"bots": sqlx::query_scalar::<_, i64>("select count(*) from bots").fetch_one(&o.db).await?},
+        "meta": {},
     }));
     out.push(json!({
         "id": "hindsight", "kind": "hindsight", "category": "memory", "name": "Hindsight",

@@ -86,7 +86,6 @@ pub struct AgentRow {
     pub name: String,
     pub role: String,
     pub project: Option<String>,
-    pub bot_id: Option<i64>,
     pub preferred_node: Option<String>,
     /// Its default Claude model and effort (null: the fleet's).
     pub model: Option<String>,
@@ -442,7 +441,6 @@ mod tests {
             name: "A".into(),
             role: "implementor".into(),
             project: Some("p".into()),
-            bot_id: None,
             preferred_node: None,
             model: model.map(Into::into),
             effort: effort.map(Into::into),

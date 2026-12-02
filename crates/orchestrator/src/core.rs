@@ -201,24 +201,6 @@ impl Orchestrator {
         locks.entry(key).or_default().clone()
     }
 
-    /// Loads pool bots into the chat client. Called once at startup.
-    pub async fn load_bots(&self) -> Result<()> {
-        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as("select id, token from bots")
-            .fetch_all(&self.db)
-            .await?;
-        for (id, token) in rows {
-            match self.vault.decrypt(&token) {
-                Ok(t) => {
-                    if let Err(e) = self.chat.add_bot(id, &t).await {
-                        tracing::warn!("bot {id} unusable: {e:#}");
-                    }
-                }
-                Err(e) => tracing::warn!("bot {id} token cannot be decrypted: {e:#}"),
-            }
-        }
-        Ok(())
-    }
-
     /// Consumes node events forever.
     pub async fn run_node_events(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<Inbound>) {
         // All nodes start offline; connections re-mark them.
@@ -951,7 +933,7 @@ impl Orchestrator {
         }
     }
 
-    /// Posts in a task's topic as the task's agent (or the orchestrator if it has no bot).
+    /// Posts in a task's topic, as the orchestrator: the only bot that posts.
     pub async fn post_task(&self, task: &TaskRow, html: &str, notify: Notify) {
         self.post_task_ok(task, html, notify).await;
     }
@@ -974,10 +956,16 @@ impl Orchestrator {
             self.note(task, "note", html).await;
             return true;
         }
-        let from = self.task_sender(task).await;
         match self
             .chat
-            .send(from, task.topic_id, html, vec![], None, notify)
+            .send(
+                From::Orchestrator,
+                task.topic_id,
+                html,
+                vec![],
+                None,
+                notify,
+            )
             .await
         {
             Ok(_) => true,
@@ -985,19 +973,6 @@ impl Orchestrator {
                 tracing::warn!("posting to {} failed: {e:#}", task.id);
                 false
             }
-        }
-    }
-    pub async fn task_sender(&self, task: &TaskRow) -> From {
-        let Some(agent) = &task.agent_id else {
-            return From::Orchestrator;
-        };
-        match sqlx::query_scalar::<_, Option<i64>>("select bot_id from agents where id = $1")
-            .bind(agent)
-            .fetch_optional(&self.db)
-            .await
-        {
-            Ok(Some(Some(bot))) => From::Bot(bot),
-            _ => From::Orchestrator,
         }
     }
 

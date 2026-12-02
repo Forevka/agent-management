@@ -347,26 +347,15 @@ async fn orchestrator(
         .get_me()
         .await
         .context("the orchestrator bot token is invalid")?;
-    let chat = Arc::new(TelegramChat::new(
-        bot.clone(),
-        chat_id,
-        cfg.owner_id,
-        api_url,
-    ));
-    let o = Orchestrator::new(db, vault, server, chat.clone(), cfg, auth);
+    let chat = Arc::new(TelegramChat::new(bot.clone(), chat_id));
+    let o = Orchestrator::new(db, vault, server, chat, cfg, auth);
     *o.invite_addr.write().unwrap() = Some(invite_addr);
-    o.load_bots().await?;
     // Before anything is sent: a restart while the owner is away must not ping them.
     fleet_orchestrator::away::load(&o).await?;
 
     tokio::spawn(o.clone().run_node_events(events));
     tokio::spawn(o.clone().run_housekeeping());
     tokio::spawn(fleet_orchestrator::tg::run_updates(o.clone(), bot, chat_id));
-    tokio::spawn(fleet_orchestrator::tg::run_agent_bot_callbacks(
-        o.clone(),
-        chat.clone(),
-        chat_id,
-    ));
     tokio::spawn(fleet_orchestrator::feeds::run_feeds(o.clone()));
     tokio::spawn(fleet_orchestrator::secretary::run(o.clone()));
     tokio::spawn(fleet_orchestrator::triage::run(o.clone()));

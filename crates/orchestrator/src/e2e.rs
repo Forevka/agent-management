@@ -1820,7 +1820,8 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
         shown["says"]
             .as_str()
             .unwrap_or_default()
-            .contains("Runs Every hour"),
+            .to_lowercase()
+            .contains("runs every hour"),
         "the panel shows the schedule: {shown}"
     );
 
@@ -1918,7 +1919,7 @@ async fn workflow_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
             .iter()
             .any(|op| {
                 matches!(op, Op::Edit { id, html, .. }
-                    if *id == card_msg && html.contains("Runs Every hour"))
+                    if *id == card_msg && html.to_lowercase().contains("runs every hour"))
             })
             .then_some(())
     })
@@ -2915,7 +2916,20 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
             _ => None,
         })
         .expect("the card in front of the owner");
-    assert_eq!(buttons, 3, "two options and the web");
+    assert_eq!(buttons, 2, "its two options");
+    // Under triage's words, what each button does to each request, in the orchestrator's words.
+    let shown_card = chat
+        .sent()
+        .into_iter()
+        .find(|(_, _, h, _)| h.contains(&format!("C-{card}</b>")))
+        .unwrap()
+        .2;
+    assert!(
+        shown_card.contains("<b>Buttons</b>")
+            && shown_card.contains(&format!("Q-{door}: answer"))
+            && shown_card.contains(&format!("Q-{fence}: answer")),
+        "{shown_card}"
+    );
     // Triage's own options are buttons, not its decision: it cannot settle them any more.
     assert!(
         crate::triage::tool(
@@ -2960,6 +2974,35 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         .await
         .unwrap();
     let gate = ask("Gate colour?").await;
+    // A card that would leave a request with nobody is refused before anything is claimed: an
+    // option that answers none of it, or a choice it does not offer.
+    for (answers, why) in [
+        (json!({}), "must answer every request"),
+        (
+            json!({format!("Q-{gate}"): "choice: 99"}),
+            "there is no choice 99",
+        ),
+    ] {
+        let e = crate::triage::tool(
+            o,
+            "triage_card",
+            &json!({"items": [format!("Q-{gate}")], "text": "",
+                    "options": [{"label": "Odd", "answers": answers}]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+    }
+    assert!(row(gate).await.carded_at.is_none(), "nothing claimed");
+    // Triage moves only the roadmap tickets the fleet works on.
+    let e = crate::triage::tool(
+        o,
+        "triage_jira_move",
+        &json!({"project": "demo", "issue": "DEMO-404", "to": "Done"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("not a roadmap ticket"), "{e}");
     let made = crate::triage::tool(
         o,
         "triage_card",
@@ -3061,9 +3104,28 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
             .unwrap();
     assert_eq!(logged, 2, "both changes on the record");
 
-    // Off: everything it still held goes to the owner at once.
+    // Off: everything it still held goes to the owner at once, and where a roadmap ticket goes
+    // is the roadmap's fixed move again (`roadmap::take_back`), not left unread.
+    let jira_event: i64 = sqlx::query_scalar(
+        "insert into triage_events (kind, project, text, data)
+         values ('jira', 'demo', 'Ticket DEMO-1 started', '{\"roadmap_item\": -1, \"move\": \"progress\"}')
+         returning id",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
     crate::triage::set_enabled(o, false, "owner").await.unwrap();
     crate::triage::tick(o).await.unwrap();
+    let taken_back: bool =
+        sqlx::query_scalar("select sent_at is not null from triage_events where id = $1")
+            .bind(jira_event)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(
+        taken_back,
+        "a jira event triage will not read is taken back"
+    );
     assert!(row(handed).await.carded_at.is_some() && shown(handed));
     let still: i64 = sqlx::query_scalar(
         "select count(*) from human_items where route = 'triage' and state = 'open' and carded_at is null",
@@ -5812,7 +5874,7 @@ async fn api_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         ("/api/secrets", &["folders", "presets"], &[]),
         (&secrets_uri, &["keys", "expected", "projects"], &[]),
         ("/api/nodes", &["nodes"], &[]),
-        ("/api/agents", &["agents", "bots", "efforts"], &[]),
+        ("/api/agents", &["agents", "efforts"], &[]),
         (
             "/api/inbox",
             &["todos", "rules", "triage"],
@@ -10324,9 +10386,9 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
 }
 
 /// A project whose only agent is busy grows another instead of queueing, up to the configured
-/// cap, and the bot the new agent has no pool entry for is asked of the owner — not typed by
-/// them. `Config::test()` allows three agents per project.
-async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+/// cap. A new agent has no Telegram bot and the owner is asked for none: only the orchestrator's
+/// bot posts. `Config::test()` allows three agents per project.
+async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     let alice: String = sqlx::query_scalar("select id from agents where name = 'Alice'")
         .fetch_one(db)
         .await
@@ -10352,15 +10414,6 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         .await
         .unwrap();
     occupy("growth-busy-1", alice.clone()).await;
-    // An earlier flow may already have spent today's one ask — the retrospective's own agent
-    // gets no bot either, this fleet's pool having a single one. Release the day so step 1 can
-    // watch an ask happen and step 2 can watch the next be held back, and count from here:
-    // how many asks another flow made is not this flow's business to assert.
-    sqlx::query("delete from kv where key = 'bot_pool_asked_on'")
-        .execute(db)
-        .await
-        .unwrap();
-    let before = chat.bots_asked_for().len();
 
     // 1. Alice is busy, so the task goes to a second agent rather than into the queue. The
     //    title keeps the fake agent on its short path (plan, then wait for approval).
@@ -10411,8 +10464,8 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
             .any(|n| n.contains("Alice 2 is taking this") && n.contains("Alice is busy")),
         "the task's page is told the task changed hands"
     );
-    // The pool's one bot is Alice's, so the second agent has none and the owner is asked for
-    // one. Nothing was typed or pasted: the ask is a button.
+    // Agent bots are retired: the grown agent has none, though the fleet's old pool still holds
+    // a free one (kept for a rollback), and nobody is asked for one.
     assert!(
         sqlx::query_scalar::<_, Option<i64>>("select bot_id from agents where id = $1")
             .bind(&agent2)
@@ -10420,23 +10473,26 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
             .await
             .unwrap()
             .is_none(),
-        "the grown agent has no bot yet, and works anyway"
+        "the grown agent has no bot, and works anyway"
     );
-    let asked = chat.bots_asked_for();
-    assert_eq!(
-        asked.len(),
-        before + 1,
-        "the owner was asked once: {asked:?}"
-    );
-    let (ask_name, ask_username) = asked.last().unwrap();
-    assert_eq!(ask_name, "Alice 2");
     assert!(
-        ask_username.ends_with("bot") && ask_username == &ask_username.to_lowercase(),
-        "Telegram only accepts a lowercase username ending in `bot`: {ask_username}"
+        sqlx::query_scalar::<_, bool>("select exists(select 1 from bots where agent_id is null)")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        "the pool's bot is left alone"
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from kv where key like 'bot_pool_asked%')"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        "the owner is asked for no bot"
     );
 
-    // 2. Asked again the same day, the fleet stays quiet: the owner may simply be at Telegram's
-    //    cap on bots one account can own, and a nag per task would be worse than no face.
+    // 2. Busy again, the project grows a third.
     occupy("growth-busy-2", agent2.clone()).await;
     let second = tasks::create_task(
         o,
@@ -10461,11 +10517,6 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     .await
     .unwrap();
     assert_eq!(name3, "Alice 3", "a project grows a third agent");
-    assert_eq!(
-        chat.bots_asked_for().len(),
-        before + 1,
-        "the owner is asked for a bot once a day, not once an agent"
-    );
 
     // 3. At the cap, the fourth task queues and says why, naming the agent it waits for.
     let agent3: String = sqlx::query_scalar("select id from agents where name = 'Alice 3'")
@@ -10520,59 +10571,7 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         "a queued task says which agent it waits for"
     );
 
-    // 4. The owner taps the button: Telegram creates the bot, hands the orchestrator the token,
-    //    and the oldest agent that had no face gets one. The owner never sees the token.
-    let (bot_user_id, _) = o.chat.inspect_bot("424242:new-managed-bot").await.unwrap();
-    let told = crate::admin::adopt_managed_bot(o, bot_user_id, "424242:new-managed-bot")
-        .await
-        .unwrap();
-    assert!(told.contains("Alice 2"), "it says whose face it is: {told}");
-    // A bot Telegram just made is in no group; only the owner can put it in theirs, so the one
-    // step left is said rather than promising the agent speaks for itself already.
-    assert!(
-        told.contains("to this group as an admin"),
-        "it says to add the bot to the group: {told}"
-    );
-    let bound: Option<i64> = sqlx::query_scalar("select bot_id from agents where id = $1")
-        .bind(&agent2)
-        .fetch_one(db)
-        .await
-        .unwrap();
-    assert!(bound.is_some(), "the adopted bot belongs to Alice 2 now");
-    assert!(
-        chat.bot_profiles()
-            .iter()
-            .any(|(_, name)| name.starts_with("Alice 2")),
-        "the new bot is renamed to the agent it speaks for: {:?}",
-        chat.bot_profiles()
-    );
-    // A second bot, with no ask outstanding for anyone, falls back to the oldest agent that is
-    // still speaking as the orchestrator — here the tester made earlier in this test.
-    let (second_bot, _) = o
-        .chat
-        .inspect_bot("535353:spare-managed-bot")
-        .await
-        .unwrap();
-    let told2 = crate::admin::adopt_managed_bot(o, second_bot, "535353:spare-managed-bot")
-        .await
-        .unwrap();
-    assert!(
-        told2.contains("Bob"),
-        "with nobody asked for, the longest-waiting agent gets it: {told2}"
-    );
-
-    // The token is in the vault, encrypted, and nowhere else.
-    let stored: Vec<u8> = sqlx::query_scalar("select token from bots where tg_user_id = $1")
-        .bind(bot_user_id)
-        .fetch_one(db)
-        .await
-        .unwrap();
-    assert!(
-        !String::from_utf8_lossy(&stored).contains("424242"),
-        "a bot token is encrypted at rest"
-    );
-
-    // 5. A task that already has a session stays with the agent that opened it, however busy:
+    // 4. A task that already has a session stays with the agent that opened it, however busy:
     //    resuming someone else's transcript would hand an agent another name's work.
     sqlx::query(
         "update tasks set status = 'queued', running = false, session_id = 's-grow' where id = $1",
@@ -10595,7 +10594,7 @@ async fn growth_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         "a task with a session waits for its own agent instead of being handed over"
     );
 
-    // 6. A follow-up queued while a *candidate* agent was in hand stays addressed to the agent
+    // 5. A follow-up queued while a *candidate* agent was in hand stays addressed to the agent
     //    the task actually has. The candidate only becomes real at the claim, so a message
     //    addressed to one that never got the task would sit in the queue for ever: nothing
     //    re-points it, and a run claims its messages by `to_agent`.
@@ -14733,7 +14732,8 @@ async fn lifecycle() {
     );
     tokio::spawn(o.clone().run_node_events(node_events));
 
-    // Project with a bound secret folder, and one pool bot.
+    // Project with a bound secret folder, and one pool bot from before agent bots were retired:
+    // kept for a rollback, never given to an agent or used.
     sqlx::query("insert into projects (slug, name) values ('demo', 'Demo')")
         .execute(&db)
         .await
@@ -15084,10 +15084,18 @@ async fn lifecycle() {
             .any(|op| matches!(op, Op::CreateTopic(n, _) if n == "demo · needs you")),
         "human topic"
     );
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, Op::BotProfile(_, n) if n == "Alice · implementor")),
-        "bot renamed"
+    // Agent bots are retired: Alice is given none, though the pool still holds a free one.
+    let (alice_bot, pool_bot): (Option<i64>, Option<String>) = sqlx::query_as(
+        "select (select bot_id from agents where name = 'Alice'),
+                (select agent_id from bots where tg_user_id = 777)",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (alice_bot, pool_bot),
+        (None, None),
+        "a new agent gets no bot"
     );
     // One step done, one skipped by the agent (with its reason), one left open and so skipped
     // once the task completed: a finished task never shows an open step. The checklist is the
@@ -15792,7 +15800,8 @@ async fn lifecycle() {
         "oauth_token"
     );
 
-    // A bot removed from the pool is dropped from the chat client too.
+    // Agent bots are retired: a change to one is refused, whoever asks, and the pool's rows stay
+    // (a rollback to the release before finds them).
     let spare: i64 = sqlx::query_scalar(
         "insert into bots (token, tg_user_id, username) values ($1, 778, 'spare_bot') returning id",
     )
@@ -15800,16 +15809,47 @@ async fn lifecycle() {
     .fetch_one(&db)
     .await
     .unwrap();
-    crate::admin::execute(
-        &o,
-        crate::admin::Actor::Owner,
-        &crate::admin::AdminAction::BotRemove {
+    for action in [
+        crate::admin::AdminAction::BotRemove {
             bot: crate::admin::Ref::Name("@spare_bot".into()),
         },
+        crate::admin::AdminAction::AgentUnbind {
+            agent: "Alice".into(),
+        },
+    ] {
+        let e = crate::admin::execute(&o, crate::admin::Actor::Owner, &action)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("no bots any more"), "{e:#}");
+    }
+    let e = propose(json!({"action": "bot_remove", "params": {"bot": "@spare_bot"}}))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("no bots any more"), "{e:#}");
+    // One proposed before the bots were retired and still open is not run either, and the owner
+    // is told why rather than that the fleet moved on.
+    propose(json!({"action": "project_edit", "params": {"slug": "demo", "name": "Demo Bots"}}))
+        .await
+        .unwrap();
+    let old = last_item().await;
+    sqlx::query(
+        "update human_items set payload = jsonb_set(payload, '{action}', $2) where id = $1",
     )
+    .bind(old.id)
+    .bind(json!({"action": "bot_remove", "bot": "@spare_bot"}))
+    .execute(&db)
     .await
     .unwrap();
-    assert!(chat.ops.lock().unwrap().contains(&Op::RemoveBot(spare)));
+    let r = owner_answer(&o, old.id, Answer::Accept).await.unwrap();
+    assert!(r.contains("no bots any more"), "{r}");
+    assert!(
+        sqlx::query_scalar::<_, bool>("select exists(select 1 from bots where id = $1)")
+            .bind(spare)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        "the bot's row is kept"
+    );
 
     for expected in [
         format!("[Admin change Q-{}] approved", create.id),
@@ -16371,7 +16411,7 @@ async fn lifecycle() {
     // 24. A project grows a second and third agent rather than let its tasks queue behind one,
     //     and the bot each new agent needs is asked of the owner with a button, not a token.
     //     After the retrospective, whose digest reads the day's tasks.
-    Box::pin(growth_flow(&o, &db, &chat)).await;
+    Box::pin(growth_flow(&o, &db)).await;
 
     // 24b. Planner sessions: a ticket estimated by a sealed read-only session in the project's
     //      checkout, kept out of Telegram and every list of work, and its estimate reviewed by

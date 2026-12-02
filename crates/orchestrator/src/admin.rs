@@ -1,5 +1,5 @@
 //! Fleet administration: the one implementation of the changes the web UI makes to projects,
-//! secrets, nodes, agents and bots, shared by the web UI and the orchestrator brain.
+//! secrets, nodes and agents, shared by the web UI and the orchestrator brain.
 //!
 //! - The web UI runs an [`AdminAction`] directly with [`execute`], because the owner is signed in.
 //! - The brain can only propose one ([`propose`]). [`prepare`] checks that it can run, resolves
@@ -67,6 +67,10 @@ pub const PRESETS: &[(&str, &[&str])] = &[
 ];
 
 const AUTH_MODES: &[&str] = &["default", "oauth_token", "api_key"];
+
+/// Why a change to an agent's bot is refused: only the orchestrator's bot posts. The bots' rows
+/// and tokens are kept, unused, so the release before still finds them after a rollback.
+pub const NO_BOTS: &str = "agents have no bots any more: only the orchestrator's bot posts";
 
 /// A secret folder or bot, by id or by name. The web UI uses ids; the brain usually names things.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -152,7 +156,8 @@ pub enum AdminAction {
         agent: String,
         name: String,
     },
-    /// Gives the agent's bot back to the pool; the agent keeps working as the orchestrator bot.
+    /// Gave an agent's bot back to the pool. Agent bots are retired, so this is refused
+    /// ([`NO_BOTS`]); it stays so an `admin_change` stored before still reads.
     AgentUnbind {
         agent: String,
     },
@@ -168,7 +173,8 @@ pub enum AdminAction {
         #[serde(default)]
         effort: Option<String>,
     },
-    /// Removes a free bot (and its token) from the pool.
+    /// Removed a free bot (and its token) from the pool. Refused like [`Self::AgentUnbind`], and
+    /// kept for the same reason.
     BotRemove {
         bot: Ref,
     },
@@ -470,29 +476,6 @@ async fn agent(o: &Orchestrator, r: &str) -> Result<AgentRow> {
     Ok(a)
 }
 
-/// A pool bot: (id, username, assigned agent).
-async fn bot(o: &Orchestrator, r: &Ref) -> Result<(i64, String, Option<String>)> {
-    let q = "select id, username, agent_id from bots";
-    let row: Option<(i64, String, Option<String>)> = match r {
-        Ref::Id(id) => {
-            sqlx::query_as(&format!("{q} where id = $1"))
-                .bind(id)
-                .fetch_optional(&o.db)
-                .await?
-        }
-        Ref::Name(n) => {
-            let n = n.trim().trim_start_matches('@');
-            sqlx::query_as(&format!(
-                "{q} where lower(username) = lower($1) or id::text = $1 order by (lower(username) = lower($1)) desc limit 1"
-            ))
-            .bind(n)
-            .fetch_optional(&o.db)
-            .await?
-        }
-    };
-    row.with_context(|| format!("no bot {r:?} in the pool"))
-}
-
 async fn active_tasks(o: &Orchestrator, agent_id: &str) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "select count(*) from tasks where agent_id = $1 and (running or status in ('queued','planning','running','waiting'))",
@@ -758,13 +741,6 @@ pub async fn execute(o: &Arc<Orchestrator>, actor: Actor, action: &AdminAction) 
                 .execute(&o.db)
                 .await
                 .context("that name is taken")?;
-            if let Some(bot_id) = a.bot_id {
-                let (display, description) =
-                    tasks::bot_profile(name, &a.role, a.project.as_deref().unwrap_or("-"));
-                if let Err(e) = o.chat.set_bot_profile(bot_id, &display, &description).await {
-                    tracing::warn!("renaming bot {bot_id} failed: {e:#}");
-                }
-            }
             o.audit(
                 actor.audit_name(),
                 "agent.rename",
@@ -773,27 +749,9 @@ pub async fn execute(o: &Arc<Orchestrator>, actor: Actor, action: &AdminAction) 
             .await;
             Ok(format!("renamed agent {} to {name}", a.name))
         }
-        A::AgentUnbind { agent: r } => {
-            let a = agent(o, r).await?;
-            let bot_id = a.bot_id.with_context(|| format!("{} has no bot", a.name))?;
-            let mut tx = o.db.begin().await?;
-            sqlx::query("update agents set bot_id = null where id = $1")
-                .bind(&a.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("update bots set agent_id = null where id = $1")
-                .bind(bot_id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            o.audit(
-                actor.audit_name(),
-                "agent.unbind",
-                json!({"agent": a.id, "bot": bot_id}),
-            )
-            .await;
-            Ok(format!("{}'s bot is back in the pool", a.name))
-        }
+        // Kept only so an `admin_change` stored before agent bots were retired still reads; it is
+        // refused in `prepare` too, so only such an old item reaches this.
+        A::AgentUnbind { .. } | A::BotRemove { .. } => bail!("{NO_BOTS}"),
         A::AgentSettings {
             agent: r,
             model,
@@ -850,6 +808,8 @@ pub async fn execute(o: &Arc<Orchestrator>, actor: Actor, action: &AdminAction) 
                 "{} has {active} active task(s); stop them first",
                 a.name
             );
+            // Agent bots are retired, but their rows are kept for a rollback: a bot an agent
+            // had still goes back to the pool, as the release before expects.
             sqlx::query("update bots set agent_id = null where agent_id = $1")
                 .bind(&a.id)
                 .execute(&mut *tx)
@@ -870,24 +830,6 @@ pub async fn execute(o: &Arc<Orchestrator>, actor: Actor, action: &AdminAction) 
             )
             .await;
             Ok(format!("removed agent {}", a.name))
-        }
-        A::BotRemove { bot: r } => {
-            let (id, username, _) = bot(o, r).await?;
-            let n = sqlx::query("delete from bots where id = $1 and agent_id is null")
-                .bind(id)
-                .execute(&o.db)
-                .await?
-                .rows_affected();
-            if n == 0 {
-                return Ok(format!(
-                    "nothing removed: @{username} is assigned to an agent"
-                ));
-            }
-            // Stop sending as it and polling it: its token is gone from the pool.
-            o.chat.remove_bot(id).await;
-            o.audit(actor.audit_name(), "bot.remove", json!({"bot": username}))
-                .await;
-            Ok(format!("removed @{username} from the pool"))
         }
         // The brain's model / fallback_model were merged into `command` by `prepare`;
         // the precondition checked before this runs ensures the command it was merged into is
@@ -1524,97 +1466,6 @@ fn dispatch_queued_soon(o: &Arc<Orchestrator>) {
     tokio::spawn(async move { tasks::dispatch_queued(&o).await });
 }
 
-/// Registers an agent bot token in the pool.
-pub async fn add_bot(o: &Orchestrator, token: &str) -> Result<()> {
-    let token = token.trim();
-    let (tg_id, username) = o.chat.inspect_bot(token).await?;
-    let id: i64 = sqlx::query_scalar(
-        "insert into bots (token, tg_user_id, username) values ($1, $2, $3)
-         on conflict (tg_user_id) do update set token = $1, username = $3 returning id",
-    )
-    .bind(o.vault.encrypt(token))
-    .bind(tg_id)
-    .bind(&username)
-    .fetch_one(&o.db)
-    .await?;
-    o.chat.add_bot(id, token).await?;
-    o.audit("owner", "bot.add", json!({"bot": username})).await;
-    Ok(())
-}
-
-/// Takes a bot the owner just created for the orchestrator to manage into the pool, and gives it
-/// to an agent that has none.
-///
-/// Returns what to tell the owner. The token is fetched from Telegram rather than typed by
-/// anyone, so it never passes through a chat message, a log line or the clipboard.
-pub async fn adopt_managed_bot(o: &Orchestrator, bot_user_id: i64, token: &str) -> Result<String> {
-    add_bot(o, token).await?;
-    let bot: (i64, String) =
-        sqlx::query_as("select id, username from bots where tg_user_id = $1 and agent_id is null")
-            .bind(bot_user_id)
-            .fetch_optional(&o.db)
-            .await?
-            .context("the new bot is not in the pool, or is already an agent's")?;
-    let (bot_id, username) = bot;
-    // The agent the ask was raised for comes first: the owner tapped a button that named it, so
-    // handing the bot to a different one would not match what they were told. Failing that, the
-    // oldest agent still speaking as the orchestrator. Builtin agents are skipped — the brain,
-    // the secretary and the retrospective are the fleet's own voice and have no separate face —
-    // and so are planners, which never speak to anyone.
-    let asked_for: Option<String> = sqlx::query_scalar("select value->>0 from kv where key = $1")
-        .bind(crate::tasks::ASKED_FOR)
-        .fetch_optional(&o.db)
-        .await?
-        .flatten();
-    let agent: Option<(String, String, String, Option<String>)> = sqlx::query_as(
-        "select id, name, role, project from agents
-         where bot_id is null and id <> all($1) and role <> $3
-         order by (id = $2) desc, created_at limit 1",
-    )
-    .bind(crate::model::BUILTIN_AGENTS)
-    .bind(asked_for.unwrap_or_default())
-    .bind(crate::model::PLANNER_ROLE)
-    .fetch_optional(&o.db)
-    .await?;
-    // A bot Telegram just created is in no group, and Telegram lets no bot add another: only the
-    // owner can put it here. Until they do, whatever its agent sends goes out as the orchestrator
-    // (see `tg::ShutOut`), so this is the one step left, and it has to be said.
-    let add_it = format!(
-        "Add @{username} to this group as an admin: a new bot is in no group, and until it is \
-         here the orchestrator speaks for it."
-    );
-    let Some((id, name, role, project)) = agent else {
-        return Ok(format!(
-            "Thanks — @{username} is in the pool and waiting for the next agent that needs one. \
-             {add_it}"
-        ));
-    };
-    sqlx::query("update bots set agent_id = $2 where id = $1")
-        .bind(bot_id)
-        .bind(&id)
-        .execute(&o.db)
-        .await?;
-    sqlx::query("update agents set bot_id = $2 where id = $1")
-        .bind(&id)
-        .bind(bot_id)
-        .execute(&o.db)
-        .await?;
-    let proj = project.unwrap_or_else(|| "-".into());
-    let (display, description) = crate::tasks::bot_profile(&name, &role, &proj);
-    if let Err(e) = o.chat.set_bot_profile(bot_id, &display, &description).await {
-        tracing::warn!("renaming bot @{username} failed: {e:#}");
-    }
-    o.audit(
-        "owner",
-        "bot.adopt",
-        json!({"bot": username, "agent": id, "project": proj}),
-    )
-    .await;
-    Ok(format!(
-        "Thanks — @{username} is now {name}, the {role} on {proj}. {add_it}"
-    ))
-}
-
 // ---------------------------------------------------------------- proposals
 
 /// The warning on every proposal that gives a project's agents secret values.
@@ -2049,7 +1900,7 @@ pub async fn prepare(o: &Orchestrator, action: AdminAction) -> Result<(AdminActi
                 ensure!(other.id == a.id, "an agent named {name} already exists");
             }
             let summary = format!(
-                "Rename agent {} ({}, project {}); its bot's Telegram name follows. Name: {} → {}.",
+                "Rename agent {} ({}, project {}). Name: {} → {}.",
                 a.id,
                 a.role,
                 a.project.as_deref().unwrap_or("-"),
@@ -2058,19 +1909,7 @@ pub async fn prepare(o: &Orchestrator, action: AdminAction) -> Result<(AdminActi
             );
             (A::AgentRename { agent: a.id, name }, summary)
         }
-        A::AgentUnbind { agent: r } => {
-            let a = agent(o, &r).await?;
-            let bot_id = a.bot_id.with_context(|| format!("{} has no bot", a.name))?;
-            let (_, username, _) = bot(o, &Ref::Id(bot_id)).await?;
-            let summary = format!(
-                "Give bot {} back to the pool, away from agent {} (project {}). The agent stays and posts as the orchestrator bot. Agent name: {}.",
-                q(&format!("@{username}")),
-                a.id,
-                a.project.as_deref().unwrap_or("-"),
-                q(&a.name)
-            );
-            (A::AgentUnbind { agent: a.id }, summary)
-        }
+        A::AgentUnbind { .. } | A::BotRemove { .. } => bail!("{NO_BOTS}"),
         A::AgentSettings {
             agent: r,
             model,
@@ -2121,33 +1960,14 @@ pub async fn prepare(o: &Orchestrator, action: AdminAction) -> Result<(AdminActi
                 .bind(&a.id)
                 .fetch_one(&o.db)
                 .await?;
-            let bot = match a.bot_id {
-                Some(b) => format!(
-                    " Bot {} goes back to the pool.",
-                    q(&format!("@{}", bot(o, &Ref::Id(b)).await?.1))
-                ),
-                None => String::new(),
-            };
             let summary = format!(
-                "Remove agent {} ({}, project {}).{bot} Its {past} past task(s) keep their history but can no longer be resumed. Agent name: {}.",
+                "Remove agent {} ({}, project {}). Its {past} past task(s) keep their history but can no longer be resumed. Agent name: {}.",
                 a.id,
                 a.role,
                 a.project.as_deref().unwrap_or("-"),
                 q(&a.name)
             );
             (A::AgentRemove { agent: a.id }, summary)
-        }
-        A::BotRemove { bot: r } => {
-            let (id, username, assigned) = bot(o, &r).await?;
-            ensure!(
-                assigned.is_none(),
-                "@{username} is assigned to an agent; unbind or remove the agent first"
-            );
-            let summary = format!(
-                "Remove bot #{id} from the pool (its token is deleted). Bot: {}.",
-                q(&format!("@{username}"))
-            );
-            (A::BotRemove { bot: Ref::Id(id) }, summary)
         }
         A::NodeSettings {
             node: r,
@@ -2710,9 +2530,10 @@ async fn snapshot(o: &Orchestrator, action: &AdminAction) -> Result<Value> {
             .await?;
             json!(row)
         }
-        // A rename or unbind does not care how much work the agent did meanwhile; a removal
-        // does (its summary counts the tasks that stop being resumable).
-        A::AgentRename { agent, .. } | A::AgentUnbind { agent } => {
+        // A rename does not care how much work the agent did meanwhile; a removal does (its
+        // summary counts the tasks that stop being resumable). Both still read `bot_id`, which
+        // no longer changes, so a proposal stored before agent bots were retired still matches.
+        A::AgentRename { agent, .. } => {
             let row: Option<(String, Option<i64>, Option<String>)> =
                 sqlx::query_as("select name, bot_id, project from agents where id = $1")
                     .bind(agent)
@@ -2755,18 +2576,8 @@ async fn snapshot(o: &Orchestrator, action: &AdminAction) -> Result<Value> {
             .await?;
             json!(row)
         }
-        A::BotRemove { bot } => {
-            let row: Option<(String, Option<String>)> = match ref_id(bot) {
-                Some(id) => {
-                    sqlx::query_as("select username, agent_id from bots where id = $1")
-                        .bind(id)
-                        .fetch_optional(&o.db)
-                        .await?
-                }
-                None => None,
-            };
-            json!(row)
-        }
+        // Refused before a snapshot matters (see `NO_BOTS`).
+        A::AgentUnbind { .. } | A::BotRemove { .. } => Value::Null,
         // Only the fields being changed: the owner storing the node's token after a proposal
         // to switch its auth mode (the documented flow) must not make that proposal stale.
         A::NodeSettings {
@@ -3016,6 +2827,17 @@ async fn propose_as(
 pub async fn run_approved(o: &Arc<Orchestrator>, row: &HumanItemRow) -> Result<(String, Value)> {
     let action: AdminAction = serde_json::from_value(row.payload.0["action"].clone())
         .context("the stored change is unreadable")?;
+    // A change to an agent's bot proposed before they were retired: its state is not what
+    // stopped it, so the owner is told what did.
+    if matches!(
+        action,
+        AdminAction::AgentUnbind { .. } | AdminAction::BotRemove { .. }
+    ) {
+        return Ok((
+            format!("not run: {NO_BOTS}"),
+            json!({"approved": true, "error": NO_BOTS}),
+        ));
+    }
     let unchanged = match (
         snapshot(o, &action).await,
         row.payload.0.get("precondition"),
@@ -3163,7 +2985,7 @@ pub async fn send_link(o: &Orchestrator, page: &str, text: Option<&str>) -> Resu
 
 // ---------------------------------------------------------------- reads
 
-/// The brain's `admin_read`. Secret folders show key names only; bots show usernames only.
+/// The brain's `admin_read`. Secret folders show key names only.
 pub async fn read(o: &Orchestrator, what: &str, target: Option<&str>) -> Result<String> {
     let target = target.map(str::trim).filter(|t| !t.is_empty());
     let need = || target.with_context(|| format!("say which {what}"));
@@ -3171,17 +2993,6 @@ pub async fn read(o: &Orchestrator, what: &str, target: Option<&str>) -> Result<
         "projects" => projects_json(o).await?,
         "project" => project_json(o, need()?).await?,
         "agents" => agents_json(o, target).await?,
-        "bots" => {
-            let rows: Vec<(i64, String, Option<String>)> =
-                sqlx::query_as("select id, username, agent_id from bots order by id")
-                    .fetch_all(&o.db)
-                    .await?;
-            let free = rows.iter().filter(|r| r.2.is_none()).count();
-            json!({
-                "free": free,
-                "bots": rows.iter().map(|(id, u, a)| json!({"id": id, "username": u, "agent": a})).collect::<Vec<_>>(),
-            })
-        }
         "nodes" => {
             let nodes: Vec<NodeRow> = sqlx::query_as("select * from nodes order by name")
                 .fetch_all(&o.db)
@@ -3220,7 +3031,7 @@ pub async fn read(o: &Orchestrator, what: &str, target: Option<&str>) -> Result<
         "triage" => crate::capture::read_triage(o, target).await?,
         "secretary" => crate::capture::read_secretary(o).await?,
         other => bail!(
-            "unknown read {other:?}; use projects, project <slug>, agents [project], bots, nodes, node <id|name>, secrets, secret <folder>, status, items, habits, capture [YYYY-MM-DD], triage [YYYY-MM-DD] or secretary"
+            "unknown read {other:?}; use projects, project <slug>, agents [project], nodes, node <id|name>, secrets, secret <folder>, status, items, habits, capture [YYYY-MM-DD], triage [YYYY-MM-DD] or secretary"
         ),
     };
     Ok(serde_json::to_string_pretty(&v)?)
@@ -3347,15 +3158,14 @@ pub async fn agents_json(o: &Orchestrator, project: Option<&str>) -> Result<Valu
         String,
         String,
         Option<String>,
-        Option<String>,
         i64,
         Option<String>,
         Option<String>,
     )> = sqlx::query_as(
-        "select a.id, a.name, a.role, a.project, b.username,
+        "select a.id, a.name, a.role, a.project,
                 (select count(*) from tasks t where t.agent_id = a.id and t.running) as running,
                 a.model, a.effort
-         from agents a left join bots b on b.id = a.bot_id
+         from agents a
          where a.id <> all($2) and ($1::text is null or a.project = $1) and a.role <> $3
          order by a.project, a.name",
     )
@@ -3367,13 +3177,13 @@ pub async fn agents_json(o: &Orchestrator, project: Option<&str>) -> Result<Valu
     .fetch_all(&o.db)
     .await?;
     let mut out = Vec::new();
-    for (id, name, role, project, bot, running, model, effort) in rows {
+    for (id, name, role, project, running, model, effort) in rows {
         let recent: Vec<String> = sqlx::query_scalar("select id || ': ' || title || ' [' || status || ']' from tasks where agent_id = $1 and kind is distinct from 'estimate' order by updated_at desc limit 5")
             .bind(&id)
             .fetch_all(&o.db)
             .await?;
         // Its defaults (null: the fleet's model, Claude's default effort).
-        out.push(json!({"id": id, "name": name, "role": role, "project": project, "bot": bot, "running": running > 0, "model": model, "effort": effort, "recent_tasks": recent}));
+        out.push(json!({"id": id, "name": name, "role": role, "project": project, "running": running > 0, "model": model, "effort": effort, "recent_tasks": recent}));
     }
     Ok(Value::Array(out))
 }
@@ -3448,14 +3258,10 @@ async fn status_json(o: &Orchestrator) -> Result<Value> {
     let open: i64 = sqlx::query_scalar("select count(*) from human_items where state = 'open'")
         .fetch_one(&o.db)
         .await?;
-    let free_bots: i64 = sqlx::query_scalar("select count(*) from bots where agent_id is null")
-        .fetch_one(&o.db)
-        .await?;
     Ok(json!({
         "nodes": nodes.iter().map(|n| json!({"name": n.name, "online": n.online, "running": n.running.0.len(), "max_agents": n.max_agents, "projects": n.projects.0.len(), "disk": n.disk.as_ref().map(|_| n.disk_state.as_str())})).collect::<Vec<_>>(),
         "tasks": {"active": active, "queued": queued},
         "waiting_on_owner": open,
-        "free_bots": free_bots,
         // People who wrote to the owner and nothing came of it (see `capture`), as `/status`
         // shows it; a status that fails to tell it still tells the rest.
         "unanswered_to_owner": crate::capture::status_json(o)

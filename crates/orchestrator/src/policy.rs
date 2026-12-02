@@ -58,18 +58,38 @@ pub async fn set(
     by: &str,
     item: Option<i64>,
 ) -> Result<()> {
+    let text = text.to_owned();
+    set_with(o, scope, by, item, |_| Ok(text)).await
+}
+
+/// [`set`], the new text worked out from the one there, in the same transaction: an owner's edit
+/// saved meanwhile is not overwritten by a line added to what was there before it.
+async fn set_with(
+    o: &Orchestrator,
+    scope: &str,
+    by: &str,
+    item: Option<i64>,
+    new: impl FnOnce(&str) -> Result<String>,
+) -> Result<()> {
     let scope = scope_of(o, scope).await?;
-    let text = text.trim().to_owned();
+    let mut tx = o.db.begin().await?;
+    // One writer per scope at a time, a first one included (there is no row to lock yet).
+    sqlx::query("select pg_advisory_xact_lock(hashtext('triage_policy:' || $1))")
+        .bind(&scope)
+        .execute(&mut *tx)
+        .await?;
+    let before: Option<String> =
+        sqlx::query_scalar("select text from triage_policy where scope = $1")
+            .bind(&scope)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let text = new(before.as_deref().unwrap_or_default())?
+        .trim()
+        .to_owned();
     ensure!(
         text.chars().count() <= MAX_TEXT,
         "standing orders are at most {MAX_TEXT} characters a scope"
     );
-    let mut tx = o.db.begin().await?;
-    let before: Option<String> =
-        sqlx::query_scalar("select text from triage_policy where scope = $1 for update")
-            .bind(&scope)
-            .fetch_optional(&mut *tx)
-            .await?;
     sqlx::query(
         "insert into triage_policy (scope, text, updated_at, updated_by) values ($1, $2, now(), $3)
          on conflict (scope) do update set text = $2, updated_at = now(), updated_by = $3",
@@ -204,31 +224,31 @@ pub async fn accept(o: &Orchestrator, row: &HumanItemRow) -> Result<String> {
     let p = &row.payload.0;
     let scope = p["scope"].as_str().unwrap_or_default();
     let line = p["line"].as_str().context("no line")?;
-    let current: Option<String> =
-        sqlx::query_scalar("select text from triage_policy where scope = $1")
-            .bind(scope)
-            .fetch_optional(&o.db)
-            .await?;
-    let base = current.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
-        if scope.is_empty() {
+    set_with(o, scope, "owner", Some(row.id), |current| {
+        // Until the owner writes the fleet-wide orders, the default stands for them: the line is
+        // added to that.
+        let base = if !current.trim().is_empty() {
+            current.to_owned()
+        } else if scope.is_empty() {
             crate::triage::DEFAULT_ORDERS
                 .trim_start_matches("[every project] ")
                 .to_owned()
         } else {
             String::new()
+        };
+        let text = if base.is_empty() {
+            line.to_owned()
+        } else {
+            format!("{base}\n{line}")
+        };
+        if text.chars().count() > MAX_TEXT {
+            bail!(
+                "adding it would make the orders longer than {MAX_TEXT} characters: edit them on the web"
+            );
         }
-    });
-    let text = if base.is_empty() {
-        line.to_owned()
-    } else {
-        format!("{base}\n{line}")
-    };
-    if text.chars().count() > MAX_TEXT {
-        bail!(
-            "adding it would make the orders longer than {MAX_TEXT} characters: edit them on the web"
-        );
-    }
-    set(o, scope, &text, "owner", Some(row.id)).await?;
+        Ok(text)
+    })
+    .await?;
     Ok(format!(
         "added to the standing orders for {}",
         if scope.is_empty() {

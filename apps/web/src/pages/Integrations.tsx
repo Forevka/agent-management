@@ -220,7 +220,6 @@ function Summary({ i }: { i: Integration }) {
   if (m.mode) parts.push(m.mode)
   if (m.last_message) parts.push(<span key="lm">last message <When at={m.last_message} /></span>)
   if (m.last_read) parts.push(<span key="lr">read <When at={m.last_read} /></span>)
-  if (typeof m.bots === 'number') parts.push(`${m.bots} agent bot${m.bots === 1 ? '' : 's'}`)
   if (typeof m.installed === 'number' && typeof m.nodes === 'number') parts.push(`installed on ${m.installed} of ${m.nodes} nodes`)
   if (parts.length === 0) return null
   return (

@@ -85,6 +85,8 @@ impl TgError {
                 d.contains("thread not found")
                     || d.contains("topic_deleted")
                     || d.contains("topic not found")
+                    // What deleteForumTopic answers for a topic deleted already.
+                    || d.contains("topic_id_invalid")
             }
             _ => false,
         }
