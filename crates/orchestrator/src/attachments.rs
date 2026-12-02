@@ -760,11 +760,12 @@ pub async fn read_text(o: &Orchestrator, a: &AttachmentRow) -> Result<(String, b
 /// (a NUL, or bytes that are no encoding).
 fn decode_text(bytes: &[u8], max: usize) -> Option<String> {
     let utf16 = |body: &[u8], le: bool| -> String {
-        let units = body.chunks_exact(2).take(max / 2).map(|p| {
+        let (pairs, _) = body.as_chunks::<2>();
+        let units = pairs.iter().take(max / 2).map(|&p| {
             if le {
-                u16::from_le_bytes([p[0], p[1]])
+                u16::from_le_bytes(p)
             } else {
-                u16::from_be_bytes([p[0], p[1]])
+                u16::from_be_bytes(p)
             }
         });
         // A cut may split a surrogate pair: that one character shows as a replacement.
