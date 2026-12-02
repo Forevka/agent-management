@@ -2946,6 +2946,68 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     assert_eq!(r.state, "answered");
     assert_eq!(r.answer.unwrap().0["text"], "Dark green");
 
+    // Standing orders: the owner's words, every change kept. A project's orders add to the
+    // narrow default until the owner writes the fleet-wide ones.
+    crate::policy::set(o, "demo", "Settle colour questions.", "owner", None)
+        .await
+        .unwrap();
+    assert!(
+        crate::policy::set(o, "no-such-project", "x", "owner", None)
+            .await
+            .is_err()
+    );
+    let orders = crate::triage::standing_orders(o).await.unwrap();
+    assert!(
+        orders.starts_with(crate::triage::DEFAULT_ORDERS)
+            && orders.ends_with("[demo] Settle colour questions."),
+        "{orders}"
+    );
+    // Triage may propose a line; only the owner's tap adds it.
+    let said = crate::triage::tool(
+        o,
+        "triage_propose_order",
+        &json!({"line": "Approve plans that only touch tests.", "scope": "demo",
+                "why": "the owner approved three test-only plans unchanged"}),
+    )
+    .await
+    .unwrap();
+    let q: i64 = said["Proposed as Q-".len()..]
+        .split(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        row(q).await.route.as_deref(),
+        Some("triage"),
+        "a proposal is the owner's to see"
+    );
+    assert!(
+        human::answer(
+            o,
+            q,
+            Answer::Accept,
+            crate::human::By::Triage { reason: "x".into() }
+        )
+        .await
+        .is_err()
+    );
+    owner_answer(o, q, Answer::Accept).await.unwrap();
+    let text: String = sqlx::query_scalar("select text from triage_policy where scope = 'demo'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        text,
+        "Settle colour questions.\nApprove plans that only touch tests."
+    );
+    let logged: i64 =
+        sqlx::query_scalar("select count(*) from triage_policy_log where scope = 'demo'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(logged, 2, "both changes on the record");
+
     // Off: everything it still held goes to the owner at once.
     crate::triage::set_enabled(o, false, "owner").await.unwrap();
     crate::triage::tick(o).await.unwrap();

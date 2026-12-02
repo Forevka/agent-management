@@ -276,6 +276,14 @@ pub(crate) fn item_summary(i: &HumanItemRow) -> String {
             None => "A plan to review".into(),
         },
         "permission" => format!("Wants to use {tool}"),
+        crate::policy::PROPOSAL => format!(
+            "Standing order for {}: {}",
+            match p["scope"].as_str() {
+                Some(s) if !s.is_empty() => s,
+                _ => "every project",
+            },
+            p["line"].as_str().unwrap_or_default()
+        ),
         _ => p["question"]
             .as_str()
             .or(p["title"].as_str())

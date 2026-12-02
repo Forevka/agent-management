@@ -610,6 +610,42 @@ export type Retro = {
   runs: { id: number; day: string; verdict: string | null; proposals: number }[]
 }
 
+/// A request triage holds or settled (`triage`), as its page lists it.
+export type TriageItem = {
+  id: number
+  kind: string
+  project: string | null
+  task: string | null
+  summary: string
+  created_at: string
+  carded_at: string | null
+  state: string
+  reason: string | null
+}
+
+export type Triage = {
+  enabled: boolean
+  runnable: boolean
+  orders: { scope: string; text: string; updated_at: string; updated_by: string }[]
+  default_orders: string
+  max_orders: number
+  projects: string[]
+  held: TriageItem[]
+  settled: TriageItem[]
+  cards: {
+    id: number
+    project: string
+    items: number[]
+    text: string
+    state: string
+    created_by: string
+    created_at: string
+    closed_at: string | null
+    chose: string | null
+  }[]
+  log: { scope: string; before: string; after: string; by: string; item: number | null; at: string }[]
+}
+
 /// One of the owner's standing rules for agents (`agent_rules`): for a project, or (null) every
 /// project. `source` is the owner's own words when the orchestrator recorded it from them.
 export type Rule = {

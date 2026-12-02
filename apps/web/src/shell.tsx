@@ -6,6 +6,7 @@ import {
   AiBrain01Icon,
   BeachIcon,
   Book02Icon,
+  FilterIcon,
   Calendar03Icon,
   Ticket01Icon,
   PlugSocketIcon,
@@ -62,6 +63,7 @@ type Page = { label: string; path: string; icon: IconSvgElement; /** other paths
 const MAIN: Page[] = [
   { label: 'Board', path: '/', icon: KanbanIcon, match: ['/items/:id'] },
   { label: 'Inbox', path: '/inbox', icon: InboxIcon },
+  { label: 'Triage', path: '/triage', icon: FilterIcon },
   { label: 'Roadmap', path: '/roadmap', icon: Calendar03Icon },
   { label: 'Jira', path: '/jira', icon: Ticket01Icon },
   { label: 'Tasks', path: '/tasks', icon: CheckListIcon, match: ['/tasks/:id', '/tasks/:id/session'] },

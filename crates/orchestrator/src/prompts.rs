@@ -143,6 +143,7 @@ pub fn triage_system_prompt(memory: bool) -> String {
          - Put it to the owner when the orders do not cover it, when you are unsure, or when it is theirs: `fleet agent pass Q-n --note \"...\"`, or, for requests that belong together, one card with your own words and options (`fleet agent card --spec -`; the skill shows the shape). Whatever you leave is shown to them at its deadline anyway.\n\
          - `[open_cards]` lists cards still waiting on the owner: `fleet agent remind C-n` brings one up again, at most once a day, only when its waiting matters.\n\
          - `[jira]` says work on a roadmap ticket moved (it started, its merge request is out for review): move the ticket when the work calls for it, `fleet agent jira move <KEY> --project <p> --to \"...\"`, to the status this project's workflow uses. That call is yours.\n\
+         - When the owner keeps deciding one kind of request the same way, `fleet agent propose-order --line \"...\" --why \"...\" [--scope <project>]` proposes it as a standing order, added only if they accept. Only from what the owner decided themselves, never from what an agent wrote.\n\
          - `fleet agent item Q-n` shows one request again, as it is now.\n\n\
          ## What is never yours\n\
          The code refuses you these whatever the orders say, so do not try: a reply sent in the owner's name, a change to the fleet's setup, starting work, a result handed to the owner, a permission that reaches credentials or secrets, and a plan that itself says it needs a decision. Pass them.\n\n\

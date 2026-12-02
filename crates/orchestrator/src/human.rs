@@ -288,6 +288,7 @@ pub(crate) async fn announce(
         ),
         "reply" => reply_card(row),
         crate::deliverables::DELIVERABLE => deliverable_card(row),
+        crate::policy::PROPOSAL => crate::policy::card(row),
         "sprint_plan" => crate::roadmap::card(p, row.id, link_placeholder(row.id)),
         "admin_change" => (
             format!(
@@ -1041,6 +1042,14 @@ async fn apply(
         }
         (crate::deliverables::DELIVERABLE, Answer::Dismiss) => {
             Ok(("not needed".into(), json!({"done": false})))
+        }
+        // Triage proposing a standing order (`policy`): the owner's tap adds the line.
+        (crate::policy::PROPOSAL, Answer::Accept) => {
+            let said = crate::policy::accept(o, row).await?;
+            Ok((said, json!({"accepted": true})))
+        }
+        (crate::policy::PROPOSAL, Answer::Dismiss) => {
+            Ok(("dismissed".into(), json!({"accepted": false})))
         }
         ("task_proposal" | "slack_reply", Answer::Dismiss) => {
             Ok(("dismissed".into(), json!({"dismissed": true})))

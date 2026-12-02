@@ -66,6 +66,7 @@ pub fn router() -> Router<O> {
         .route("/api/inbox", get(inbox).post(inbox_act))
         .route("/api/habits", get(habits).post(habits_act))
         .route("/api/rules", get(rules).post(rules_act))
+        .route("/api/triage", get(triage).post(triage_act))
         .route("/api/retro", get(retro).post(retro_act))
         .route("/api/roadmap", get(roadmap).post(roadmap_act))
         .route("/api/roadmap/ticket", get(roadmap_ticket))
@@ -1413,7 +1414,8 @@ async fn item_answer(
             | "reply"
             | "admin_change"
             | "sprint_plan"
-            | crate::deliverables::DELIVERABLE,
+            | crate::deliverables::DELIVERABLE
+            | crate::policy::PROPOSAL,
             "accept",
         ) => Some(Answer::Accept),
         (
@@ -1422,7 +1424,8 @@ async fn item_answer(
             | "reply"
             | "admin_change"
             | "sprint_plan"
-            | crate::deliverables::DELIVERABLE,
+            | crate::deliverables::DELIVERABLE
+            | crate::policy::PROPOSAL,
             "dismiss",
         ) => Some(Answer::Dismiss),
         // Only the questions above were asked for.
@@ -2043,6 +2046,112 @@ async fn habits_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api
     };
     let note = crate::habits::button(&o, &format!("hb|{id}|{action}")).await?;
     Ok(Json(json!({"done": note})))
+}
+
+// ---------------------------------------------------------------- triage
+
+/// Triage (`triage`) as the owner oversees it: whether it is on and can run, their standing
+/// orders (`policy`), what it holds now, its cards, and what it settled lately and why.
+async fn triage(State(o): State<O>, h: HeaderMap) -> Api {
+    guard!(o, h);
+    let orders: Vec<Value> = crate::policy::all(&o)
+        .await?
+        .into_iter()
+        .map(|(scope, text, at, by)| json!({"scope": scope, "text": text, "updated_at": at, "updated_by": by}))
+        .collect();
+    let projects: Vec<String> = sqlx::query_scalar("select slug from projects order by slug")
+        .fetch_all(&o.db)
+        .await?;
+    let item = |i: &HumanItemRow| {
+        json!({
+            "id": i.id,
+            "kind": i.kind,
+            "project": i.project,
+            "task": i.task_id.clone().or_else(|| i.about_task.clone()),
+            "summary": crate::web::item_summary(i),
+            "created_at": i.created_at,
+            "carded_at": i.carded_at,
+            "state": i.state,
+            "reason": i.answer.as_ref().and_then(|a| a.0["reason"].as_str().map(str::to_owned)),
+        })
+    };
+    let held: Vec<HumanItemRow> = sqlx::query_as(
+        "select * from human_items where route = 'triage' and state = 'open' order by id",
+    )
+    .fetch_all(&o.db)
+    .await?;
+    let settled: Vec<HumanItemRow> = sqlx::query_as(
+        "select * from human_items where answer->>'by' = 'triage'
+          order by answered_at desc nulls last limit 30",
+    )
+    .fetch_all(&o.db)
+    .await?;
+    let cards: Vec<crate::triage::CardRow> = sqlx::query_as(
+        "select * from triage_cards where state = 'open' or closed_at > now() - interval '7 days'
+          order by id desc limit 30",
+    )
+    .fetch_all(&o.db)
+    .await?;
+    Ok(Json(json!({
+        "enabled": crate::triage::enabled(&o).await,
+        "runnable": crate::triage::runnable(&o).await,
+        "orders": orders,
+        "default_orders": crate::triage::DEFAULT_ORDERS,
+        "max_orders": crate::policy::MAX_TEXT,
+        "projects": projects,
+        "held": held.iter().map(item).collect::<Vec<_>>(),
+        "settled": settled.iter().map(item).collect::<Vec<_>>(),
+        "cards": cards.iter().map(|c| json!({
+            "id": c.id,
+            "project": c.project,
+            "items": c.items,
+            "text": c.text,
+            "state": c.state,
+            "created_by": c.created_by,
+            "created_at": c.created_at,
+            "closed_at": c.closed_at,
+            "chose": c.answer.as_ref().and_then(|a| a.0["label"].as_str().map(str::to_owned)),
+        })).collect::<Vec<_>>(),
+        "log": crate::policy::log(&o, 20).await?,
+    })))
+}
+
+/// The owner's controls: the switch, a scope's standing orders, a fresh session.
+async fn triage_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
+    guard!(o, h, write);
+    let done = match a.op.as_str() {
+        "switch" => {
+            let on = a.body["on"].as_bool().context("on is required")?;
+            crate::triage::set_enabled(&o, on, "owner").await?;
+            if on {
+                "triage is on".to_owned()
+            } else {
+                "triage is off: what it held goes to you".to_owned()
+            }
+        }
+        "orders" => {
+            crate::policy::set(
+                &o,
+                a.body["scope"].as_str().unwrap_or_default(),
+                a.body["text"].as_str().context("text is required")?,
+                "owner",
+                None,
+            )
+            .await?;
+            "standing orders saved".to_owned()
+        }
+        "reset" => {
+            crate::tasks::reset_builtin(&o, crate::model::TRIAGE_TASK).await?;
+            "triage starts a fresh session with its next batch".to_owned()
+        }
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unknown operation {other:?}"),
+            ));
+        }
+    };
+    Ok(Json(json!({"done": [done]})))
 }
 
 // ---------------------------------------------------------------- standing rules

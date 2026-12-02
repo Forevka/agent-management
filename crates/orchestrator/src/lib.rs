@@ -39,6 +39,7 @@ pub mod node_projects;
 pub mod people;
 pub mod plan_gate;
 pub mod planner;
+pub mod policy;
 pub mod preflight;
 pub mod prompts;
 pub mod refs;

@@ -273,6 +273,19 @@ pub enum AgentCmd {
     },
     /// Bring a card (C-3) up again: once a day at most, never while the owner is away.
     Remind { id: String },
+    /// Propose a standing order to the owner: a line for every project or one project's orders,
+    /// added only if they accept it. Only from what they themselves decided.
+    ProposeOrder {
+        /// One sentence, as the order would read.
+        #[arg(long)]
+        line: String,
+        /// The project it is for (every project when omitted).
+        #[arg(long)]
+        scope: Option<String>,
+        /// What the owner decided that shows it, in their terms.
+        #[arg(long)]
+        why: String,
+    },
     // Orchestrator (brain) only.
     /// List projects, their nodes and open tasks.
     Projects,
@@ -1379,6 +1392,10 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             ("triage_card", spec)
         }
         AgentCmd::Remind { id } => ("triage_remind", json!({"id": id})),
+        AgentCmd::ProposeOrder { line, scope, why } => (
+            "triage_propose_order",
+            json!({"line": line, "scope": scope, "why": why}),
+        ),
         AgentCmd::Reply { text } => ("reply_owner", json!({"text": stdin_if_dash(text)?})),
         AgentCmd::SecretaryNote { text } => {
             ("secretary_note", json!({"text": stdin_if_dash(text)?}))
@@ -1925,6 +1942,7 @@ fn shown(role: &str, path: &str) -> bool {
         "item",
         "card",
         "remind",
+        "propose-order",
         "tasks",
         "jira issue",
         "jira search",

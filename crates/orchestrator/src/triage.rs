@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// Its own tools; everything else it may call is a read ([`READS`]).
-pub const TOOLS: [&str; 7] = [
+pub const TOOLS: [&str; 8] = [
     "triage_settle",
     "triage_return",
     "triage_pass",
@@ -43,6 +43,7 @@ pub const TOOLS: [&str; 7] = [
     "triage_card",
     "triage_remind",
     "triage_jira_move",
+    "triage_propose_order",
 ];
 
 /// What it may read: the items' tasks, their tickets, the feeds, the people, its own memory.
@@ -438,26 +439,26 @@ async fn batch(
 }
 
 /// The fleet-wide standing orders, then each project's, or the narrow default.
-async fn standing_orders(o: &Orchestrator) -> Result<String> {
+pub(crate) async fn standing_orders(o: &Orchestrator) -> Result<String> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "select scope, text from triage_policy where btrim(text) <> '' order by scope",
     )
     .fetch_all(&o.db)
     .await?;
-    if rows.is_empty() {
-        return Ok(DEFAULT_ORDERS.to_owned());
+    // A project's orders add to the fleet-wide ones; until the owner writes those, the narrow
+    // default stands for them, so writing one project's orders never widens the rest.
+    let mut lines = vec![];
+    if !rows.iter().any(|(scope, _)| scope.is_empty()) {
+        lines.push(DEFAULT_ORDERS.to_owned());
     }
-    Ok(rows
-        .iter()
-        .map(|(scope, text)| {
-            if scope.is_empty() {
-                format!("[every project] {text}")
-            } else {
-                format!("[{scope}] {text}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n"))
+    lines.extend(rows.iter().map(|(scope, text)| {
+        if scope.is_empty() {
+            format!("[every project] {text}")
+        } else {
+            format!("[{scope}] {text}")
+        }
+    }));
+    Ok(lines.join("\n"))
 }
 
 /// What triage may settle until the owner writes their own: narrow on purpose.
@@ -554,6 +555,7 @@ pub async fn tool(o: &Arc<Orchestrator>, name: &str, args: &Value) -> Result<Str
     match name {
         "triage_card" => return card(o, args).await,
         "triage_jira_move" => return jira_move(o, args).await,
+        "triage_propose_order" => return crate::policy::propose(o, args).await,
         "triage_remind" => {
             let raw = args["id"].as_str().context("id required (C-3)")?.trim();
             let id: i64 = raw

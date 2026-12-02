@@ -85,6 +85,7 @@ const WITH_FORM = [
   'reply',
   'sprint_plan',
   'deliverable',
+  'policy_proposal',
 ]
 
 /// Copies a text the owner is handed (a deliverable), saying so on the button. Without
@@ -381,6 +382,35 @@ export default function Item() {
                       {typeof p.text === 'string' && p.text && <CopyText text={p.text} />}
                     </Row>
                   </CardFooter>
+                </Card>
+              )}
+
+              {it.kind === 'policy_proposal' && (
+                <Card>
+                  <CardHeader
+                    title={`A standing order for ${str(p.scope) || 'every project'}`}
+                    description="Triage proposes it from what you decided before. It is added to your standing orders only if you add it; you can edit them on the Triage page."
+                  />
+                  <CardContent>
+                    <Stack gap="2">
+                      <Pre>{str(p.line)}</Pre>
+                      <Text size="2" tone="muted" breakAll>
+                        Why, in triage's words: {str(p.why)}
+                      </Text>
+                    </Stack>
+                  </CardContent>
+                  {it.state === 'open' && (
+                    <CardFooter>
+                      <Row gap="2">
+                        <Button onClick={() => void send('accept')} loading={busy === 'accept'}>
+                          Add it
+                        </Button>
+                        <Button variant="secondary" onClick={() => void send('dismiss')} loading={busy === 'dismiss'}>
+                          Dismiss
+                        </Button>
+                      </Row>
+                    </CardFooter>
+                  )}
                 </Card>
               )}
 

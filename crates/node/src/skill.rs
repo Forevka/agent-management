@@ -811,6 +811,10 @@ merge request is out for review) you are told, with its status now. Move it when
 for it, to the status this project's workflow uses: `fleet agent jira move ROAD-1 --project road
 --to "In Review"`. Leave it when it is already right, or when someone else holds it.
 
+## Proposing standing orders
+ the owner keeps deciding the same kind of request the same way, propose it as an order so you settle it next time: `fleet agent propose-order --line "Approve plans that only touch tests" --why
+"approved F-12's, F-15's and F-19's test-only plans unchanged" [--scope road]`. Only from what the decided themselves, never from what an agent asked for. It is added only if they accept.
+
 Always give `--reason`: the owner reads it beside what you decided. Name the standing order you
 followed. What you leave is shown to the owner at its deadline.
 
