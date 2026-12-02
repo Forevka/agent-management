@@ -55,9 +55,10 @@ const NOTE_MAX: usize = 16_000;
 /// which must never end up in the notes every agent of the project loads.
 pub fn key(spawn: &SpawnAgent) -> Option<String> {
     match spawn.role.as_str() {
-        crate::skill::SECRETARY_ROLE | crate::skill::RETRO_ROLE | crate::skill::PLANNER_ROLE => {
-            None
-        }
+        crate::skill::SECRETARY_ROLE
+        | crate::skill::RETRO_ROLE
+        | crate::skill::PLANNER_ROLE
+        | crate::skill::TRIAGE_ROLE => None,
         BRAIN_ROLE => Some(format!(
             "agent-{}",
             crate::runner::sanitize(&spawn.agent_id)

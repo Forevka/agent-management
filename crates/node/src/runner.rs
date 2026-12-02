@@ -275,7 +275,10 @@ pub fn start(
     // day of them: each works in an empty directory of its own, so even the read-only commands
     // Claude allows without asking see nothing there (reads outside the working directory are
     // refused). The project mapping still picks the node.
-    let work_dir = if role == crate::skill::SECRETARY_ROLE || role == crate::skill::RETRO_ROLE {
+    let work_dir = if role == crate::skill::SECRETARY_ROLE
+        || role == crate::skill::RETRO_ROLE
+        || role == crate::skill::TRIAGE_ROLE
+    {
         let d = agent_dir.join("work");
         std::fs::create_dir_all(&d)?;
         d

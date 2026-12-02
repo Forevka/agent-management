@@ -362,6 +362,23 @@ for line in sys.stdin:
         tool("admin_propose", {"action": "folder_create", "params": {"name": "Notes"}})
         tool("web_link", {"page": "/secrets", "text": "Set the Jira token"})
         out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+    elif text.startswith("[Triage batch"):
+        # Triage deciding each request by a marker in its text: answer it, send it back, or put
+        # it to the owner; anything else is left for its deadline.
+        for block in text.split("\n--- ")[1:]:
+            head = block.split(" ", 1)[0]
+            if not head.startswith("Q-"):
+                continue
+            # The request itself, not the earlier ones the packet quotes for context.
+            request = block.split("\nRequest: ", 1)[-1]
+            if "triage-answer" in request:
+                tool("triage_settle", {"id": head, "decision": "answer", "text": "Blue, as before.",
+                                       "reason": "the owner answered this on the task before"})
+            elif "triage-return" in request:
+                tool("triage_return", {"id": head, "feedback": "Keep the public API."})
+            elif "triage-pass" in request:
+                tool("triage_pass", {"id": head, "note": "outside the standing orders"})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
     elif text.startswith("[Message from the owner] rule:"):
         # The brain recording a standing rule the owner states, in the owner's own turn.
         tool("standing_add", {"project": "demo", "text": text.split("rule:", 1)[1].strip()})

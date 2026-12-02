@@ -688,7 +688,7 @@ async fn dispatch_locked(
         .iter()
         .filter(|(n, _)| {
             n.can_run(&task.project)
-                && (!task.is_estimate() || fleet_proto::node_is_current(&n.app_version))
+                && (!needs_current_node(task) || fleet_proto::node_is_current(&n.app_version))
         })
         .collect();
     if candidates.is_empty() {
@@ -1260,7 +1260,21 @@ pub(crate) async fn build_spawn(
     // Sealed by the task and by the agent alike, so neither a planner given some other task nor
     // an estimate task given some other agent ever runs unsealed (fail closed).
     let is_planner = task.is_estimate() || agent.role == crate::model::PLANNER_ROLE;
-    let sealed = is_reader || is_planner;
+    // Triage reads every agent's requests (and through them, third parties' words): held as the
+    // secretary is, by its task and its agent alike (fail closed).
+    let is_triage = task.id == crate::model::TRIAGE_TASK
+        || agent.id == crate::model::TRIAGE_AGENT
+        || agent.role == crate::model::TRIAGE_ROLE;
+    let sealed = is_reader || is_planner || is_triage;
+    if is_triage {
+        // An older node knows nothing of its role: it would give it the worker's skill.
+        ensure!(
+            fleet_proto::node_is_current(&node.app_version),
+            "triage needs a node on this release; {} runs {}",
+            node.name,
+            node.app_version
+        );
+    }
     if is_planner {
         // An older node knows nothing of the seal: it would give the session the worker's skill
         // and write its auto memory into the project's shared folder. Placement keeps planners
@@ -1291,6 +1305,8 @@ pub(crate) async fn build_spawn(
         prompts::retro_system_prompt(o.memory.is_some())
     } else if is_planner {
         prompts::planner_system_prompt(o.memory.is_some())
+    } else if is_triage {
+        prompts::triage_system_prompt(o.memory.is_some())
     } else {
         prompts::agent_system_prompt(agent, task, &names, o.memory.is_some())
     };
@@ -1298,7 +1314,7 @@ pub(crate) async fn build_spawn(
     // the fleet-wide ones, the brain's every one (it writes the briefs). Not the sealed sessions,
     // which follow their own instructions only. Read at every start and resume, so a session
     // closed while idle comes back with the rules as they are now.
-    let system = if is_secretary || is_retro || is_planner {
+    let system = if sealed {
         system
     } else {
         let scope = if is_brain {
@@ -1328,7 +1344,9 @@ pub(crate) async fn build_spawn(
             .iter()
             .any(|t| t.starts_with(crate::planner::REVIEW_PREFIX));
     let mut parts = Vec::new();
-    if (fresh || texts.is_empty()) && !is_reader && !review {
+    // A session that only ever reads what it is handed (the secretary, the retrospective,
+    // triage) has no brief to start from: its first text is its first turn.
+    if (fresh || texts.is_empty()) && !is_reader && !is_triage && !review {
         parts.push(prompts::task_prompt(task));
     }
     // The secretary's queued texts (batches, notes) could pile up while it cannot run: its first
@@ -1378,6 +1396,12 @@ pub(crate) async fn build_spawn(
                 "Bash,Skill",
                 Some(o.cfg.retro.effort.clone()),
             )
+        } else if is_triage {
+            (
+                &o.cfg.triage.model,
+                "Bash,Skill",
+                Some(o.cfg.triage.effort.clone()),
+            )
         } else {
             (&o.cfg.secretary.model, "Bash,Skill", None)
         };
@@ -1426,6 +1450,8 @@ pub(crate) async fn build_spawn(
             "orchestrator".into()
         } else if is_planner {
             crate::model::PLANNER_ROLE.into()
+        } else if is_triage {
+            crate::model::TRIAGE_ROLE.into()
         } else {
             agent.role.clone()
         },
@@ -1446,6 +1472,12 @@ pub(crate) async fn build_spawn(
         run_id,
     })
 }
+/// Whether a task's sessions need a node on this release: a planner's and triage's, whose seal
+/// an older node knows nothing of (it would give them the worker's skill and memory).
+fn needs_current_node(task: &TaskRow) -> bool {
+    task.is_estimate() || task.id == crate::model::TRIAGE_TASK
+}
+
 /// Whether a Claude command (after its program) has `flag`, alone or as `flag=value`.
 fn sets_flag(command: &[String], flag: &str) -> bool {
     command
@@ -2416,7 +2448,7 @@ pub async fn dispatch_queued(o: &Arc<Orchestrator>) {
             && nodes.iter().any(|(n, load)| {
                 n.online
                     && n.can_run(&task.project)
-                    && (!task.is_estimate() || fleet_proto::node_is_current(&n.app_version))
+                    && (!needs_current_node(&task) || fleet_proto::node_is_current(&n.app_version))
                     && *load < i64::from(n.max_agents.max(1))
                     && session_node.is_none_or(|id| id == n.id)
                     && (crate::model::is_builtin_task(&task.id)

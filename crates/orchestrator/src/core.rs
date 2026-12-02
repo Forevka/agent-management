@@ -618,6 +618,21 @@ impl Orchestrator {
                     }
                     return Ok(());
                 }
+                // Triage's run lets its agent go as it ends, in the same statement, as a
+                // planner's does: between runs its task has nothing an older release could run
+                // (see `triage`). Its texts are rebuilt from its events, so none is given back.
+                if task.id == crate::model::TRIAGE_TASK {
+                    sqlx::query(
+                        "update tasks set running = false, agent_id = null, status = 'stopped',
+                                updated_at = now()
+                          where id = $1 and run_id = $2 and running",
+                    )
+                    .bind(&task_id)
+                    .bind(&run_id)
+                    .execute(&self.db)
+                    .await?;
+                    return Ok(());
+                }
                 // Only while this is still the task's running run: a dispatch since the read
                 // above has made a newer run current, or the run was already ended (lost,
                 // revoked, handed back) and maybe re-queued; either way this exit must not

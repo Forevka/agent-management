@@ -397,11 +397,15 @@ pub fn resolve_bank(
     bank: Option<&str>,
     shared: bool,
 ) -> Result<String> {
-    if agent.id == SECRETARY_AGENT
-        && (shared || bank.is_some_and(|b| b.trim() == project_bank(project)))
+    // The secretary and triage read others' words all day: what they keep stays in their own
+    // banks, never a project's shared one, which the brain and the project's agents read as
+    // their own memory.
+    if own_banks_only(agent) && (shared || bank.is_some_and(|b| b.trim() == project_bank(project)))
     {
         bail!(
-            "the secretary keeps its memory in its own banks (agent-secretary, agent-secretary--<name>)"
+            "{} keeps its memory in its own banks ({prefix}, {prefix}--<name>)",
+            agent.name,
+            prefix = agent_prefix(agent)
         );
     }
     if shared {
@@ -433,9 +437,16 @@ pub fn resolve_bank(
 /// Whether the caller may see a bank in `memory banks`.
 pub fn visible(agent: &AgentRow, project: &str, bank: &str) -> bool {
     agent.id == BRAIN_AGENT
-        || (bank == project_bank(project) && agent.id != SECRETARY_AGENT)
+        || (bank == project_bank(project) && !own_banks_only(agent))
         || bank == agent_prefix(agent)
         || bank.starts_with(&format!("{}--", agent_prefix(agent)))
+}
+
+/// The sessions whose memory stays in their own banks (see [`resolve_bank`]).
+fn own_banks_only(agent: &AgentRow) -> bool {
+    agent.id == SECRETARY_AGENT
+        || agent.id == crate::model::TRIAGE_AGENT
+        || agent.role == crate::model::TRIAGE_ROLE
 }
 
 /// Where a session's own Claude Code memory notes are kept: its project's shared bank for a

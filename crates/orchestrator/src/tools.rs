@@ -79,6 +79,19 @@ pub async fn handle(
             call.tool
         );
     }
+    // Triage reads requests that agents (and through them, third parties) wrote: its own tools to
+    // decide them, and reads (see `triage`). By the agent and by its role alike, as its spawn.
+    let is_triage =
+        agent.id == crate::model::TRIAGE_AGENT || agent.role == crate::model::TRIAGE_ROLE;
+    if is_triage
+        && !crate::triage::TOOLS.contains(&call.tool.as_str())
+        && !crate::triage::READS.contains(&call.tool.as_str())
+    {
+        bail!(
+            "{} is not available to triage: it decides agents' requests, and does nothing else",
+            call.tool
+        );
+    }
     // A planner reads a ticket and the code, and submits words: its own two tools, reading its
     // project's Jira, recalling what estimating it taught, and the permission hook (which refuses
     // everything). By the task and by the agent alike, as its spawn is sealed (fail closed).
@@ -124,6 +137,13 @@ pub async fn handle(
         "permission" => Ok(permission(o, node, &call, &task, &agent, &args).await?),
         // Its own estimates bank, or its project's with `--shared`; never written, never another.
         "memory_recall" if is_planner => ok(crate::planner::recall(o, &task, &args).await?),
+        // Deciding agents' requests (see `triage`): only its session's.
+        name if crate::triage::TOOLS.contains(&name) => {
+            if !is_triage {
+                bail!("{name} is only available to triage");
+            }
+            ok(crate::triage::tool(o, name, &args).await?)
+        }
         name if crate::planner::TOOLS.contains(&name) => {
             if !is_planner {
                 bail!("{name} is only available to a planner's estimate session");
@@ -570,7 +590,7 @@ pub async fn handle(
         // retrospective keeps the people records from what colleagues wrote, and its project
         // (the fleet's own) maps no channel, so without this it saw none.
         "feed_read" | "feed_search" => {
-            let scope = if is_brain || is_secretary || is_retro {
+            let scope = if is_brain || is_secretary || is_retro || is_triage {
                 crate::feeds::Scope::All
             } else {
                 crate::feeds::Scope::Task {
@@ -873,11 +893,12 @@ pub async fn handle(
                     "moving a ticket is the orchestrator's call: say where the work stands in your summary, or ask (`fleet agent ask`) if it must move now"
                 );
             }
-            // Only the brain may name another project: for an agent, its own task's project is
-            // the whole world, so one project's agents cannot read another's tracker.
+            // Only the brain (and triage, which reads, for requests from every project) may name
+            // another project: for an agent, its own task's project is the whole world, so one
+            // project's agents cannot read another's tracker.
             let project = args["project"]
                 .as_str()
-                .filter(|_| is_brain)
+                .filter(|_| is_brain || is_triage)
                 .map(str::to_owned)
                 .unwrap_or_else(|| task.project.clone());
             let j = crate::jira::for_project(o, &project).await?;
@@ -1117,8 +1138,8 @@ pub async fn handle(
                 o,
                 &crate::search::Filter {
                     // An agent's own project, whatever it names: one project's agents do not
-                    // read another's work.
-                    project: if is_brain {
+                    // read another's work. Triage judges requests from every project.
+                    project: if is_brain || is_triage {
                         text("project")
                     } else {
                         Some(task.project.clone())
@@ -1522,6 +1543,12 @@ async fn propose_reply(
         },
     )
     .await?;
+    // About its task, which it outlives (`task_id` is null so the task finishing leaves it open).
+    sqlx::query("update human_items set about_task = $2 where id = $1")
+        .bind(row.id)
+        .bind(&task.id)
+        .execute(&o.db)
+        .await?;
     // Only once the new card exists: a failed proposal leaves the earlier one standing.
     let replaced: Vec<HumanItemRow> = sqlx::query_as(
         "update human_items set state = 'cancelled',
@@ -1568,11 +1595,20 @@ async fn permission(
             .bind(&call.call_id)
             .fetch_optional(&o.db)
             .await?;
-    if agent.id == SECRETARY_AGENT {
+    // The secretary and triage read others' words all day: nothing they read may put a card in
+    // front of the owner, so whatever reaches the hook is refused.
+    if agent.id == SECRETARY_AGENT
+        || agent.id == crate::model::TRIAGE_AGENT
+        || agent.role == crate::model::TRIAGE_ROLE
+    {
         return Ok(Some(ToolResult {
             call_id: call.call_id.clone(),
             ok: true,
-            result: secretary::permission_denial().to_string(),
+            result: if agent.id == SECRETARY_AGENT {
+                secretary::permission_denial().to_string()
+            } else {
+                crate::triage::permission_denial().to_string()
+            },
         }));
     }
     // Likewise a planner: it needs no permission for anything it may do, and nothing it reads may
@@ -1593,6 +1629,7 @@ async fn permission(
                 "select * from human_items
                   where node_id = $1 and call_id = $2 and state = 'open'
                     and tg_msg is null and cardinality(tg_msgs) = 0
+                    and route is distinct from 'triage'
                     and created_at < now() - interval '1 minute'",
             )
             .bind(node.to_string())

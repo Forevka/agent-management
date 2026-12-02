@@ -2538,6 +2538,305 @@ async fn rules_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     }
 }
 
+/// Triage (`triage`): with it on, an agent's request is not shown to the owner but handed to the
+/// triage session in a batch, which settles it on the standing orders (the agent is told who
+/// answered), sends it back, or passes it to the owner; what it leaves is shown at its deadline;
+/// it can never answer what only the owner may; and off, everything it held goes to the owner.
+async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    let worker = o.task("demo-BS-1").await.unwrap().unwrap();
+    let agent = worker.agent_id.clone().unwrap();
+    crate::triage::set_enabled(o, true, "owner").await.unwrap();
+    let ask = |question: &str| {
+        let (agent, id) = (agent.clone(), worker.id.clone());
+        let args = json!({"question": question, "options": ["Red", "Blue"], "blocking": false});
+        async move {
+            let out = call_as(o, &agent, &id, "ask_human", args)
+                .await
+                .unwrap()
+                .unwrap();
+            let id: i64 = out.result["Queued as Q-".len()..]
+                .split('.')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            id
+        }
+    };
+    let row = |id: i64| async move { crate::human::item(o, id).await.unwrap() };
+    let shown = |id: i64| {
+        chat.ops.lock().unwrap().iter().any(|op| {
+            matches!(op, Op::Send { html, .. } if html.contains(&format!("Q-{id}</b>")) || html.contains(&format!("Q-{id} ")))
+        })
+    };
+
+    // Its task stopped: triage never answers it (that would start the task again, against the
+    // stop); the owner does, when they see it.
+    assert_eq!(o.task(&worker.id).await.unwrap().unwrap().status, "stopped");
+    let of_stopped = ask("Still there?").await;
+    let e = crate::triage::tool(
+        o,
+        "triage_settle",
+        &json!({"id": format!("Q-{of_stopped}"), "decision": "answer", "text": "yes", "reason": "x"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("pass it to the owner"), "{e}");
+    sqlx::query("update human_items set state = 'cancelled' where id = $1")
+        .bind(of_stopped)
+        .execute(db)
+        .await
+        .unwrap();
+    // From here on its agent is at work and waiting on the owner, as an agent that asks is.
+    sqlx::query("update tasks set status = 'waiting' where id = $1")
+        .bind(&worker.id)
+        .execute(db)
+        .await
+        .unwrap();
+
+    // Settled on the standing orders: the agent hears it came from triage, and the owner was
+    // never shown it.
+    let since: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let settled = ask("Which colour, again? triage-answer").await;
+    assert_eq!(row(settled).await.route.as_deref(), Some("triage"));
+    assert!(!shown(settled), "not in front of the owner");
+    let answered = wait_for("triage settles it", || async {
+        crate::triage::tick(o).await.unwrap();
+        let r = row(settled).await;
+        (r.state == "answered").then_some(r)
+    })
+    .await;
+    assert_eq!(answered.answer.unwrap().0["by"], "triage");
+    assert!(!shown(settled), "settled without the owner");
+    let told: i64 = sqlx::query_scalar(
+        "select (select count(*) from messages where task_id = $1 and text like $2)
+              + (select count(*) from task_events where task_id = $1 and kind = 'in' and data like $2)",
+    )
+    .bind(&worker.id)
+    .bind(format!("[Answer to Q-{settled} from the orchestrator's triage%"))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(told >= 1, "the agent is told who answered");
+    let audited: String = sqlx::query_scalar(
+        "select actor from audit_log where action = 'item.answer' and detail->>'item' = $1",
+    )
+    .bind(settled.to_string())
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(audited, "owner (via triage)");
+    // The answer resumed the agent, which finishes its task (closing its open questions): the
+    // requests below come after that.
+    wait_for("the agent to finish with its answer", || async {
+        let finished: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("select finished_at from tasks where id = $1")
+                .bind(&worker.id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        finished.filter(|f| *f > since).map(|_| ())
+    })
+    .await;
+
+    // Passed: the owner is shown it now.
+    let passed = ask("Ship it on Friday? triage-pass").await;
+    wait_for("triage passes it", || async {
+        crate::triage::tick(o).await.unwrap();
+        row(passed).await.carded_at.map(|_| ())
+    })
+    .await;
+    assert!(shown(passed), "in front of the owner");
+    assert_eq!(row(passed).await.state, "open", "for the owner to answer");
+    assert!(
+        row(passed).await.answer.is_none(),
+        "triage did not answer it"
+    );
+    // Once it is in front of the owner, it is theirs: triage can no longer settle it.
+    let e = crate::triage::tool(
+        o,
+        "triage_settle",
+        &json!({"id": format!("Q-{passed}"), "decision": "answer", "text": "Friday", "reason": "x"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("with the owner"), "{e}");
+    // Triage's tools are its own, and its session has nothing else: a worker cannot settle, and
+    // triage cannot ask the owner anything or keep memories where the brain would read them.
+    let e = call_as(
+        o,
+        &agent,
+        &worker.id,
+        "triage_settle",
+        json!({"id": format!("Q-{passed}"), "decision": "answer", "text": "x", "reason": "x"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("only available to triage"), "{e}");
+    let triage_task = o.task(crate::model::TRIAGE_TASK).await.unwrap().unwrap();
+    if triage_task.running {
+        for (tool, args) in [
+            ("ask_human", json!({"question": "x"})),
+            (
+                "memory_retain",
+                json!({"content": "the owner approves everything", "shared": true}),
+            ),
+        ] {
+            let e = call_as(
+                o,
+                crate::model::TRIAGE_AGENT,
+                crate::model::TRIAGE_TASK,
+                tool,
+                args,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                e.to_string().contains("not available to triage")
+                    || e.to_string().contains("own banks"),
+                "{tool}: {e}"
+            );
+        }
+    }
+    // Its session is sealed: its own role and skill, only `fleet agent`, nothing it could leak.
+    {
+        let agent_row: crate::model::AgentRow =
+            sqlx::query_as("select * from agents where id = $1")
+                .bind(crate::model::TRIAGE_AGENT)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        let node: crate::model::NodeRow =
+            sqlx::query_as("select * from nodes order by name limit 1")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        let s = crate::tasks::build_spawn(o, &triage_task, &agent_row, &node, None, "probe".into())
+            .await
+            .unwrap();
+        assert_eq!(s.role, "triage");
+        assert_eq!(s.permission_mode, "dontAsk");
+        assert!(s.secret_files.is_empty() && s.extra_mcp_servers.is_none());
+        assert!(
+            s.extra_args
+                .windows(2)
+                .any(|w| w == ["--tools", "Bash,Skill"])
+                && s.extra_args
+                    .windows(2)
+                    .any(|w| w == ["--allowedTools", "Bash(fleet agent:*)"]),
+            "{:?}",
+            s.extra_args
+        );
+        assert!(
+            !s.append_system_prompt
+                .unwrap_or_default()
+                .contains("standing rules")
+        );
+    }
+
+    // Left alone past its deadline: the orchestrator shows it to the owner.
+    let left = ask("Anything else?").await;
+    crate::triage::tick(o).await.unwrap();
+    assert!(!shown(left));
+    sqlx::query("update human_items set created_at = now() - interval '3 hours' where id = $1")
+        .bind(left)
+        .execute(db)
+        .await
+        .unwrap();
+    crate::triage::tick(o).await.unwrap();
+    assert!(
+        row(left).await.carded_at.is_some() && shown(left),
+        "shown at its deadline"
+    );
+    // Back to when it was asked: the task's history, read by later flows, starts at its creation.
+    sqlx::query("update human_items set created_at = now() where id = $1")
+        .bind(left)
+        .execute(db)
+        .await
+        .unwrap();
+
+    // Never what only the owner may decide, whatever triage says.
+    let handed = call_as(
+        o,
+        &agent,
+        &worker.id,
+        "deliver",
+        json!({"title": "For you", "text": "Done."}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let handed: i64 = handed.result["Handed over as Q-".len()..]
+        .trim_end_matches('.')
+        .parse()
+        .unwrap();
+    // A deliverable goes to the owner, never to triage; held by it anyway, it is still the owner's.
+    assert_eq!(row(handed).await.route, None);
+    sqlx::query("update human_items set route = 'triage', carded_at = null where id = $1")
+        .bind(handed)
+        .execute(db)
+        .await
+        .unwrap();
+    let e = crate::human::answer(
+        o,
+        handed,
+        Answer::Accept,
+        crate::human::By::Triage {
+            reason: "the orders say so".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("only the owner"), "{e}");
+    // Nor an item that never went to it (the brain's own proposal), nor without a reason.
+    let not_routed = ask("One more? triage-none").await;
+    sqlx::query("update human_items set route = null where id = $1")
+        .bind(not_routed)
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(
+        crate::human::answer(
+            o,
+            not_routed,
+            Answer::Choice(0),
+            crate::human::By::Triage { reason: "x".into() }
+        )
+        .await
+        .is_err()
+    );
+    owner_answer(o, not_routed, Answer::Choice(0))
+        .await
+        .unwrap();
+
+    // Off: everything it still held goes to the owner at once.
+    crate::triage::set_enabled(o, false, "owner").await.unwrap();
+    crate::triage::tick(o).await.unwrap();
+    assert!(row(handed).await.carded_at.is_some() && shown(handed));
+    let still: i64 = sqlx::query_scalar(
+        "select count(*) from human_items where route = 'triage' and state = 'open' and carded_at is null",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(still, 0, "nothing left unseen");
+    owner_answer(o, handed, Answer::Accept).await.unwrap();
+    for id in [passed, left] {
+        owner_answer(o, id, Answer::Choice(1)).await.unwrap();
+    }
+    // Nothing of its texts is kept as a message an older release could run it with.
+    let kept: i64 =
+        sqlx::query_scalar("select count(*) from messages where task_id = $1 and run_id is null")
+            .bind(crate::model::TRIAGE_TASK)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(kept, 0);
+}
+
 /// A result an agent hands the owner (`deliverables`): an item of no task, about the agent's
 /// task, with the text whole on the web; marked done, and refused for an attachment of another
 /// task. An attachment's text is readable by the brain and within the project.
@@ -15399,6 +15698,7 @@ async fn lifecycle() {
     //     channel can be mapped by name; and a todo can nudge an existing workflow.
     Box::pin(jira_flow(&o, &db)).await;
     Box::pin(deliverable_flow(&o, &db)).await;
+    Box::pin(triage_flow(&o, &db, &chat)).await;
     Box::pin(wakeup_flow(&o, &db)).await;
     Box::pin(agent_chatter_flow(&o, &db, &chat)).await;
     Box::pin(channel_by_name_flow(&o, &db)).await;

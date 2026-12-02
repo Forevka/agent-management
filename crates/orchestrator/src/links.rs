@@ -44,6 +44,12 @@ pub fn classify(raw: &str) -> Result<(String, String)> {
         s.len()
     );
     if s.starts_with("http://") || s.starts_with("https://") {
+        // One unbroken address: a link is shown and quoted in many places, and one with a
+        // newline in it could pass for other text there.
+        ensure!(
+            !s.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "a link is one address, without spaces or line breaks"
+        );
         return Ok(("url".into(), s.to_owned()));
     }
     if let Some(n) = s.strip_prefix('!')

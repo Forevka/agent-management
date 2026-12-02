@@ -52,6 +52,7 @@ pub mod tasks;
 pub mod tg;
 pub mod tools;
 pub mod topics;
+pub mod triage;
 pub mod usage;
 pub mod vault;
 pub mod wakeups;

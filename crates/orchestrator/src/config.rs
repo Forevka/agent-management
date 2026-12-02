@@ -61,6 +61,70 @@ pub struct Config {
     /// Planner sessions: a read-only session per roadmap ticket that estimates it, and later
     /// reviews its own estimate (see `planner`).
     pub planner: PlannerConfig,
+    pub triage: TriageConfig,
+}
+
+/// The triage session (see `triage`): what of the agents' requests needs the owner.
+#[derive(Debug, Clone)]
+pub struct TriageConfig {
+    /// On by default (`FLEET_TRIAGE=off` turns it off); the owner's switch on the web, kept in
+    /// `kv`, wins over this.
+    pub enabled: bool,
+    /// Its Claude model: Sonnet by default, a judge of requests, not a coder.
+    pub model: String,
+    /// Its effort.
+    pub effort: String,
+    /// How long a blocking item (a plan, a question, an agent's question) waits for triage to
+    /// decide before the orchestrator shows it to the owner itself.
+    pub deadline_minutes: i64,
+    /// The same for an item nobody waits on (a deliverable, a reply to approve).
+    pub deadline_fyi_minutes: i64,
+    /// At most this many batches an hour.
+    pub turns_per_hour: i64,
+    /// A batch waits this long after its newest event, so requests that come together go together.
+    pub debounce_secs: i64,
+}
+
+impl TriageConfig {
+    fn from_env() -> Result<Self> {
+        let text = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let model = text("FLEET_TRIAGE_MODEL").unwrap_or_else(|| "sonnet".to_owned());
+        crate::model::check_model_value("FLEET_TRIAGE_MODEL", &model)?;
+        let effort = text("FLEET_TRIAGE_EFFORT").unwrap_or_else(|| "medium".to_owned());
+        crate::model::check_effort(&effort).context("FLEET_TRIAGE_EFFORT")?;
+        Ok(Self {
+            enabled: !matches!(
+                text("FLEET_TRIAGE").as_deref(),
+                Some("0" | "off" | "false" | "no")
+            ),
+            model,
+            effort,
+            deadline_minutes: env_num("FLEET_TRIAGE_DEADLINE_MINUTES", 10).max(1),
+            deadline_fyi_minutes: env_num("FLEET_TRIAGE_DEADLINE_FYI_MINUTES", 120).max(1),
+            turns_per_hour: env_num("FLEET_TRIAGE_TURNS_PER_HOUR", 30).max(1),
+            debounce_secs: env_num("FLEET_TRIAGE_DEBOUNCE_SECS", 20).max(0),
+        })
+    }
+
+    pub fn test() -> Self {
+        Self {
+            // Off: every existing flow shows its items to the owner at once, as before; the
+            // triage flow turns it on for itself (`kv`).
+            enabled: false,
+            model: "sonnet".into(),
+            effort: "medium".into(),
+            deadline_minutes: 10,
+            deadline_fyi_minutes: 120,
+            turns_per_hour: 30,
+            // None: the end-to-end test sends what it made at once.
+            debounce_secs: 0,
+        }
+    }
 }
 
 /// Planner sessions (see `planner`). Off by default: until they are turned on (once checked
@@ -550,6 +614,7 @@ impl Config {
             roadmap: roadmap.clone(),
             jira: JiraConfig::from_env(roadmap.sync_minutes),
             planner,
+            triage: TriageConfig::from_env()?,
         })
     }
 
@@ -589,6 +654,7 @@ impl Config {
             roadmap: RoadmapConfig::test(),
             jira: JiraConfig::test(),
             planner: PlannerConfig::test(),
+            triage: TriageConfig::test(),
         }
     }
 }

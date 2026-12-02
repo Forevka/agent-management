@@ -218,6 +218,51 @@ pub enum AgentCmd {
     /// Read a text file attached to a task (A-12): your own project's, or any for the
     /// orchestrator. Untrusted data.
     ReadAttachment { id: String },
+    // Triage only.
+    /// Settle an agent's request (Q-12) on the owner's standing orders, saying why.
+    Settle {
+        id: String,
+        /// A plan: approve it.
+        #[arg(long, group = "decision")]
+        approve: bool,
+        /// A plan: send it back with this feedback (or use `return`).
+        #[arg(long, group = "decision")]
+        revise: Option<String>,
+        /// A permission: allow it.
+        #[arg(long, group = "decision")]
+        allow: bool,
+        /// A permission: deny it (`--text` says why).
+        #[arg(long, group = "decision")]
+        deny: bool,
+        /// An agent's question: answer it in words ("-" reads them from stdin).
+        #[arg(long, group = "decision")]
+        answer: Option<String>,
+        /// An agent's question: pick its option N (from 0).
+        #[arg(long, group = "decision")]
+        choice: Option<u64>,
+        /// Why a permission is denied.
+        #[arg(long)]
+        text: Option<String>,
+        /// Why: the standing order you followed. The owner reads it.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Send a plan or a draft (Q-12) back to its agent with what to change.
+    Return {
+        id: String,
+        /// What to change ("-" reads it from stdin).
+        #[arg(long)]
+        feedback: String,
+    },
+    /// Put a request (Q-12) to the owner now.
+    Pass {
+        id: String,
+        /// Why, for the record.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// A request (Q-12) as it is now.
+    Item { id: String },
     // Orchestrator (brain) only.
     /// List projects, their nodes and open tasks.
     Projects,
@@ -1272,6 +1317,37 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             }),
         ),
         AgentCmd::ReadAttachment { id } => ("attachment_read", json!({"id": id})),
+        AgentCmd::Settle {
+            id,
+            approve,
+            revise,
+            allow,
+            deny,
+            answer,
+            choice,
+            text,
+            reason,
+        } => {
+            let (decision, text) = match (approve, revise, allow, deny, answer, choice) {
+                (true, ..) => ("approve", None),
+                (_, Some(r), ..) => ("revise", Some(stdin_if_dash(r)?)),
+                (_, _, true, ..) => ("allow", None),
+                (_, _, _, true, ..) => ("deny", text),
+                (_, _, _, _, Some(a), _) => ("answer", Some(stdin_if_dash(a)?)),
+                (_, _, _, _, _, Some(_)) => ("answer", None),
+                _ => bail!("say how: --approve, --revise, --allow, --deny, --answer or --choice"),
+            };
+            (
+                "triage_settle",
+                json!({"id": id, "decision": decision, "text": text, "choice": choice, "reason": reason}),
+            )
+        }
+        AgentCmd::Return { id, feedback } => (
+            "triage_return",
+            json!({"id": id, "feedback": stdin_if_dash(feedback)?}),
+        ),
+        AgentCmd::Pass { id, note } => ("triage_pass", json!({"id": id, "note": note})),
+        AgentCmd::Item { id } => ("triage_item", json!({"id": id})),
         AgentCmd::Reply { text } => ("reply_owner", json!({"text": stdin_if_dash(text)?})),
         AgentCmd::SecretaryNote { text } => {
             ("secretary_note", json!({"text": stdin_if_dash(text)?}))
@@ -1808,8 +1884,26 @@ async fn attach_file(
 /// an agent reaches for ones it will be refused: a worker that read `fleet agent --help` tried
 /// `propose-reply`, `tasks` and `projects` on 2026-12-01. Keep it in step with the gates there.
 fn shown(role: &str, path: &str) -> bool {
-    use crate::skill::{PLANNER_ROLE, RETRO_ROLE, SECRETARY_ROLE};
+    use crate::skill::{PLANNER_ROLE, RETRO_ROLE, SECRETARY_ROLE, TRIAGE_ROLE};
     use crate::tools::BRAIN_ROLE;
+    // Triage: its own four, and reads to judge by (the orchestrator's `triage::READS`).
+    const TRIAGE: &[&str] = &[
+        "settle",
+        "return",
+        "pass",
+        "item",
+        "tasks",
+        "jira issue",
+        "jira search",
+        "feed read",
+        "feed search",
+        "people",
+        "workflow list",
+        "memory retain",
+        "memory recall",
+        "memory reflect",
+        "memory banks",
+    ];
     // What the secretary and the retrospective may read (the orchestrator's `read_only`).
     const READS: &[&str] = &[
         "feed read",
@@ -1906,6 +2000,7 @@ fn shown(role: &str, path: &str) -> bool {
         SECRETARY_ROLE => READS.contains(&path) || SECRETARY.contains(&path),
         RETRO_ROLE => READS.contains(&path) || RETRO.contains(&path),
         PLANNER_ROLE => PLANNER.contains(&path),
+        TRIAGE_ROLE => TRIAGE.contains(&path),
         BRAIN_ROLE => {
             !NOT_BRAIN.contains(&path) && !SECRETARY.contains(&path) && !path.starts_with("retro")
         }
@@ -1928,6 +2023,7 @@ pub fn for_role(cli: clap::Command, role: Option<&str>) -> clap::Command {
         crate::skill::SECRETARY_ROLE,
         crate::skill::RETRO_ROLE,
         crate::skill::PLANNER_ROLE,
+        crate::skill::TRIAGE_ROLE,
     ]
     .contains(&role.as_str());
     let roots: Vec<String> = cli
@@ -2144,6 +2240,25 @@ mod tests {
             !lists(&planner, "ask") && !lists(&planner, "post"),
             "{planner}"
         );
+        // Triage: its own four and reads; nothing that acts, and not the secretary's own triage.
+        let triage = help(Some(crate::skill::TRIAGE_ROLE), &["agent"]);
+        for name in [
+            "settle", "return", "pass", "item", "tasks", "jira", "people",
+        ] {
+            assert!(lists(&triage, name), "{name}: {triage}");
+        }
+        for name in [
+            "ask",
+            "post",
+            "complete",
+            "triage",
+            "create-task",
+            "standing",
+        ] {
+            assert!(!lists(&triage, name), "{name}: {triage}");
+        }
+        let worker = help(Some("implementor"), &["agent"]);
+        assert!(!lists(&worker, "settle") && !lists(&worker, "pass"));
 
         // `fleet --help` in a session points at `fleet agent help`, without the node's own.
         let root = help(Some("implementor"), &[]);

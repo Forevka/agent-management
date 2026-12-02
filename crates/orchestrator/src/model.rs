@@ -255,6 +255,11 @@ pub struct HumanItemRow {
     /// The task an agent's proposal is about, for one that belongs to no task (`task_id` null),
     /// so that the task finishing leaves the owner's decision open (`speech`).
     pub about_task: Option<String>,
+    /// `triage` when the triage session decides it (see `triage`); none when it goes straight to
+    /// the owner.
+    pub route: Option<String>,
+    /// When the owner was first shown an item triage held.
+    pub carded_at: Option<DateTime<Utc>>,
 }
 
 /// Task states. Kept as text in the database so they read well in SQL.
@@ -277,9 +282,14 @@ pub const SECRETARY_AGENT: &str = "secretary";
 /// The daily retrospective's (see `retro`).
 pub const RETRO_TASK: &str = "retro";
 pub const RETRO_AGENT: &str = "retro";
+/// The triage session's (see `triage`), which decides what of the agents' requests needs the
+/// owner. Its role is the node's name for its skill.
+pub const TRIAGE_TASK: &str = "triage";
+pub const TRIAGE_AGENT: &str = "triage";
+pub const TRIAGE_ROLE: &str = "triage";
 
-/// The fleet's own long-lived sessions (the brain, the secretary, the retrospective): never
-/// planned, never "finished", not listed or administered as ordinary tasks and agents.
+/// The fleet's own long-lived sessions (the brain, the secretary, the retrospective, triage):
+/// never planned, never "finished", not listed or administered as ordinary tasks and agents.
 pub fn is_builtin_task(id: &str) -> bool {
     BUILTIN_TASKS.contains(&id)
 }
@@ -288,8 +298,8 @@ pub fn is_builtin_agent(id: &str) -> bool {
 }
 
 /// The same ids as slices, for the queries that have to exclude them in SQL.
-pub const BUILTIN_AGENTS: &[&str] = &[BRAIN_AGENT, SECRETARY_AGENT, RETRO_AGENT];
-pub const BUILTIN_TASKS: &[&str] = &[BRAIN_TASK, SECRETARY_TASK, RETRO_TASK];
+pub const BUILTIN_AGENTS: &[&str] = &[BRAIN_AGENT, SECRETARY_AGENT, RETRO_AGENT, TRIAGE_AGENT];
+pub const BUILTIN_TASKS: &[&str] = &[BRAIN_TASK, SECRETARY_TASK, RETRO_TASK, TRIAGE_TASK];
 
 #[derive(Debug, Clone, FromRow)]
 pub struct TodoRow {

@@ -936,7 +936,7 @@ async fn command(
         "/tasks" => {
             #[allow(clippy::type_complexity)]
             let rows: Vec<(String, String, String, bool, Option<chrono::DateTime<chrono::Utc>>)> =
-                sqlx::query_as("select id, title, status, running, dispatched_at from tasks where id not in ('brain', 'secretary', 'retro') and kind is distinct from 'estimate' and status not in ('done') order by updated_at desc limit 30")
+                sqlx::query_as("select id, title, status, running, dispatched_at from tasks where id not in ('brain', 'secretary', 'retro', 'triage') and kind is distinct from 'estimate' and status not in ('done') order by updated_at desc limit 30")
                     .fetch_all(&o.db)
                     .await?;
             if rows.is_empty() {
@@ -1012,6 +1012,10 @@ async fn command(
             tasks::reset_builtin(o, crate::model::SECRETARY_TASK).await?;
             "The secretary will start a fresh session with its next batch or your next message in the Inbox (its todos and rules stay).".into()
         }
+        "/triage_reset" => {
+            tasks::reset_builtin(o, crate::model::TRIAGE_TASK).await?;
+            "Triage will start a fresh session with its next batch (what it decided stays on the record).".into()
+        }
         "/retro_reset" => {
             tasks::reset_builtin(o, crate::model::RETRO_TASK).await?;
             "The retrospective will start a fresh session at its next run (its proposals stay)."
@@ -1074,7 +1078,7 @@ async fn command(
             }
             s
         }
-        "/help" | "/start" => "Write in General to talk to the orchestrator, or in 📋 Inbox to talk to the secretary. Reply in a task topic to talk to its agent; reply to a question to answer it.\n/status /queue /tasks /habits /retro /wakeups /stop [task] /web /invite /brain_reset /secretary_reset /retro_reset\n/away [2026-12-07 | 7d] silences pings and holds new work while the secretary keeps writing todos; /back ends it with a catch-up.".into(),
+        "/help" | "/start" => "Write in General to talk to the orchestrator, or in 📋 Inbox to talk to the secretary. Reply in a task topic to talk to its agent; reply to a question to answer it.\n/status /queue /tasks /habits /retro /wakeups /stop [task] /web /invite /brain_reset /secretary_reset /triage_reset /retro_reset\n/away [2026-12-07 | 7d] silences pings and holds new work while the secretary keeps writing todos; /back ends it with a catch-up.".into(),
         _ => format!("Unknown command {}. Try /help.", esc(cmd)),
     };
     o.chat

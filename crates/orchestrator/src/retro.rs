@@ -552,7 +552,7 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
                 coalesce((select extract(epoch from (max(coalesce(r.ended_at, now())) - min(r.started_at)))::int8
                             from runs r where r.task_id = t.id), 0)
            from tasks t
-          where t.updated_at > now() - make_interval(days => $2::int) and t.id not in ('brain', 'secretary', 'retro')
+          where t.updated_at > now() - make_interval(days => $2::int) and t.id not in ('brain', 'secretary', 'retro', 'triage')
             and t.kind is distinct from 'estimate'
           order by t.updated_at desc
           limit $1",

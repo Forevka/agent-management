@@ -255,6 +255,7 @@ pub async fn decide(
         "select exists(select 1 from human_items h join tasks t on t.id = h.task_id
                         where h.kind = 'plan' and h.state = 'answered'
                           and not coalesce((h.answer->>'approved')::bool, true)
+                          and coalesce(h.answer->>'by', 'owner') = 'owner'
                           and t.project = $1 and {shape} like $2)",
         shape = SHAPE_SQL.replace("{}", "t.title"),
     ))

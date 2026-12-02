@@ -308,6 +308,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             tg_msgs: vec![],
             about_task: None,
+            route: None,
+            carded_at: None,
         }
     }
 

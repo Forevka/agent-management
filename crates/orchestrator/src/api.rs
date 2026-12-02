@@ -326,7 +326,7 @@ async fn overview(State(o): State<O>, h: HeaderMap) -> Api {
                 count(t.id) filter (where t.status not in ('done','stopped','failed')) as open,
                 count(t.id) filter (where t.running) as running,
                 count(t.id) as total
-         from projects p left join tasks t on t.project = p.slug and t.id not in ('brain','secretary','retro')
+         from projects p left join tasks t on t.project = p.slug and t.id not in ('brain','secretary','retro','triage')
                                            and t.kind is distinct from 'estimate'
          group by p.slug, p.name, p.color order by p.slug",
     )
@@ -1510,7 +1510,7 @@ async fn project(State(o): State<O>, h: HeaderMap, Path(slug): Path<String>) -> 
         .await?;
     // Its work: not a planner's estimate sessions, which are the roadmap's business.
     let tasks: Vec<TaskRow> = sqlx::query_as(
-        "select * from tasks where project = $1 and id not in ('brain','secretary','retro')
+        "select * from tasks where project = $1 and id not in ('brain','secretary','retro','triage')
            and kind is distinct from 'estimate' order by updated_at desc limit 100",
     )
     .bind(&slug)
@@ -1521,7 +1521,7 @@ async fn project(State(o): State<O>, h: HeaderMap, Path(slug): Path<String>) -> 
     // must agree with its count. Bounded all the same, as every list here is.
     let open_rows: Vec<TaskRow> = sqlx::query_as(
         "select * from tasks where project = $1 and status not in ('done','stopped','failed')
-           and id not in ('brain','secretary','retro') and kind is distinct from 'estimate'
+           and id not in ('brain','secretary','retro','triage') and kind is distinct from 'estimate'
          order by updated_at desc limit 200",
     )
     .bind(&slug)
@@ -1530,7 +1530,7 @@ async fn project(State(o): State<O>, h: HeaderMap, Path(slug): Path<String>) -> 
     let (sessions, open): (i64, i64) = sqlx::query_as(
         "select (select count(*) from runs where project = $1),
                 (select count(*) from tasks where project = $1 and status not in ('done','stopped','failed')
-                   and id not in ('brain','secretary','retro') and kind is distinct from 'estimate')",
+                   and id not in ('brain','secretary','retro','triage') and kind is distinct from 'estimate')",
     )
     .bind(&slug)
     .fetch_one(&o.db)

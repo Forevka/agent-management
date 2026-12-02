@@ -94,9 +94,13 @@ pub(crate) async fn create_with(
         .project
         .clone()
         .or_else(|| item.task.map(|t| t.project.clone()));
+    // An agent's request goes to triage, which decides whether the owner is needed (`triage`);
+    // not one the orchestrator answers at once (a plan under an `auto` gate).
+    let to_triage =
+        announce_it && crate::triage::routes(o, item.agent_id.as_deref(), item.kind).await;
     let row: HumanItemRow = sqlx::query_as(
-        "insert into human_items (project, task_id, agent_id, kind, blocking, payload, node_id, call_id)
-         values ($1, $2, $3, $4, $5, $6, $7, $8) returning *",
+        "insert into human_items (project, task_id, agent_id, kind, blocking, payload, node_id, call_id, route)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning *",
     )
     .bind(&project)
     .bind(item.task.map(|t| t.id.clone()))
@@ -106,11 +110,16 @@ pub(crate) async fn create_with(
     .bind(&item.payload)
     .bind(&item.node_id)
     .bind(&item.call_id)
+    .bind(to_triage.then_some("triage"))
     .fetch_one(&o.db)
     .await?;
-    // The agent now waits on the owner: "typing…" would say the opposite. Either way they have
-    // something of the agent's to read, so their own message counts as answered (`working`).
-    // Not for an item the orchestrator answers at once: the agent carries straight on.
+    if to_triage {
+        crate::triage::event(o, "item", Some(row.id), project.as_deref(), "").await;
+    }
+    // The agent now waits on the owner (or on triage, for them): "typing…" would say the
+    // opposite. Either way they have something of the agent's to read, so their own message
+    // counts as answered (`working`). Not for an item the orchestrator answers at once: the agent
+    // carries straight on.
     if announce_it && let Some(task) = item.task {
         if item.blocking {
             o.stop_working(&task.id);
@@ -118,7 +127,11 @@ pub(crate) async fn create_with(
             o.working.answered(&task.id);
         }
     }
-    if announce_it && let Err(e) = announce(o, &row, item.task).await {
+    // Triage decides whether the owner sees it, and its fallback shows it if it does not.
+    if announce_it
+        && !to_triage
+        && let Err(e) = announce(o, &row, item.task).await
+    {
         tracing::warn!("announcing Q-{} failed: {e:#}", row.id);
     }
     if item.blocking
@@ -538,6 +551,8 @@ pub enum By {
     PlanGate,
     /// One of the owner's habits (`habits`), by id.
     Habit(i64),
+    /// The triage session (`triage`), on the owner's standing orders, saying why.
+    Triage { reason: String },
 }
 
 impl By {
@@ -547,6 +562,7 @@ impl By {
             By::Owner => "owner".into(),
             By::PlanGate => "plan_gate".into(),
             By::Habit(id) => format!("habit:{id}"),
+            By::Triage { .. } => "triage".into(),
         }
     }
 
@@ -556,12 +572,77 @@ impl By {
             By::Owner => "owner".into(),
             By::PlanGate => "owner (via plan gate)".into(),
             By::Habit(id) => format!("owner (via habit {id})"),
+            By::Triage { .. } => "owner (via triage)".into(),
+        }
+    }
+
+    /// Who an agent is told answered it.
+    fn who(&self) -> &'static str {
+        match self {
+            By::Triage { .. } => "the orchestrator's triage, on the owner's standing orders",
+            _ => "the human",
         }
     }
 }
 
+/// `the human` as the start of a sentence.
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// What only the owner may decide, whoever else could answer the item: speaking in their name
+/// in a conversation, access and money, and anything the owner is handed to act on. Why, when
+/// it is so. The code's limit, whatever the triage session's standing orders say.
+pub(crate) fn owner_only(row: &HumanItemRow, ans: &Answer) -> Option<&'static str> {
+    match (row.kind.as_str(), ans) {
+        ("slack_reply" | "reply", Answer::Accept) => Some("a reply is sent in the owner's name"),
+        ("admin_change", ans) if !matches!(ans, Answer::Dismiss | Answer::Deny) => {
+            Some("a change to the fleet's setup is the owner's")
+        }
+        (
+            "task_proposal" | "sprint_plan" | "retro_proposal" | "policy_proposal",
+            Answer::Accept,
+        ) => Some("starting work or changing standing orders is the owner's"),
+        (crate::deliverables::DELIVERABLE, _) => Some("a deliverable is handed to the owner"),
+        ("permission", Answer::Allow) if permission_needs_owner(&row.payload.0) => {
+            Some("it touches credentials or secrets")
+        }
+        _ => None,
+    }
+}
+
+/// Whether a tool permission reaches what only the owner may open: credentials, keys, secrets,
+/// a login. Read off the call as text, so it errs towards asking.
+fn permission_needs_owner(payload: &Value) -> bool {
+    const MARKS: [&str; 16] = [
+        ".env",
+        ".ssh",
+        "id_rsa",
+        "id_ed25519",
+        "credential",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "private key",
+        "auth login",
+        "auth token",
+        "kubeconfig",
+        ".aws",
+        ".netrc",
+        "keychain",
+    ];
+    let call = format!("{} {}", payload["tool_name"], shown(payload)).to_lowercase();
+    MARKS.iter().any(|m| call.contains(m))
+}
+
 /// Refuses an answer `by` may not give, before anything is claimed. The owner answers anything;
-/// what the owner set the fleet's own approvers up to do is approving plans, and nothing else.
+/// a plan gate and a habit approve plans and nothing else; triage answers only what was routed
+/// to it, never what only the owner may decide, and always says why.
 fn check_actor(row: &HumanItemRow, ans: &Answer, by: &By) -> Result<()> {
     match by {
         By::Owner => Ok(()),
@@ -573,6 +654,36 @@ fn check_actor(row: &HumanItemRow, ans: &Answer, by: &By) -> Result<()> {
                 row.id,
                 row.kind
             );
+            Ok(())
+        }
+        By::Triage { reason } => {
+            anyhow::ensure!(
+                row.route.as_deref() == Some("triage"),
+                "Q-{} was not given to triage: it is the owner's",
+                row.id
+            );
+            anyhow::ensure!(
+                row.carded_at.is_none(),
+                "Q-{} is with the owner now",
+                row.id
+            );
+            anyhow::ensure!(!reason.trim().is_empty(), "say why (a reason)");
+            if let Some(why) = owner_only(row, ans) {
+                bail!("only the owner may answer Q-{} that way: {why}", row.id);
+            }
+            // A plan that itself says it needs someone (an open question, a blocker) is the
+            // owner's, as it is for a habit.
+            if row.kind == "plan"
+                && matches!(ans, Answer::Approve)
+                && let Some(stop) = row.payload.0["input"]["plan"]
+                    .as_str()
+                    .and_then(crate::habits::stopper)
+            {
+                bail!(
+                    "Q-{}'s plan says \"{stop}\": that is the owner's to decide",
+                    row.id
+                );
+            }
             Ok(())
         }
     }
@@ -588,18 +699,44 @@ pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer, by: By) -> Resu
     {
         return edit_reply(o, id, t).await;
     }
-    // Claim the item atomically so a double click or a web+Telegram race answers once.
-    let claimed: Option<HumanItemRow> =
-        sqlx::query_as("update human_items set state = 'answered', answered_at = now() where id = $1 and state = 'open' returning *")
-            .bind(id)
-            .fetch_optional(&o.db)
-            .await?;
+    let by_triage = matches!(by, By::Triage { .. });
+    // Triage never wakes a task that is over: its answer would start the task again, against
+    // the owner's stop (or after its work was done). It passes such an item instead.
+    if by_triage {
+        let task_id = current.task_id.as_deref().or(current.about_task.as_deref());
+        if let Some(t) = match task_id {
+            Some(t) => o.task(t).await?,
+            None => None,
+        } && crate::triage::finished(&t)
+        {
+            bail!(
+                "Q-{id}'s task is {}: pass it to the owner instead",
+                t.status
+            );
+        }
+    }
+    // Claim the item atomically so a double click or a web+Telegram race answers once. Triage
+    // only while the owner has not been shown it: once it is in front of them, it is theirs.
+    let claimed: Option<HumanItemRow> = sqlx::query_as(
+        "update human_items set state = 'answered', answered_at = now()
+          where id = $1 and state = 'open' and (not $2 or carded_at is null) returning *",
+    )
+    .bind(id)
+    .bind(by_triage)
+    .fetch_optional(&o.db)
+    .await?;
     let Some(row) = claimed else {
         let row = item(o, id).await?;
+        if by_triage && row.state == "open" {
+            bail!("Q-{id} is with the owner now");
+        }
         // The agent closed its own question (`close_own_question`) while the owner was writing
         // their answer: it may say something else than what the agent took as settled ("no, use
-        // the VPN"), so it still goes to the agent rather than nowhere.
-        if let Some(said) = late_answer(&row, &ans) {
+        // the VPN"), so it still goes to the agent rather than nowhere. Only the owner's: anyone
+        // else's late words would reach the agent as theirs.
+        if by == By::Owner
+            && let Some(said) = late_answer(&row, &ans)
+        {
             let task = o
                 .task(row.task_id.as_deref().context("question has no task")?)
                 .await?
@@ -625,13 +762,17 @@ pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer, by: By) -> Resu
         }
         return Ok(format!("Q-{id} is already {}", row.state));
     };
-    let result = apply(o, &row, ans).await;
+    let result = apply(o, &row, ans, &by).await;
     match &result {
         Ok((summary, stored)) => {
             // Who answered goes with the answer, so every view can say so.
             let mut stored = stored.clone();
             if let Some(m) = stored.as_object_mut() {
                 m.insert("by".into(), json!(by.tag()));
+                // Triage says why, and the owner reads it beside what it decided.
+                if let By::Triage { reason } = &by {
+                    m.insert("reason".into(), json!(clip(reason, 500)));
+                }
             }
             sqlx::query(
                 "update human_items set answer = coalesce(answer, '{}'::jsonb) || $2 where id = $1",
@@ -670,7 +811,12 @@ pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer, by: By) -> Resu
     result.map(|(s, _)| format!("Q-{id}: {s}"))
 }
 
-async fn apply(o: &Arc<Orchestrator>, row: &HumanItemRow, ans: Answer) -> Result<(String, Value)> {
+async fn apply(
+    o: &Arc<Orchestrator>,
+    row: &HumanItemRow,
+    ans: Answer,
+    by: &By,
+) -> Result<(String, Value)> {
     let p = &row.payload.0;
     match (row.kind.as_str(), ans) {
         ("ask", ans) => {
@@ -689,7 +835,7 @@ async fn apply(o: &Arc<Orchestrator>, row: &HumanItemRow, ans: Answer) -> Result
             tasks::deliver(
                 o,
                 &task,
-                format!("[Answer to Q-{} from the human] {text}", row.id),
+                format!("[Answer to Q-{} from {}] {text}", row.id, by.who()),
             )
             .await?;
             Ok((text.clone(), json!({"text": text})))
@@ -718,7 +864,8 @@ async fn apply(o: &Arc<Orchestrator>, row: &HumanItemRow, ans: Answer) -> Result
         }
         ("plan", Answer::Revise(feedback)) | ("plan", Answer::Text(feedback)) => {
             let message = format!(
-                "The human asked for changes to the plan. Revise it and present it again with ExitPlanMode.\n\nFeedback:\n{feedback}"
+                "{} asked for changes to the plan. Revise it and present it again with ExitPlanMode.\n\nFeedback:\n{feedback}",
+                capitalised(by.who())
             );
             reply_permission(o, row, json!({"behavior": "deny", "message": message}))?;
             Ok((
@@ -798,7 +945,7 @@ async fn apply(o: &Arc<Orchestrator>, row: &HumanItemRow, ans: Answer) -> Result
             reply_permission(
                 o,
                 row,
-                json!({"behavior": "deny", "message": "The human denied this action. Find another way or ask with ask_human."}),
+                json!({"behavior": "deny", "message": format!("{} denied this action. Find another way or ask with ask_human.", capitalised(by.who()))}),
             )?;
             Ok(("denied".into(), json!({"allow": false})))
         }
@@ -808,7 +955,7 @@ async fn apply(o: &Arc<Orchestrator>, row: &HumanItemRow, ans: Answer) -> Result
             reply_permission(
                 o,
                 row,
-                json!({"behavior": "deny", "message": format!("The human denied this action and wrote: {t}")}),
+                json!({"behavior": "deny", "message": format!("{} denied this action and wrote: {t}", capitalised(by.who()))}),
             )?;
             Ok((format!("denied: {t}"), json!({"allow": false, "note": t})))
         }
@@ -1329,6 +1476,83 @@ pub fn is_waiting(task: &TaskRow) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn item(kind: &str, payload: Value, route: Option<&str>) -> HumanItemRow {
+        HumanItemRow {
+            id: 7,
+            project: Some("demo".into()),
+            task_id: Some("demo-1".into()),
+            agent_id: Some("alice".into()),
+            kind: kind.into(),
+            blocking: true,
+            payload: sqlx::types::Json(payload),
+            state: "open".into(),
+            answer: None,
+            tg_chat: None,
+            tg_msg: None,
+            node_id: None,
+            call_id: None,
+            created_at: Utc::now(),
+            tg_msgs: vec![],
+            about_task: None,
+            route: route.map(str::to_owned),
+            carded_at: None,
+        }
+    }
+
+    /// What triage may never decide, whatever its standing orders say: the code's limit.
+    #[test]
+    fn triage_answers_only_what_is_not_the_owners() {
+        let triage = By::Triage {
+            reason: "the orders cover it".into(),
+        };
+        let ask = item("ask", json!({"question": "Red or blue?"}), Some("triage"));
+        assert!(check_actor(&ask, &Answer::Choice(0), &triage).is_ok());
+        // Not given to it, or without a reason.
+        let direct = item("ask", json!({}), None);
+        assert!(check_actor(&direct, &Answer::Choice(0), &triage).is_err());
+        let bare = By::Triage { reason: " ".into() };
+        assert!(check_actor(&ask, &Answer::Choice(0), &bare).is_err());
+        // Once the owner has been shown it, it is theirs.
+        let shown = HumanItemRow {
+            carded_at: Some(Utc::now()),
+            ..item("ask", json!({}), Some("triage"))
+        };
+        assert!(check_actor(&shown, &Answer::Choice(0), &triage).is_err());
+        assert!(check_actor(&shown, &Answer::Choice(0), &By::Owner).is_ok());
+        // A reply in the owner's name and a deliverable are theirs; dismissing a draft is not.
+        let reply = item("slack_reply", json!({"text": "hi"}), Some("triage"));
+        assert!(check_actor(&reply, &Answer::Accept, &triage).is_err());
+        assert!(check_actor(&reply, &Answer::Dismiss, &triage).is_ok());
+        let handed = item(crate::deliverables::DELIVERABLE, json!({}), Some("triage"));
+        assert!(check_actor(&handed, &Answer::Dismiss, &triage).is_err());
+        // A permission that reaches credentials is the owner's; an ordinary one is not.
+        let ssh = item(
+            "permission",
+            json!({"tool_name": "Bash", "input": {"command": "cat ~/.ssh/id_ed25519"}}),
+            Some("triage"),
+        );
+        assert!(check_actor(&ssh, &Answer::Allow, &triage).is_err());
+        assert!(check_actor(&ssh, &Answer::Deny, &triage).is_ok());
+        let build = item(
+            "permission",
+            json!({"tool_name": "Bash", "input": {"command": "cargo build"}}),
+            Some("triage"),
+        );
+        assert!(check_actor(&build, &Answer::Allow, &triage).is_ok());
+        // A plan that says it needs a decision is the owner's to approve, not to send back.
+        let plan = item(
+            "plan",
+            json!({"input": {"plan": "Step 1. Open question: which API?"}}),
+            Some("triage"),
+        );
+        assert!(check_actor(&plan, &Answer::Approve, &triage).is_err());
+        assert!(check_actor(&plan, &Answer::Revise("no".into()), &triage).is_ok());
+        // The fleet's other approvers are unchanged: plans only.
+        assert!(check_actor(&ask, &Answer::Choice(0), &By::PlanGate).is_err());
+    }
+
     /// A reply in the owner's name in a conversation (Slack, Google Chat) is sent only on their
     /// press: the call that sends one appears here, in `apply`, which runs on their answer, and
     /// nowhere else, so no new path can send without one.
