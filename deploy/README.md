@@ -468,6 +468,39 @@ FLEET_TRIAGE_TURNS_PER_HOUR=30
 FLEET_TRIAGE_DEBOUNCE_SECS=20            # requests that come together go together
 ```
 
+### The orchestrator's database read
+
+When no command shows the orchestrator what it needs, it may run one `select`
+on the fleet's database itself (`fleet agent db`). It is a workaround for a
+missing feature: each read names the capability it stands in for, is audited
+(`brain.db_read`), and is meant to become a task that builds it (the daily
+retrospective lists the day's reads). It reads as a role of its own,
+`<database>_reader` (`fleet_reader` here), which the orchestrator creates, or
+resets with a new password, at the first read after each start: it can log in
+and select, nothing else, and not the secrets manager, bot tokens, invites,
+login links, web sessions, the kit's sealed configs, attachments' bytes,
+nodes' Claude logins, or the raw tool calls behind permission prompts. With
+`log_statement = all` set on the server, Postgres logs that role's password as
+a query parameter at each start; it reads no more than the tool does.
+
+**The orchestrator's database user needs `CREATEROLE` for that.** The Compose
+stack's `fleet` role does not have it; give it once, as the superuser:
+
+```sh
+docker compose exec postgres psql -U postgres -c 'ALTER ROLE fleet CREATEROLE'
+```
+
+On Postgres 16 (the stack's image) `CREATEROLE` only lets `fleet` manage the
+roles it creates. On Postgres 15 or older it is close to superuser: there,
+leave the read off instead. Without it the read says the user cannot create
+the reader role, and nothing else is affected. The reader logs in over the
+same connection as the orchestrator, so `pg_hba.conf` must let a role log in
+with a password there (the stack's does).
+
+```sh
+FLEET_BRAIN_DB_READ=on                   # off, 0, false or no turns it off
+```
+
 ### The daily retrospective
 
 Once a day the fleet reviews its own day — tasks, your decisions and requests,

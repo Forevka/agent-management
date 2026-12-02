@@ -17,6 +17,27 @@ below is one release. How to add to this file is in `CLAUDE.md`
   agent's latest task is done, stopped or failed, the message is kept on that task's page, not
   delivered, and the sender is told; only you, or the orchestrator's `send-to-task`, start it
   again.
+- **The orchestrator and triage read a task's page** (`fleet agent task-log F-41`, P-13): its
+  state, checklist, questions and how they were answered, links, attachments, and the newest lines
+  of its page (what its agent posted, the fleet's notes, the messages it got and what it answered).
+  What an agent posts is seen when the orchestrator looks, though a post still does not wake it;
+  an agent that tries to `tell` the orchestrator is told so.
+- **The orchestrator may read the fleet's database itself, when no command shows what it needs**
+  (`fleet agent db "select ..." --gap "..."`). It is a workaround for a missing feature, never the
+  first choice, and each read is meant to become one: it names the capability it stands in for,
+  is audited (`brain.db_read`), ends by telling the orchestrator to propose a task in the fleet's
+  own project that builds it, and the daily retrospective lists the day's reads beside the
+  proposals that followed. Its limits are Postgres's, not words: one `select` in a read-only
+  transaction, as a role of its own (`<database>_reader`, created at the first read after a
+  start, with a new password each time, read-only, 5 s per read, belonging to no role, a
+  connection of its own per read), at most 200 rows and 30 KB, with the secret values the vault
+  holds taken out. Secrets, bot tokens, invites, login links, web sessions, the kit's sealed
+  configs, attached files' bytes, nodes' Claude logins and the raw tool calls behind permission
+  prompts and plans (an item's `payload` and `answer`) cannot be read. `FLEET_BRAIN_DB_READ=off` turns it off. **Needs a person once: the
+  database user needs `CREATEROLE`**, which the Compose stack's `fleet` role does not have:
+  `docker compose exec postgres psql -U postgres -c 'ALTER ROLE fleet CREATEROLE'` (Postgres 16
+  or later; on an older Postgres leave the read off, see `deploy/README.md`). Until then the read
+  says the user cannot create the reader role, and nothing else is affected.
 
 ## v0.2.41 — 2026-12-02
 

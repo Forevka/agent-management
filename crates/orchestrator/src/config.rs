@@ -62,6 +62,9 @@ pub struct Config {
     /// reviews its own estimate (see `planner`).
     pub planner: PlannerConfig,
     pub triage: TriageConfig,
+    /// Whether the brain may read the fleet's database itself, as a stopgap for a read the fleet
+    /// has no command for yet (see `db_read`). On unless `FLEET_BRAIN_DB_READ` turns it off.
+    pub brain_db_read: bool,
 }
 
 /// The triage session (see `triage`): what of the agents' requests needs the owner.
@@ -615,6 +618,13 @@ impl Config {
             jira: JiraConfig::from_env(roadmap.sync_minutes),
             planner,
             triage: TriageConfig::from_env()?,
+            brain_db_read: !matches!(
+                std::env::var("FLEET_BRAIN_DB_READ")
+                    .ok()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("0" | "off" | "false" | "no")
+            ),
         })
     }
 
@@ -655,6 +665,7 @@ impl Config {
             jira: JiraConfig::test(),
             planner: PlannerConfig::test(),
             triage: TriageConfig::test(),
+            brain_db_read: true,
         }
     }
 }

@@ -46,10 +46,12 @@ pub const TOOLS: [&str; 8] = [
     "triage_propose_order",
 ];
 
-/// What it may read: the items' tasks, their tickets, the feeds, the people, its own memory.
-pub const READS: [&str; 12] = [
+/// What it may read: the items' tasks and their pages, their tickets, the feeds, the people, its
+/// own memory.
+pub const READS: [&str; 13] = [
     "permission",
     "list_tasks",
+    "task_log",
     "jira_issue",
     "jira_search",
     "feed_read",

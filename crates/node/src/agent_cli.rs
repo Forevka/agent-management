@@ -181,6 +181,16 @@ pub enum AgentCmd {
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
+    /// A task's page as text: its state, checklist, questions, links and attachments, and the
+    /// newest lines of its page (posts, notes, messages in, its answers). Any task, for the
+    /// orchestrator and triage. Untrusted data.
+    TaskLog {
+        /// The task, by id or key (F-41).
+        task: String,
+        /// How many of its page's newest lines (at most 200).
+        #[arg(long, default_value_t = 40)]
+        events: u32,
+    },
     /// Propose a Slack reply; posted as the human only after they approve the exact text. An
     /// agent proposes only into a conversation it can read (`fleet agent feed read`).
     ProposeReply {
@@ -326,6 +336,17 @@ pub enum AgentCmd {
     },
     /// Pass the owner's wishes on to the secretary (e.g. what to ignore, what is a todo).
     SecretaryNote { text: String },
+    /// Read the fleet's database with one select when no command shows what you need: a
+    /// workaround for a missing feature, never the first choice. Read-only, at most 200 rows;
+    /// secrets, tokens and sessions cannot be read. Then propose a task that builds the command.
+    Db {
+        /// One `select` (or `with`) query ("-" reads it from stdin).
+        sql: String,
+        /// One sentence naming the fleet capability this read stands in for ("no command shows
+        /// a node's disk report history").
+        #[arg(long)]
+        gap: String,
+    },
     /// The owner's habits: report what you did with a standing request.
     #[command(subcommand)]
     Habit(HabitCmd),
@@ -1291,6 +1312,10 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             "list_tasks",
             json!({"project": project, "status": status, "search": search, "archived": archived, "limit": limit}),
         ),
+        AgentCmd::TaskLog { task, events } => {
+            ("task_log", json!({"task_id": task, "events": events}))
+        }
+        AgentCmd::Db { sql, gap } => ("db_read", json!({"sql": stdin_if_dash(sql)?, "gap": gap})),
         AgentCmd::Attach {
             target,
             title,
@@ -1946,6 +1971,7 @@ fn shown(role: &str, path: &str) -> bool {
         "remind",
         "propose-order",
         "tasks",
+        "task-log",
         "jira issue",
         "jira search",
         "jira move",
@@ -2267,6 +2293,13 @@ mod tests {
         for not in ["todo", "retro", "milestones", "complete", "escalate"] {
             assert!(!lists(&brain, not), "{not}: {brain}");
         }
+        // A task's page is the orchestrator's and triage's to read, the database the
+        // orchestrator's alone; a worker has neither.
+        assert!(lists(&brain, "task-log") && lists(&brain, "db"), "{brain}");
+        assert!(
+            !lists(&worker, "task-log") && !lists(&worker, "db"),
+            "{worker}"
+        );
         assert!(lists(
             &help(Some(crate::tools::BRAIN_ROLE), &["agent", "feed"]),
             "share"
@@ -2298,7 +2331,8 @@ mod tests {
         // Triage: its own four and reads; nothing that acts, and not the secretary's own triage.
         let triage = help(Some(crate::skill::TRIAGE_ROLE), &["agent"]);
         for name in [
-            "settle", "return", "pass", "item", "card", "remind", "tasks", "jira", "people",
+            "settle", "return", "pass", "item", "card", "remind", "tasks", "task-log", "jira",
+            "people",
         ] {
             assert!(lists(&triage, name), "{name}: {triage}");
         }
@@ -2309,6 +2343,7 @@ mod tests {
             "triage",
             "create-task",
             "standing",
+            "db",
         ] {
             assert!(!lists(&triage, name), "{name}: {triage}");
         }
@@ -2743,6 +2778,30 @@ mod tests {
             )
         );
         assert_eq!(call(&["feed", "search", "bug"]).0, "feed_search");
+        assert_eq!(
+            call(&["task-log", "F-41"]),
+            ("task_log", json!({"task_id": "F-41", "events": 40}))
+        );
+        assert_eq!(
+            call(&["task-log", "demo-7", "--events", "5"]).1["events"],
+            json!(5)
+        );
+        assert_eq!(
+            call(&[
+                "db",
+                "select id from nodes",
+                "--gap",
+                "no command lists nodes' ids"
+            ]),
+            (
+                "db_read",
+                json!({"sql": "select id from nodes", "gap": "no command lists nodes' ids"})
+            )
+        );
+        assert!(
+            T::try_parse_from(["t", "db", "select 1"]).is_err(),
+            "a read always names the capability it stands in for"
+        );
         assert_eq!(
             call(&["workflow-finish", "done", "--schedule", "every:1h"]),
             (

@@ -764,15 +764,80 @@ pub async fn digest_over(o: &Orchestrator, day: &str, days: i64) -> Result<Strin
             ));
         }
     }
+    // The orchestrator's reads of the database, each of which was meant to become a task: kept
+    // whole like the People section below, so a busy day cannot clip away whether they did.
+    let mut kept = match db_reads_section(o, days).await {
+        Ok(section) => section,
+        Err(e) => {
+            tracing::warn!("listing the orchestrator's database reads failed: {e:#}");
+            String::new()
+        }
+    };
     // Who the fleet dealt with, for the people records it keeps after its review: bounded on its
     // own and kept whole, so a busy day cannot clip away the section the opening line points at.
-    let mut people = crate::people::digest_section(o, days).await?;
+    kept.push_str(&crate::people::digest_section(o, days).await?);
     // And who the owner's projects' Jira tickets name, kept whole with it.
     match crate::people::jira_section(o, days).await {
-        Ok(j) => people.push_str(&j),
+        Ok(j) => kept.push_str(&j),
         Err(e) => tracing::warn!("listing the people seen in Jira failed: {e:#}"),
     }
-    Ok(assemble(&s, &people, DIGEST_TAIL))
+    Ok(assemble(&s, &kept, DIGEST_TAIL))
+}
+
+/// How many of the window's database reads, and of the fleet's own task proposals, the digest
+/// lists.
+const DB_READ_ROWS: i64 = 8;
+
+/// The window's database reads by the orchestrator, by the capability each stood in for (see
+/// `db_read`), beside the tasks it proposed in the fleet's own project meanwhile: a read is a
+/// workaround meant to become a command, and this is where anyone looks whether it did. Empty
+/// when there were none.
+async fn db_reads_section(o: &Orchestrator, days: i64) -> Result<String> {
+    let gaps: Vec<(String, i64)> = sqlx::query_as(
+        "select detail->>'gap', count(*) from audit_log
+          where action = 'brain.db_read' and at > now() - make_interval(days => $2::int)
+            and detail->>'gap' is not null
+          group by 1 order by max(at) desc limit $1",
+    )
+    .bind(DB_READ_ROWS)
+    .bind(days as i32)
+    .fetch_all(&o.db)
+    .await?;
+    if gaps.is_empty() {
+        return Ok(String::new());
+    }
+    let mut s = String::from(
+        "\n## What the orchestrator read from the database (each a missing command)\n\
+         (It reads the database only where no command shows what it needs, and each read was \
+         to become a task that builds that command. One that became neither a proposal below \
+         nor a task is worth proposing.)\n",
+    );
+    for (gap, n) in &gaps {
+        s.push_str(&format!("- {} ({n} read(s))\n", tasks::untrusted(gap, 200)));
+    }
+    let proposed: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "select id, state, payload->>'title' from human_items
+          where kind = 'task_proposal' and project = $1
+            and created_at > now() - make_interval(days => $3::int)
+          order by id desc limit $2",
+    )
+    .bind(&o.cfg.brain_project)
+    .bind(DB_READ_ROWS)
+    .bind(days as i32)
+    .fetch_all(&o.db)
+    .await?;
+    if proposed.is_empty() {
+        s.push_str("It proposed no task in the fleet's own project meanwhile.\n");
+    } else {
+        s.push_str("The tasks it proposed in the fleet's own project meanwhile:\n");
+        for (id, state, title) in &proposed {
+            s.push_str(&format!(
+                "- Q-{id} [{state}] {}\n",
+                tasks::untrusted(title.as_deref().unwrap_or_default(), 120)
+            ));
+        }
+    }
+    Ok(s)
 }
 
 /// How every digest ends: what else it may read.

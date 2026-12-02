@@ -19,6 +19,7 @@ pub mod capture;
 pub mod chat;
 pub mod config;
 pub mod core;
+pub mod db_read;
 pub mod deliverables;
 pub mod disk;
 pub mod estimates;

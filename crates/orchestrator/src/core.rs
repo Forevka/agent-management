@@ -70,6 +70,9 @@ pub struct Orchestrator {
     pub live: crate::live::Live,
     /// Whether the owner is away, as `chat` reads it on every send (see `away`).
     pub away: Arc<crate::away::State>,
+    /// The brain's database reads: a pool of their own that logs in as a read-only role, set up
+    /// on first use after each start (see `db_read`). Never the pool above.
+    pub(crate) db_reader: tokio::sync::Mutex<Option<PgPool>>,
 }
 
 /// How often one task may post with a sound (`fleet agent post --notify`).
@@ -117,6 +120,7 @@ impl Orchestrator {
             events: tokio::sync::watch::channel(0).0,
             live: Default::default(),
             away,
+            db_reader: Default::default(),
         });
         // Weak, so the consumer does not keep the orchestrator alive; the channel closes with it.
         let weak = Arc::downgrade(&o);

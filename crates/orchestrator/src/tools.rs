@@ -266,16 +266,18 @@ pub async fn handle(
                 && (target_name.eq_ignore_ascii_case(BRAIN_AGENT)
                     || target_name.eq_ignore_ascii_case("brain"))
             {
-                // Said truthfully: an earlier wording sent agents to `post`, which never reaches
-                // the brain, and the owner ended up carrying a ticket draft between the two by
-                // hand (Q-119).
+                // Said truthfully: an earlier wording sent agents to `post` as if it reached the
+                // brain, and the owner ended up carrying a ticket draft between the two by hand
+                // (Q-119). The brain reads a task's page when it looks at the task (`task_log`),
+                // but nothing posted there wakes it.
                 bail!(
-                    "the orchestrator is not messaged with tell, and what you post on your task's page \
-                     does not reach it either. A decision or anything only the human can approve: \
-                     `fleet agent ask`. A follow-up Jira ticket: propose it yourself with \
+                    "the orchestrator is not messaged with tell. It reads your task's page when it \
+                     looks at your task (`task-log`), so what you `fleet agent post` there is seen \
+                     then, but a post does not wake it. A decision or anything only the human can \
+                     approve: `fleet agent ask`. A follow-up Jira ticket: propose it yourself with \
                      `fleet agent jira create` (the human approves it, and the key comes back to \
-                     you). A result the human should act on: `fleet agent deliver`. Anything else \
-                     the orchestrator should know: your `complete` summary"
+                     you). A result the human should act on: `fleet agent deliver`. Anything the \
+                     orchestrator must act on: your `complete` summary, which it is told at once"
                 );
             }
             let target = tasks::find_agent(o, target_name)
@@ -976,6 +978,32 @@ pub async fn handle(
             crate::roadmap::tick_soon(o);
             ok(crate::estimates::said(&row))
         }
+        // A task's page as text (see `history::log`): the orchestrator's for any task, and
+        // triage's, which judges requests from every project. A worker has its own task in its
+        // session already, and other tasks' pages are not its to read.
+        "task_log" => {
+            if !is_brain && !is_triage {
+                bail!(
+                    "task_log is only available to the orchestrator and triage; ask the human \
+                     (`fleet agent ask`) if you need it done"
+                );
+            }
+            let named = args["task_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("task required: its id or key (F-41)")?;
+            let t = o
+                .task(named)
+                .await?
+                .with_context(|| format!("no task {named}"))?;
+            ensure!(
+                !crate::model::is_builtin_task(&t.id),
+                "{named} is one of the fleet's own sessions, not a task with a page"
+            );
+            let events = args["events"].as_u64().unwrap_or(40).clamp(1, 200) as usize;
+            ok(crate::history::log(o, &t, events).await?)
+        }
         // Everything below is the orchestrator's, except reading the task list, which an agent
         // may do for its own project (a brief that says "find F-7's report" is the usual
         // reason). Said as what it is, not as an unknown tool: an agent that read about a command
@@ -991,6 +1019,14 @@ pub async fn handle(
         "list_agents" => ok(serde_json::to_string_pretty(
             &admin::agents_json(o, args["project"].as_str()).await?,
         )?),
+        // The fleet's own database, read where no command shows what the brain needs: a stopgap
+        // that is meant to become a command (see `db_read`). Every other session was refused
+        // above, by its own gate or the orchestrator's; said again here, since this one reads
+        // across every project.
+        "db_read" => {
+            ensure!(is_brain, "db_read is only available to the orchestrator");
+            ok(crate::db_read::read(o, &args).await?)
+        }
         // Reads are free; every change waits for the owner's tap (see `admin`).
         "admin_read" => ok(admin::read(
             o,
