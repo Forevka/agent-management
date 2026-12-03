@@ -2646,6 +2646,9 @@ async fn kit_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
         }
         "enable" => kit::set_enabled(&o, Actor::Owner, id()?, true).await?,
         "disable" => kit::set_enabled(&o, Actor::Owner, id()?, false).await?,
+        // An MCP server's tools called without asking, or asking again.
+        "allow" => kit::set_allowed(&o, Actor::Owner, id()?, true).await?,
+        "disallow" => kit::set_allowed(&o, Actor::Owner, id()?, false).await?,
         "delete" => kit::delete(&o, Actor::Owner, id()?).await?,
         "skill_save" => {
             let files: std::collections::BTreeMap<String, String> =

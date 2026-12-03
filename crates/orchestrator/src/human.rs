@@ -835,16 +835,15 @@ async fn apply(
             Ok((text.clone(), json!({"text": text})))
         }
         ("plan", Answer::Approve) => {
-            reply_permission(
-                o,
-                row,
-                json!({"behavior": "allow", "updatedInput": p["input"]}),
-            )?;
             if let Some(t) = &row.task_id {
                 // Approved: from now on a resumed run of this round continues in auto mode. Only
                 // a plan of the task's current run closes its round: a stale card of a lost run
                 // (still open when a newer run started planning) must not approve the newer plan
                 // nobody has read, nor mark the task running while it still plans.
+                //
+                // Recorded before the agent hears it: what the agent may do outside the fleet
+                // waits on this (`tools::handle`), and its first call after the approval can
+                // arrive before a later write.
                 sqlx::query(
                     "update tasks set status = 'running', plan_approved = true, updated_at = now()
                       where id = $1 and (dispatched_at is null or dispatched_at <= $2)",
@@ -854,6 +853,11 @@ async fn apply(
                 .execute(&o.db)
                 .await?;
             }
+            reply_permission(
+                o,
+                row,
+                json!({"behavior": "allow", "updatedInput": p["input"]}),
+            )?;
             Ok(("plan approved".into(), json!({"approved": true})))
         }
         ("plan", Answer::Revise(feedback)) | ("plan", Answer::Text(feedback)) => {

@@ -37,6 +37,11 @@ export default function KitItem() {
                   <Badge tone={d.enabled ? 'success' : 'neutral'} dot>
                     {d.enabled ? 'on every node' : 'off'}
                   </Badge>
+                  {d.kind === 'mcp' && d.allowed && (
+                    <Badge tone="info" title="Agents call its tools without asking you (set on the Kit page)">
+                      no prompts
+                    </Badge>
+                  )}
                 </Row>
               }
             />

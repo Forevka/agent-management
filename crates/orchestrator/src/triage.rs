@@ -570,14 +570,10 @@ async fn packet(o: &Orchestrator, row: &HumanItemRow) -> Result<String> {
                 .as_str()
                 .or(payload["summary"].as_str())
                 .unwrap_or(kind.as_str());
-            let by = answer
-                .as_ref()
-                .and_then(|a| a["by"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| "owner".into());
+            let said = answer_said(o, &t.project, &kind, &answer.unwrap_or_default()).await;
             out.push_str(&format!(
-                "\nEarlier Q-{id} ({kind}) {} → answered by {by}: {}",
+                "\nEarlier Q-{id} ({kind}) {} → answered {said}",
                 tasks::untrusted(asked, 300),
-                tasks::untrusted(&answer.map(|a| a.to_string()).unwrap_or_default(), 300)
             ));
         }
     }
@@ -586,6 +582,97 @@ async fn packet(o: &Orchestrator, row: &HumanItemRow) -> Result<String> {
         tasks::untrusted(&human::owner_payload(row).to_string(), 6000)
     ));
     Ok(out)
+}
+
+/// A request as the orchestrator reads it (`fleet agent item Q-n`): any request, routed to
+/// triage or not, as triage's packet shows it (redacted, what the agent wrote quoted), and what
+/// became of it. So when the owner names one, the orchestrator reads it instead of asking them to
+/// paste it.
+pub async fn item_for_brain(o: &Orchestrator, args: &Value) -> Result<String> {
+    let raw = args["id"].as_str().context("id required (Q-12)")?.trim();
+    let id: i64 = raw
+        .strip_prefix("Q-")
+        .or_else(|| raw.strip_prefix("q-"))
+        .unwrap_or(raw)
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+        .with_context(|| format!("{raw:?} is not a request: say Q-12"))?;
+    let row = human::item(o, id).await?;
+    let said = match &row.answer {
+        Some(a) => {
+            answer_said(
+                o,
+                row.project.as_deref().unwrap_or_default(),
+                &row.kind,
+                &a.0,
+            )
+            .await
+        }
+        None => String::new(),
+    };
+    let outcome = match row.state.as_str() {
+        "open" => "Still open.".to_owned(),
+        "answered" => format!("Answered {said}."),
+        other if said.is_empty() => format!("{other}."),
+        other => format!("{other}, {said}."),
+    };
+    Ok(format!("{}\n{outcome}", packet(o, &row).await?))
+}
+
+/// What an answer said, for a reader that may see only the words or the choice: who answered,
+/// allowed or denied (approved or not), its text, note, feedback or reason, and the options
+/// chosen. Never the rest: a permission's or a question's `decision` carries the agent's tool
+/// call whole (`updatedInput`, never redacted, since it goes back to Claude as the call it makes),
+/// and an AskUserQuestion answer is keyed by the questions as the agent wrote them. What is shown
+/// is framed untrusted, and loses the project's secret values.
+async fn answer_said(o: &Orchestrator, project: &str, kind: &str, answer: &Value) -> String {
+    let by = answer["by"].as_str().unwrap_or("the owner");
+    let mut said: Vec<String> = Vec::new();
+    match (
+        answer["allow"].as_bool(),
+        answer["approved"].as_bool(),
+        answer["decision"]["behavior"].as_str(),
+    ) {
+        (Some(a), _, _) => said.push(if a { "allowed" } else { "denied" }.into()),
+        (_, Some(a), _) => said.push(if a { "approved" } else { "not approved" }.into()),
+        (_, _, Some(b @ ("allow" | "deny"))) => said.push(b.into()),
+        _ => {}
+    }
+    for key in ["text", "note", "feedback", "reason", "settled_elsewhere"] {
+        if let Some(t) = answer[key].as_str().filter(|t| !t.trim().is_empty()) {
+            said.push(format!("{key} {}", tasks::untrusted(t, 600)));
+        }
+    }
+    if kind == "question"
+        && let Some(m) = answer.as_object()
+    {
+        const NOT_A_CHOICE: [&str; 7] = [
+            "by",
+            "reason",
+            "decision",
+            "allow",
+            "approved",
+            "note",
+            "settled_elsewhere",
+        ];
+        let chosen: Vec<String> = m
+            .iter()
+            .filter(|(k, _)| !NOT_A_CHOICE.contains(&k.as_str()))
+            .filter_map(|(_, v)| v.as_str())
+            .map(|v| tasks::untrusted(v, 200))
+            .collect();
+        if !chosen.is_empty() {
+            said.push(format!("chose {}", chosen.join(", ")));
+        }
+    }
+    let said = format!("by {by}: {}", said.join("; "));
+    if project.is_empty() {
+        return said;
+    }
+    tasks::redact_project_secrets(o, project, &said)
+        .await
+        .unwrap_or_else(|_| format!("by {by}"))
 }
 
 /// Its tools. Anything it decides goes through `human::answer` as [`By::Triage`], whose checks

@@ -363,6 +363,10 @@ pub fn start(
             "FLEET_SECRETS_DIR",
             secrets::task_dir(data_dir, &secrets_key),
         )
+        // Where the session works, which `fleet agent attach` takes files from (with the
+        // worktrees of its repository and the temp dir): the shell's own directory can be
+        // anywhere a command moved it to.
+        .env("FLEET_WORK_DIR", &work_dir)
         .env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT_MS)
         .env(MCP_TOOL_IDLE_TIMEOUT_ENV, MCP_TOOL_TIMEOUT_MS)
         .envs(

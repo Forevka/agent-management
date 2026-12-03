@@ -33,7 +33,7 @@ const KINDS: { kind: KitKind; title: string; description: string }[] = [
     kind: 'mcp',
     title: 'MCP servers',
     description:
-      'Installed at user scope for your own Claude Code, and the only servers an agent session gets besides the fleet’s own.',
+      'Installed at user scope for your own Claude Code, and the only servers an agent session gets besides the fleet’s own. No prompts: agents call that server’s tools without asking you. Only for a server whose tools cannot write or spend, such as a code index. It applies to sessions started (or resumed) after you change it.',
   },
 ]
 
@@ -142,8 +142,34 @@ function ItemsSection({
             key: 'enabled',
             header: 'On',
             width: '7ch',
-            cell: (i) => <EnabledSwitch item={i} onChange={onChange} />,
+            cell: (i) => (
+              <ItemSwitch
+                item={i}
+                checked={i.enabled}
+                ops={['enable', 'disable']}
+                label={`${i.name} on every node`}
+                onChange={onChange}
+              />
+            ),
           },
+          ...(items.some((i) => i.kind === 'mcp')
+            ? [
+                {
+                  key: 'allowed',
+                  header: 'No prompts',
+                  width: '12ch',
+                  cell: (i: KitItem) => (
+                    <ItemSwitch
+                      item={i}
+                      checked={i.allowed}
+                      ops={['allow', 'disallow']}
+                      label={`Agents call ${i.name}’s tools without asking`}
+                      onChange={onChange}
+                    />
+                  ),
+                },
+              ]
+            : []),
           {
             key: 'act',
             header: '',
@@ -167,21 +193,34 @@ function ItemsSection({
   )
 }
 
-function EnabledSwitch({ item, onChange }: { item: KitItem; onChange: () => void }) {
+/// One of an item's switches: on every node, or (an MCP server) called without asking.
+function ItemSwitch({
+  item,
+  checked,
+  ops,
+  label,
+  onChange,
+}: {
+  item: KitItem
+  checked: boolean
+  ops: [on: string, off: string]
+  label: string
+  onChange: () => void
+}) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   return (
     <span title={error ?? undefined}>
       <Switch
         size="sm"
-        checked={item.enabled}
+        checked={checked}
         disabled={busy}
-        aria-label={`${item.name} on every node`}
+        aria-label={label}
         onChange={async (e) => {
           setBusy(true)
           setError(null)
           try {
-            await api.act(PATH, e.currentTarget.checked ? 'enable' : 'disable', { id: item.id })
+            await api.act(PATH, e.currentTarget.checked ? ops[0] : ops[1], { id: item.id })
             onChange()
           } catch (err) {
             setError(err instanceof Error ? err.message : String(err))

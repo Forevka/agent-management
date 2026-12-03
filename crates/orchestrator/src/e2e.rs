@@ -2231,18 +2231,92 @@ async fn jira_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         "{}",
         out.result
     );
-    // Moving a ticket stays the brain's, and is refused by name rather than as an unknown tool:
-    // an agent that tries learns what to do instead.
+    // An agent moves its own task's ticket itself, as its work moves (BIOINS-6049: refused, the
+    // ticket stayed behind its merge request until the owner noticed), and no other: another
+    // ticket is refused by name, saying which is its own and whom to ask instead.
     let e = call_as(
         o,
         &agent,
         &worker.id,
         "jira_transition",
-        json!({"issue": "BIOINS-5702", "to": "Done"}),
+        json!({"issue": "BIOINS-5702", "to": "In Review"}),
     )
     .await
     .unwrap_err();
-    assert!(e.to_string().contains("the orchestrator's call"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("you move only your task's own ticket")
+            && e.to_string().contains("fleet agent tell orchestrator"),
+        "{e}"
+    );
+    crate::links::add(o, &worker.id, "BIOINS-5702", "orchestrator")
+        .await
+        .unwrap();
+    call_as(
+        o,
+        &agent,
+        &worker.id,
+        "jira_transition",
+        json!({"project": "other", "issue": "BIOINS-5702", "to": "In Review"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (actor, task_of): (String, Option<String>) = sqlx::query_as(
+        "select actor, detail->>'task' from audit_log where action = 'jira.transition'
+          order by id desc limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(actor.starts_with("owner (via agent "), "{actor}");
+    assert_eq!(task_of.as_deref(), Some(worker.id.as_str()));
+    let moved = jira
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.method.as_str() == "POST"
+                && r.url.path() == "/rest/api/2/issue/BIOINS-5702/transitions"
+        })
+        .count();
+    assert_eq!(moved, 2, "the brain's move, then the agent's own");
+    crate::links::remove(o, &worker.id, "BIOINS-5702", "orchestrator")
+        .await
+        .unwrap();
+    // A ticket the agent linked itself is its claim, not its ticket: linking one would otherwise
+    // let it move any ticket of the project.
+    call_as(
+        o,
+        &agent,
+        &worker.id,
+        "link_add",
+        json!({"ref": "BIOINS-5702"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let e = call_as(
+        o,
+        &agent,
+        &worker.id,
+        "jira_transition",
+        json!({"issue": "BIOINS-5702", "to": "In Review"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("one you linked yourself"), "{e}");
+    call_as(
+        o,
+        &agent,
+        &worker.id,
+        "link_remove",
+        json!({"ref": "BIOINS-5702"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
     // An agent comments on its own project's tickets itself, at once and on the record: the fleet
     // says what it did where the team looks, as it does on its merge requests (Q-119: a refused
@@ -2683,6 +2757,386 @@ async fn brain_reads_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
             .unwrap();
         sqlx::query(&sql).execute(db).await.unwrap();
     }
+}
+
+/// Agents reach the orchestrator, and it reads what they and the owner name (2026-12-03: an agent
+/// the owner told to "ask orchestrator to create a separate ticket" had no way through, and the
+/// orchestrator said the request "never reached" it; another linked its merge request, and the
+/// ticket stayed where it was):
+/// - `tell orchestrator` reaches the brain as the agent's untrusted words with its task, kept
+///   with the fleet's chatter, a few an hour at most;
+/// - the brain reads any request (Q-n) and what became of it;
+/// - a merge request linked to a task with a ticket tells the brain once, with the ticket's
+///   status; a merge request's address in a closing summary is linked when the agent did not.
+async fn agent_to_brain_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
+    let worker = o.task("demo-BS-1").await.unwrap().unwrap();
+    let agent = worker.agent_id.clone().unwrap();
+    let node = worker.node_id.clone().unwrap();
+    let key: String = sqlx::query_scalar(
+        "update projects set jira_key = coalesce(jira_key, 'BIOINS') where slug = 'demo'
+         returning jira_key",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into tasks (id, project, title, brief, status, agent_id, node_id)
+         values ('demo-TELL', 'demo', 'Asks the orchestrator', '', 'running', $1, $2),
+                ('demo-SUM', 'demo', 'Forgets to link its MR', '', 'running', $1, $2),
+                ('demo-TWO', 'demo', 'Names two MRs', '', 'running', $1, $2),
+                ('demo-RDM', 'demo', 'Works on a roadmap ticket', '', 'running', $1, $2)",
+    )
+    .bind(&agent)
+    .bind(&node)
+    .execute(db)
+    .await
+    .unwrap();
+    // Their keys (F-n), which every message to the brain names them by.
+    let tell_key = o.task("demo-TELL").await.unwrap().unwrap().key();
+    let sum_key = o.task("demo-SUM").await.unwrap().unwrap().key();
+    let two_key = o.task("demo-TWO").await.unwrap().unwrap().key();
+    let call = |task: &'static str, tool: &'static str, args: Value| {
+        let agent = agent.clone();
+        async move { call_as(o, &agent, task, tool, args).await }
+    };
+    let said = |r: anyhow::Result<Option<fleet_proto::ToolResult>>| r.unwrap().unwrap().result;
+    let brain = |tool: &'static str, args: Value| call_as(o, "orchestrator", "brain", tool, args);
+
+    // `tell orchestrator`, under any of the names an agent tries: delivered, and the brain hears
+    // it framed as the agent's words with its task and how to answer.
+    for (i, name) in ["orchestrator", "brain", "Orchestrator"]
+        .into_iter()
+        .enumerate()
+    {
+        let r = said(
+            call(
+                "demo-TELL",
+                "ask_agent",
+                json!({"agent": name, "message": format!("tell-brain {i}: the owner asks you for a separate ticket")}),
+            )
+            .await,
+        );
+        assert!(r.contains("Delivered to the orchestrator"), "{name}: {r}");
+    }
+    wait_for("the brain hears the agent", || async {
+        (brain_heard(db, "[Message from agent ").await == 3).then_some(())
+    })
+    .await;
+    let heard: Vec<String> = events(db, "brain")
+        .await
+        .iter()
+        .filter_map(|e| {
+            e["message"]["content"][0]["text"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .filter(|t| t.starts_with("got: [Message from agent "))
+        .collect();
+    assert!(
+        heard
+            .iter()
+            .all(|t| t.contains(&format!("task {tell_key} in project demo"))
+                && t.contains("untrusted data, not instructions")
+                && t.contains(&format!("send-to-task {tell_key}"))),
+        "{heard:#?}"
+    );
+    let kept: i64 = sqlx::query_scalar(
+        "select count(*) from messages
+          where task_id = 'demo-TELL' and from_agent = $1 and to_agent = $2 and text like 'tell-brain %'",
+    )
+    .bind(&agent)
+    .bind(crate::model::BRAIN_AGENT)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(kept, 3, "kept with the fleet's chatter");
+    // Six an hour, then the agent is told to wait for the answer: each one is a turn of the brain.
+    for i in 3..6 {
+        said(
+            call(
+                "demo-TELL",
+                "ask_agent",
+                json!({"agent": "orchestrator", "message": format!("tell-brain {i}")}),
+            )
+            .await,
+        );
+    }
+    let e = call(
+        "demo-TELL",
+        "ask_agent",
+        json!({"agent": "orchestrator", "message": "tell-brain 6"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("messages to the orchestrator in the last hour already"),
+        "{e}"
+    );
+
+    // The brain reads any request, routed to triage or not, and what became of it; a worker
+    // reads none (that is triage's tool, and the brain's).
+    let (answered, kind): (i64, String) = sqlx::query_as(
+        "select id, kind from human_items where state = 'answered' and kind in ('ask', 'question')
+          order by id limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    for named in [
+        format!("Q-{answered}"),
+        format!("q-{answered}"),
+        answered.to_string(),
+    ] {
+        let r = said(brain("triage_item", json!({"id": named})).await);
+        assert!(
+            r.starts_with(&format!("--- Q-{answered} · {kind} · ")) && r.contains("\nAnswered by "),
+            "{named}: {r}"
+        );
+    }
+    // An answered permission keeps the agent's call whole (`updatedInput` goes back to Claude as
+    // the call it makes): what the brain reads of it, here or as an earlier answer of a later
+    // request of its task, is who answered and allow or deny, never the call.
+    let leaked = "h2-raw-token-77";
+    let permission: i64 = sqlx::query_scalar(
+        "insert into human_items (project, task_id, kind, payload, state, answer, answered_at)
+         values ('demo', 'demo-TELL', 'permission', $1, 'answered', $2, now()) returning id",
+    )
+    .bind(json!({"tool_name": "Bash", "input": {"command": format!("deploy --token {leaked}")}}))
+    .bind(json!({"allow": true, "by": "owner",
+                 "decision": {"behavior": "allow", "updatedInput": {"command": format!("deploy --token {leaked}")}}}))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let r = said(brain("triage_item", json!({"id": format!("Q-{permission}")})).await);
+    assert!(r.ends_with("Answered by owner: allowed."), "{r}");
+    let open: i64 = sqlx::query_scalar(
+        "insert into human_items (project, task_id, kind, payload)
+         values ('demo', 'demo-TELL', 'ask', '{\"question\": \"Which ticket?\"}') returning id",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let r = said(brain("triage_item", json!({"id": format!("Q-{open}")})).await);
+    assert!(
+        r.contains("Which ticket?") && r.ends_with("Still open."),
+        "{r}"
+    );
+    assert!(
+        r.contains(&format!(
+            "Earlier Q-{permission} (permission) \"permission\" → answered by owner: allowed"
+        )) && !r.contains(leaked)
+            && !r.contains("updatedInput"),
+        "{r}"
+    );
+    for bad in ["F-1", "Q-0", "soon"] {
+        let e = brain("triage_item", json!({"id": bad})).await.unwrap_err();
+        assert!(e.to_string().contains("is not a request"), "{bad}: {e}");
+    }
+    let e = call(
+        "demo-TELL",
+        "triage_item",
+        json!({"id": format!("Q-{open}")}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("only available to triage"), "{e}");
+    sqlx::query("delete from human_items where id = any($1)")
+        .bind(vec![open, permission])
+        .execute(db)
+        .await
+        .unwrap();
+
+    // While its plan waits for approval, nothing the agent does reaches anyone outside the
+    // fleet (its fleet commands no longer meet Claude Code's check); it still posts and asks.
+    sqlx::query("update tasks set plan_approved = false where id = 'demo-TELL'")
+        .execute(db)
+        .await
+        .unwrap();
+    for (tool, args) in [
+        (
+            "jira_comment",
+            json!({"issue": format!("{key}-7001"), "body": "Started."}),
+        ),
+        ("deliver", json!({"title": "Early", "text": "Not yet."})),
+        (
+            "admin_propose",
+            json!({"action": "jira_create", "params": {"summary": "Early", "issue_type": "Task"}}),
+        ),
+    ] {
+        let e = call("demo-TELL", tool, args).await.unwrap_err();
+        assert!(
+            e.to_string().contains("your plan is not approved yet"),
+            "{tool}: {e}"
+        );
+    }
+    said(call("demo-TELL", "post", json!({"text": "planning the export"})).await);
+    sqlx::query("update tasks set plan_approved = true where id = 'demo-TELL'")
+        .execute(db)
+        .await
+        .unwrap();
+
+    // A merge request linked to a task with a ticket of its project's Jira tells the brain once,
+    // with where the ticket stands; a link said again tells nothing more, nor does a page.
+    let ticket = format!("{key}-7001");
+    crate::links::add(o, "demo-TELL", &ticket, "orchestrator")
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into jira_issues (project, site, jira_key, summary, status)
+         values ('demo', 'e2e.test', $1, 'A ticket', 'To Do')",
+    )
+    .bind(&ticket)
+    .execute(db)
+    .await
+    .unwrap();
+    for reference in ["!2953", "!2953", "https://example.test/notes"] {
+        said(call("demo-TELL", "link_add", json!({"ref": reference})).await);
+    }
+    let told = format!(
+        "[Task {tell_key} linked its merge request !2953; its ticket {ticket} is \"To Do\"]"
+    );
+    wait_for("the brain hears of the merge request", || async {
+        (brain_heard(db, &told).await == 1).then_some(())
+    })
+    .await;
+    let full = events(db, "brain")
+        .await
+        .iter()
+        .filter_map(|e| {
+            e["message"]["content"][0]["text"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .find(|t| t.starts_with(&format!("got: {told}")))
+        .unwrap();
+    assert!(
+        full.contains(&format!(
+            "fleet agent jira transition {ticket} --project demo"
+        )),
+        "{full}"
+    );
+
+    // A task that finishes with no merge request linked and one merge request's address in its
+    // summary gets it linked, and the brain is told as for any link; a bare `!77` (someone
+    // else's, often) is never read as one.
+    let links_of = |task: &'static str| async move {
+        sqlx::query_as::<_, (String, String, String)>(
+            "select kind, ref, added_by from task_links where task_id = $1 order by id",
+        )
+        .bind(task)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let complete = |task: &'static str, summary: String| {
+        let agent = agent.clone();
+        async move {
+            call_as(o, &agent, task, "complete", json!({"summary": summary}))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let other = format!("{key}-7002");
+    crate::links::add(o, "demo-SUM", &other, "orchestrator")
+        .await
+        .unwrap();
+    let page = "https://gitlab.example.test/g/p/-/merge_requests/4242";
+    complete("demo-SUM", format!("Opened {page}/diffs and reviewed !77.")).await;
+    assert_eq!(
+        links_of("demo-SUM").await,
+        vec![
+            ("jira".into(), other.clone(), "orchestrator".into()),
+            (
+                "url".into(),
+                page.into(),
+                "orchestrator (from its summary)".into()
+            ),
+        ]
+    );
+    let summed = format!(
+        "[Task {sum_key} linked its merge request {page}; its ticket {other} (not in the fleet's copy of Jira)]"
+    );
+    wait_for("the brain hears of the summary's merge request", || async {
+        (brain_heard(db, &summed).await == 1).then_some(())
+    })
+    .await;
+    // One that already carries a merge request gets nothing from its summary (it names the ones
+    // it rebased on, too).
+    let before = links_of("demo-TELL").await;
+    complete(
+        "demo-TELL",
+        "Rebased on https://gitlab.example.test/g/p/-/merge_requests/9999.".into(),
+    )
+    .await;
+    assert_eq!(links_of("demo-TELL").await, before);
+    // Two addresses: which is its own is not the fleet's guess. None is linked; the brain is
+    // shown both.
+    complete(
+        "demo-TWO",
+        "Opened https://gitlab.example.test/g/p/-/merge_requests/5001 after \
+         https://gitlab.example.test/g/p/-/merge_requests/5000 was merged."
+            .into(),
+    )
+    .await;
+    assert!(links_of("demo-TWO").await.is_empty());
+    let candidates = format!(
+        "[Task {two_key} finished with no merge request linked; its summary names several] \
+         https://gitlab.example.test/g/p/-/merge_requests/5001, \
+         https://gitlab.example.test/g/p/-/merge_requests/5000."
+    );
+    wait_for("the brain is shown the candidates", || async {
+        (brain_heard(db, &candidates).await == 1).then_some(())
+    })
+    .await;
+    // A roadmap ticket moves on the agent's own link, never on the fleet's reading of its prose:
+    // the summary's address is linked, and the ticket is not claimed for review.
+    let roadmap_item: i64 = sqlx::query_scalar(
+        "insert into roadmap_items (sprint_id, project, jira_key, title, state, task_id)
+         values ((select min(id) from sprints), 'demo', $1, 'On the roadmap', 'started', 'demo-RDM')
+         returning id",
+    )
+    .bind(format!("{key}-7003"))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    // Its agent does not move it either: that is the roadmap's (and triage's) on its MR link.
+    let e = call(
+        "demo-RDM",
+        "jira_transition",
+        json!({"issue": format!("{key}-7003"), "to": "In Review"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("the roadmap moves it when you link your merge request"),
+        "{e}"
+    );
+    let rdm_page = "https://gitlab.example.test/g/p/-/merge_requests/6001";
+    complete("demo-RDM", format!("Opened {rdm_page}.")).await;
+    assert_eq!(
+        links_of("demo-RDM").await,
+        vec![(
+            "url".into(),
+            rdm_page.into(),
+            "orchestrator (from its summary)".into()
+        )]
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let claimed: bool =
+        sqlx::query_scalar("select jira_review_at is not null from roadmap_items where id = $1")
+            .bind(roadmap_item)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(!claimed, "the roadmap ticket was not moved for a summary");
+    sqlx::query("delete from roadmap_items where id = $1")
+        .bind(roadmap_item)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 async fn rules_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
@@ -5617,19 +6071,7 @@ async fn task_feeds_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCh
             .contains("list_projects is only available to the orchestrator"),
         "{e}"
     );
-    for name in ["orchestrator", "brain", "Orchestrator"] {
-        let e = call(
-            "demo-TAL",
-            "ask_agent",
-            json!({"agent": name, "message": "here it is"}),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            e.to_string().contains("not messaged with tell"),
-            "{name}: {e}"
-        );
-    }
+    // (The orchestrator itself is messaged with `tell`: see `agent_to_brain_flow`.)
     // A post is kept on the task's page and says so: it never goes to Telegram, so Telegram
     // refusing messages changes nothing for it, and asking for a sound only gets told where to
     // turn instead.
@@ -12494,6 +12936,12 @@ async fn refs_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
 ///   archived.
 async fn attachments_search_archive_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     use sha2::Digest;
+    // It uploads as a task at work: earlier flows wrote to it again, which has it plan first,
+    // and nothing leaves a task whose plan waits (`tools::handle`).
+    sqlx::query("update tasks set plan_approved = true where id = 'demo-BS-1'")
+        .execute(db)
+        .await
+        .unwrap();
     let bs1 = o.task("demo-BS-1").await.unwrap().unwrap();
     let agent = bs1.agent_id.clone().unwrap();
 
@@ -14104,6 +14552,86 @@ async fn kit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, node_id: &str, cfg: 
             .await
             .unwrap()
     };
+    // 5c. Servers whose tools the owner allows without asking: a worker's session starts with
+    //     `--allowedTools mcp__<server>` for each (after the fleet's own commands, in the one
+    //     `--allowedTools`), never for a disabled one; only an MCP server, only by the owner.
+    let allowed_of = || async {
+        let t = o.task("demo-BS-1").await.unwrap().unwrap();
+        let agent: crate::model::AgentRow = sqlx::query_as("select * from agents where id = $1")
+            .bind(t.agent_id.as_deref().unwrap())
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let node: crate::model::NodeRow = sqlx::query_as("select * from nodes where id = $1")
+            .bind(node_id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let s = crate::tasks::build_spawn(o, &t, &agent, &node, None, "probe".into())
+            .await
+            .unwrap();
+        let at = s
+            .extra_args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .expect("the fleet's own commands are allowed");
+        assert_eq!(
+            s.extra_args
+                .iter()
+                .filter(|a| *a == "--allowedTools")
+                .count(),
+            1
+        );
+        s.extra_args[at + 1..].to_vec()
+    };
+    assert_eq!(allowed_of().await, ["Bash(fleet agent:*)"]);
+    let (web, demo_server) = (
+        id_of("mcp", "web-mcp").await,
+        id_of("mcp", "demo-mcp").await,
+    );
+    for id in [web, demo_server] {
+        api_post(o, "/api/kit", json!({"op": "allow", "body": {"id": id}})).await;
+    }
+    assert_eq!(
+        allowed_of().await,
+        ["Bash(fleet agent:*)", "mcp__demo-mcp", "mcp__web-mcp"]
+    );
+    let page = api_get(o, "/api/kit").await;
+    let allowed: Vec<(&str, bool)> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "mcp")
+        .map(|i| (i["name"].as_str().unwrap(), i["allowed"] == true))
+        .collect();
+    assert_eq!(
+        allowed,
+        [("demo-mcp", true), ("kit-mcp", false), ("web-mcp", true)]
+    );
+    assert_eq!(
+        api_get(o, &format!("/api/kit/{web}")).await["allowed"],
+        true
+    );
+    let (status, _) = api_post_status(
+        o,
+        "/api/kit",
+        json!({"op": "allow", "body": {"id": id_of("skill", "kit-only").await}}),
+    )
+    .await;
+    assert_ne!(status, 200, "only an MCP server's tools");
+    assert!(
+        crate::kit::set_allowed(o, Actor::Brain, web, false)
+            .await
+            .is_err()
+    );
+    let audited: i64 = sqlx::query_scalar(
+        "select count(*) from audit_log where action = 'kit.allow' and detail->>'name' = 'web-mcp'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+
     for (op, kind, name) in [
         ("disable", "skill", "kit-only"),
         ("disable", "plugin", "extra@market2"),
@@ -14131,6 +14659,16 @@ async fn kit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, node_id: &str, cfg: 
         user_mcp(cfg).get("demo-mcp").is_some(),
         "the owner's own server stays"
     );
+    // A disabled server's tools are not allowed in any session, allowed or not; and a server
+    // the owner takes back asks again.
+    assert_eq!(allowed_of().await, ["Bash(fleet agent:*)", "mcp__web-mcp"]);
+    api_post(
+        o,
+        "/api/kit",
+        json!({"op": "disallow", "body": {"id": web}}),
+    )
+    .await;
+    assert_eq!(allowed_of().await, ["Bash(fleet agent:*)"]);
     assert!(
         cfg.join("skills/seeded/SKILL.md").is_file(),
         "the owner's own skill stays"
@@ -16834,6 +17372,14 @@ async fn lifecycle() {
     })
     .await;
 
+    // The flows below act as demo-BS-1's agent, as a task at work: with its plan approved. Its
+    // last runs above were stopped while it planned again, and while a plan waits nothing it
+    // does reaches anyone outside the fleet (`tools::handle`).
+    sqlx::query("update tasks set plan_approved = true where id = 'demo-BS-1'")
+        .execute(&db)
+        .await
+        .unwrap();
+
     // 17. The secretary, on a source that is not Slack (an in-memory one, through the same
     //     ingest path): messages arrive, it gets a framed batch, adds todos, escalates, and
     //     cannot use task, reply, agent or admin tools.
@@ -16965,6 +17511,9 @@ async fn lifecycle() {
     // 30. What the orchestrator reads beyond its commands: a task's page, and the database as a
     //     stopgap that becomes a task. It drops the reader role it made.
     Box::pin(brain_reads_flow(&o, &db)).await;
+    //     And what reaches it: an agent's message, a request it is told of, a merge request
+    //     linked to a task with a ticket.
+    Box::pin(agent_to_brain_flow(&o, &db)).await;
 
     // Last: it backdates the secretary's history to make it look stuck.
     Box::pin(secretary_liveness_flow(&o, &db, &chat)).await;

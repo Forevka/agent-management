@@ -29,16 +29,21 @@ pub enum AgentCmd {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Ask the human. Returns at once; the answer arrives later as a message.
+    /// Ask the human. Returns at once; the answer arrives later as a message. A decision comes
+    /// with its choices, one `--option` each (2-6, your recommendation first); a question only
+    /// words can answer takes `--open`.
     Ask {
         /// The question ("-" reads it from stdin).
         question: String,
-        /// A choice to offer as a button (repeat for more).
+        /// A choice to offer as a button (repeat for more): yes and no too.
         #[arg(long = "option")]
         options: Vec<String>,
         /// Not blocking: the item goes to the project's "needs you" without holding you up.
         #[arg(long)]
         fyi: bool,
+        /// A question only words can answer, with no choices to tap.
+        #[arg(long)]
+        open: bool,
     },
     /// Close your own question (Q-12) when it was answered another way: the human wrote to you on
     /// your task's page, or the orchestrator passed their answer on. Otherwise it stays on their board as
@@ -60,6 +65,9 @@ pub enum AgentCmd {
         /// Remove this link instead of adding it.
         #[arg(long)]
         remove: bool,
+        /// The task, by id or key (the orchestrator only).
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Say the task waits on someone outside the fleet who is not the human: a teammate's code
     /// review, a business analyst, a tester, a reply. The owner's board shows it under External
@@ -113,7 +121,8 @@ pub enum AgentCmd {
         #[arg(long)]
         task: Option<String>,
     },
-    /// Send a message to another agent (by name or id).
+    /// Send a message to another agent (by name or id), or to the orchestrator: `fleet agent tell
+    /// orchestrator "..."`, which answers in your session ("-" reads the message from stdin).
     Tell { agent: String, message: String },
     /// Post a short note, kept on the task's page. It never reaches Telegram or makes a sound.
     Post {
@@ -271,7 +280,7 @@ pub enum AgentCmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// A request (Q-12) as it is now.
+    /// A request (Q-12) as it is now, and what became of it.
     Item { id: String },
     /// Put requests to the owner on one card with your own options, as JSON on stdin (`--spec -`):
     /// {"items": ["Q-12", "Q-13"], "text": "what the owner needs to know", "options": [{"label":
@@ -698,6 +707,7 @@ pub enum JiraCmd {
         project: Option<String>,
     },
     /// Move an issue by the name of the transition, or of the status it leads to ("In Review").
+    /// An agent moves only its own task's ticket (the one the owner or the orchestrator linked).
     Transition {
         issue: String,
         #[arg(long)]
@@ -1118,10 +1128,24 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             question,
             options,
             fyi,
-        } => (
-            "ask_human",
-            json!({"question": stdin_if_dash(question)?, "options": options, "blocking": !fyi}),
-        ),
+            open,
+        } => {
+            // A decision written as prose ("OK to push and open the MR?") left the human a card
+            // with nothing to tap (Q-145, Q-146, Q-148): its choices are buttons, or the question
+            // says it wants words. Checked here, so nothing changes on the wire or for an older
+            // node; `--open` itself sends nothing.
+            if !fyi && !open && options.len() < 2 {
+                bail!(
+                    "a question the human answers with a choice needs its choices, one tap each: \
+                     add --option \"Yes, push and open the MR\" --option \"No, wait\" (2-6, the \
+                     first your recommendation); for a question only words can answer, add --open"
+                );
+            }
+            (
+                "ask_human",
+                json!({"question": stdin_if_dash(question)?, "options": options, "blocking": !fyi}),
+            )
+        }
         AgentCmd::CloseQuestion { id, note } => ("ask_close", json!({"id": id, "note": note})),
         AgentCmd::Tell { agent, message } => (
             "ask_agent",
@@ -1197,9 +1221,13 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         AgentCmd::Jira(JiraCmd::Sprint { limit, project }) => {
             ("jira_sprint", json!({"limit": limit, "project": project}))
         }
-        AgentCmd::Link { reference, remove } => (
+        AgentCmd::Link {
+            reference,
+            remove,
+            task,
+        } => (
             if remove { "link_remove" } else { "link_add" },
-            json!({"ref": reference}),
+            json!({"ref": reference, "task_id": task}),
         ),
         AgentCmd::External {
             clear: true, task, ..
@@ -1779,6 +1807,36 @@ fn is_credentials_name(name: &str) -> bool {
         || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials"]
             .iter()
             .any(|p| n.starts_with(p))
+        || [".git-credentials", ".netrc", "_netrc", ".npmrc", ".pypirc"].contains(&n.as_str())
+}
+
+/// Whether a file is where credentials are kept, by its name ([`is_credentials_name`]) or by
+/// where it sits: the stores of Docker, Kubernetes, the GitHub CLI, AWS and Azure.
+fn is_credentials_path(path: &std::path::Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if is_credentials_name(name) {
+        return true;
+    }
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let ends = |tail: &[&str]| {
+        parts.len() >= tail.len()
+            && parts[parts.len() - tail.len()..]
+                .iter()
+                .zip(tail)
+                .all(|(a, b)| a == b)
+    };
+    parts.iter().any(|p| p == ".azure")
+        || ends(&[".docker", "config.json"])
+        || ends(&[".kube", "config"])
+        || ends(&[".config", "gh", "hosts.yml"])
+        || ends(&[".aws", "config"])
 }
 
 /// The private directory `file` is in, if any, unless it is also inside `project` and that
@@ -1794,59 +1852,118 @@ fn private_dir_of(
     })
 }
 
-/// Refuses what must never leave the machine as an attachment: a file named like credentials,
-/// anything under the node's secrets directory, and anything under `~/.ssh` or Claude Code's
-/// config dir (`~/.claude`, which holds its login) unless it is inside the project the agent works
-/// in. The orchestrator also refuses a file that contains a secret value; this catches the
-/// obvious cases, including credentials the fleet does not know, before a byte is sent.
+/// Why a file (its canonical path) may not be attached, if it may not.
+///
+/// - A file named or placed like credentials, anywhere.
+/// - Anything under a `private` directory (the node's data directory, `~/.ssh`, Claude Code's
+///   config dir), unless it is inside the `project` the agent works in and that project lives
+///   inside the private directory.
+/// - Anything outside the `roots` the session may attach from (its working directory, the
+///   worktrees of its repository, the system temp dir).
+fn attach_refusal(
+    file: &std::path::Path,
+    roots: &[std::path::PathBuf],
+    private: &[std::path::PathBuf],
+    project: Option<&std::path::Path>,
+) -> Option<String> {
+    if is_credentials_path(file) {
+        return Some(format!(
+            "{} looks like a secrets file; attach what the work produced, never credentials",
+            file.display()
+        ));
+    }
+    if let Some(dir) = private_dir_of(file, private.iter().cloned(), project) {
+        return Some(format!(
+            "{} is under {}, which holds this machine's or the fleet's credentials; it cannot be \
+             attached",
+            file.display(),
+            dir.display()
+        ));
+    }
+    if !roots.iter().any(|r| file.starts_with(r)) {
+        return Some(format!(
+            "{} is outside your working directory: copy it into your working directory first (or \
+             the system temp directory), then attach the copy",
+            file.display()
+        ));
+    }
+    None
+}
+
+/// Refuses what must never leave the machine as an attachment (see [`attach_refusal`]). The
+/// fleet's commands run without Claude Code's own permission check, so this is the only check a
+/// file meets before its bytes leave: an agent may attach what its work produced, from where it
+/// works, and nothing else of the machine. The orchestrator also refuses a file that contains a
+/// secret value; this catches the obvious cases, including credentials the fleet does not know,
+/// before a byte is sent.
 fn check_attachable(path: &std::path::Path) -> Result<()> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if is_credentials_name(name) {
+    use std::path::PathBuf;
+    if is_credentials_path(path) {
         bail!(
             "{} looks like a secrets file; attach what the work produced, never credentials",
             path.display()
         );
     }
-    if let Ok(file) = path.canonicalize() {
-        let home = if cfg!(windows) {
-            std::env::var_os("USERPROFILE")
-        } else {
-            std::env::var_os("HOME")
-        }
-        .filter(|h| !h.is_empty())
-        .map(std::path::PathBuf::from);
-        let private = home
-            .iter()
-            .flat_map(|h| [h.join(".ssh"), h.join(".claude")])
-            .chain(crate::disk::claude_dir())
-            .filter_map(|d| d.canonicalize().ok());
-        let project = std::env::current_dir().and_then(|d| d.canonicalize()).ok();
-        if let Some(dir) = private_dir_of(&file, private, project.as_deref()) {
-            bail!(
-                "{} is under {}, which holds this machine's credentials; it cannot be attached",
-                path.display(),
-                dir.display()
-            );
-        }
+    let file = path
+        .canonicalize()
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
     }
-    if let Ok(dir) = std::env::var("FLEET_SECRETS_DIR") {
-        // The whole `secrets` directory of the node, not only this run's: another task's files
-        // are no more attachable than this one's.
-        let dir = std::path::Path::new(&dir);
-        let root = dir.parent().unwrap_or(dir);
-        if let (Ok(root), Ok(file)) = (root.canonicalize(), path.canonicalize())
-            && file.starts_with(&root)
-        {
-            bail!(
-                "{} is one of the fleet's secret files and cannot be attached",
-                path.display()
-            );
-        }
+    .filter(|h| !h.is_empty())
+    .map(PathBuf::from);
+    // The node's whole data directory: every run's secrets (`secrets/<run>/`), every run's MCP
+    // config with its IPC token and the kit's secrets (`mcp/<run>.json`), the node's own state.
+    // `FLEET_SECRETS_DIR` is `<data>/secrets/<run>`.
+    let data_dir = std::env::var_os("FLEET_SECRETS_DIR")
+        .map(PathBuf::from)
+        .and_then(|d| {
+            let secrets = d.parent()?;
+            if secrets.file_name()? != "secrets" {
+                return None;
+            }
+            secrets.parent().map(PathBuf::from)
+        });
+    let private: Vec<PathBuf> = home
+        .iter()
+        .flat_map(|h| [h.join(".ssh"), h.join(".claude")])
+        .chain(crate::disk::claude_dir())
+        .chain(data_dir)
+        .filter_map(|d| d.canonicalize().ok())
+        .collect();
+    // Where the session works: the node says (`FLEET_WORK_DIR`); a person at a shell works where
+    // they are.
+    let work = std::env::var_os("FLEET_WORK_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|d| d.canonicalize().ok());
+    let mut roots: Vec<PathBuf> = work.iter().cloned().collect();
+    // The worktrees of the repository checked out there: the brief has the agent work in
+    // `../<task>-wt`, beside the checkout. A worktree only ever holds the repository's files and
+    // what the agent made, so it opens nothing else of the machine.
+    if let Some(w) = &work
+        && let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(w)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+        && out.status.success()
+    {
+        roots.extend(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.strip_prefix("worktree "))
+                .filter_map(|p| PathBuf::from(p).canonicalize().ok()),
+        );
     }
-    Ok(())
+    roots.extend(std::env::temp_dir().canonicalize().ok());
+    match attach_refusal(&file, &roots, &private, work.as_deref()) {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
+    }
 }
 
 /// Uploads a file in pieces: `attach_begin` with its size and SHA-256, one `attach_chunk` per
@@ -2054,8 +2171,10 @@ fn shown(role: &str, path: &str) -> bool {
         "tasks",
         "propose-reply",
         "estimate revise",
-        // Comments on its project's tickets, a follow-up ticket proposed, results handed over.
+        // Comments on its project's tickets, its own ticket moved, a follow-up ticket proposed,
+        // results handed over.
         "jira comment",
+        "jira transition",
         "jira create",
         "deliver",
         "read-attachment",
@@ -2296,6 +2415,8 @@ mod tests {
         // A task's page is the orchestrator's and triage's to read, the database the
         // orchestrator's alone; a worker has neither.
         assert!(lists(&brain, "task-log") && lists(&brain, "db"), "{brain}");
+        // A request the owner names (Q-145) is read, not pasted by the owner; a worker reads none.
+        assert!(lists(&brain, "item") && !lists(&worker, "item"), "{brain}");
         assert!(
             !lists(&worker, "task-log") && !lists(&worker, "db"),
             "{worker}"
@@ -2368,14 +2489,13 @@ mod tests {
         assert!(parsed.is_ok());
 
         // Nested groups keep only what the role has.
-        // A worker comments on its project's tickets and proposes follow-up tickets (the owner
-        // approves those), and never moves or edits a ticket.
+        // A worker comments on its project's tickets, moves its own task's ticket and proposes
+        // follow-up tickets (the owner approves those), and never edits a ticket or moves another
+        // (the orchestrator refuses that; its help shows `transition` with the limit).
         let jira = help(Some("implementor"), &["agent", "jira"]);
         assert!(lists(&jira, "issue") && lists(&jira, "comment") && lists(&jira, "create"));
-        assert!(
-            !lists(&jira, "transition") && !lists(&jira, "update"),
-            "{jira}"
-        );
+        assert!(lists(&jira, "transition"), "{jira}");
+        assert!(!lists(&jira, "update") && !lists(&jira, "move"), "{jira}");
         let worker = help(Some("implementor"), &["agent"]);
         for name in ["deliver", "read-attachment"] {
             assert!(lists(&worker, name), "{name}: {worker}");
@@ -2659,7 +2779,59 @@ mod tests {
         ] {
             assert!(!is_credentials_name(name), "{name}");
         }
-        assert!(check_attachable(std::path::Path::new("0021_add_index.sql")).is_ok());
+        // A file the work produced, where the session may attach from (the temp dir is one).
+        let made = std::env::temp_dir().join(format!("fleet-attach-{}.sql", std::process::id()));
+        std::fs::write(&made, "select 1;").unwrap();
+        let attached = check_attachable(&made);
+        std::fs::remove_file(&made).unwrap();
+        attached.unwrap();
+    }
+
+    /// The fleet's commands run without Claude Code's permission check, so `attach` itself keeps
+    /// to where the session works: the node's data directory (every run's secrets and MCP
+    /// config) and the machine's credential stores are refused anywhere, and anything outside
+    /// the working directory and the temp dir is to be copied in first.
+    #[test]
+    fn only_the_sessions_own_files_are_attachable() {
+        use std::path::{Path, PathBuf};
+        let roots = [PathBuf::from("/home/u/work/app"), PathBuf::from("/tmp")];
+        let private = [
+            PathBuf::from("/home/u/.fleet"),
+            PathBuf::from("/home/u/.ssh"),
+        ];
+        let project = Some(Path::new("/home/u/work/app"));
+        let refused = |file: &str| attach_refusal(Path::new(file), &roots, &private, project);
+        assert_eq!(refused("/home/u/work/app/out/0021_add_index.sql"), None);
+        assert_eq!(refused("/tmp/report.md"), None);
+        let why = refused("/home/u/.fleet/mcp/demo-BS-1.json").unwrap();
+        assert!(
+            why.contains("holds this machine's or the fleet's credentials"),
+            "{why}"
+        );
+        let why = refused("/home/u/notes/plan.md").unwrap();
+        assert!(
+            why.contains("copy it into your working directory first"),
+            "{why}"
+        );
+        assert!(refused("/etc/passwd").is_some());
+        for file in [
+            "/home/u/work/app/.git-credentials",
+            "/home/u/work/app/.netrc",
+            "/home/u/work/app/.npmrc",
+            "/home/u/work/app/.pypirc",
+            "/home/u/work/app/.docker/config.json",
+            "/home/u/work/app/.kube/config",
+            "/home/u/work/app/.config/gh/hosts.yml",
+            "/home/u/work/app/.aws/credentials",
+            "/home/u/work/app/.aws/config",
+            "/home/u/work/app/.azure/msal_token_cache.json",
+        ] {
+            let why = refused(file).unwrap_or_default();
+            assert!(why.contains("looks like a secrets file"), "{file}: {why}");
+        }
+        // A project's own `config` or `config.json` is the agent's work.
+        assert_eq!(refused("/home/u/work/app/config.json"), None);
+        assert_eq!(refused("/home/u/work/app/deploy/config"), None);
     }
 
     #[test]
@@ -2726,6 +2898,35 @@ mod tests {
             (t, a["options"].clone(), a["blocking"].clone()),
             ("ask_human", json!(["Yes", "No"]), json!(false))
         );
+        // A decision the human answers comes with its choices as buttons, or says it wants words
+        // (`--open`, which sends nothing of its own); a note is never held to that.
+        let ask = |args: &[&str]| {
+            let mut v = vec!["t", "ask"];
+            v.extend(args);
+            to_call(T::try_parse_from(v).unwrap().cmd)
+        };
+        for refused in [
+            &["OK to push and open the MR?"][..],
+            &["OK to push?", "--option", "Yes"],
+        ] {
+            let e = ask(refused).unwrap_err().to_string();
+            assert!(
+                e.contains("needs its choices") && e.contains("--open"),
+                "{refused:?}: {e}"
+            );
+        }
+        let (_, a) = ask(&["Push?", "--option", "Yes, push", "--option", "No, wait"]).unwrap();
+        assert_eq!(
+            (a["options"].clone(), a["blocking"].clone()),
+            (json!(["Yes, push", "No, wait"]), json!(true))
+        );
+        let (_, a) = ask(&["Which endpoints matter?", "--open"]).unwrap();
+        assert_eq!(
+            a,
+            json!({"question": "Which endpoints matter?", "options": [], "blocking": true})
+        );
+        let (_, a) = ask(&["The shed had two coats already.", "--fyi"]).unwrap();
+        assert_eq!(a["blocking"], json!(false));
         assert_eq!(call(&["tell", "bob", "review pls"]).0, "ask_agent");
         let (t, a) = call(&["memory", "retain", "fact", "--shared"]);
         assert_eq!(

@@ -315,6 +315,69 @@ pub async fn set_enabled(
     ))
 }
 
+/// The rule that allows every tool of MCP server `name` in a session (`--allowedTools`), when
+/// Claude Code's tool names can carry the name as it is: it names a server's tools
+/// `mcp__<server>__<tool>`, and a name with other characters than letters, digits, `-` and `_`
+/// is rewritten there, so a rule written from it might allow nothing, or another server's tools;
+/// nor one with `__`. Never the fleet's own server, whose one tool is the permission hook itself.
+pub fn allow_rule(name: &str) -> Option<String> {
+    // `__` separates a tool name's parts, so a server named with it could be read as another
+    // server's prefix.
+    let usable = !name.is_empty()
+        && name != "fleet"
+        && !name.contains("__")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    usable.then(|| format!("mcp__{name}"))
+}
+
+/// Whether a worker's sessions may call an MCP server's tools without asking: they then never
+/// become a permission prompt (see `tasks::build_spawn`). The owner's choice, for a server whose
+/// tools cannot write or spend (a code index), and only for an MCP server.
+pub async fn set_allowed(
+    o: &Arc<Orchestrator>,
+    actor: Actor,
+    id: i64,
+    allowed: bool,
+) -> Result<String> {
+    owner_only(actor)?;
+    let (kind, name): (String, String) =
+        sqlx::query_as("select kind, name from kit_items where id = $1")
+            .bind(id)
+            .fetch_optional(&o.db)
+            .await?
+            .context("no such kit item")?;
+    ensure!(
+        kind == "mcp",
+        "only an MCP server's tools are allowed without asking; {name} is a {kind}"
+    );
+    ensure!(
+        !allowed || allow_rule(&name).is_some(),
+        "{name:?} cannot be allowed: Claude Code names an MCP server's tools after it with letters, \
+         digits, - and _ only (and no `__`, which separates a tool name's parts), so save the \
+         server under such a name first"
+    );
+    sqlx::query("update kit_items set allowed = $2, updated_at = now() where id = $1")
+        .bind(id)
+        .bind(allowed)
+        .execute(&o.db)
+        .await?;
+    o.audit(
+        actor.audit_name(),
+        if allowed { "kit.allow" } else { "kit.disallow" },
+        json!({"kind": kind, "name": name}),
+    )
+    .await;
+    // Nothing to send to the nodes: a session's allowed tools are in its spawn, so the next run
+    // or resume of each session has the change.
+    Ok(if allowed {
+        format!("{name}'s tools are allowed without asking")
+    } else {
+        format!("{name}'s tools ask again")
+    })
+}
+
 /// Deletes an item, its sealed config with it. The nodes remove what they installed of it when
 /// the new kit reaches them.
 pub async fn delete(o: &Arc<Orchestrator>, actor: Actor, id: i64) -> Result<String> {
@@ -589,13 +652,14 @@ struct ItemRow {
     kind: String,
     name: String,
     enabled: bool,
+    allowed: bool,
     spec: sqlx::types::Json<Value>,
     files: Option<sqlx::types::Json<BTreeMap<String, String>>>,
     config: Option<Vec<u8>>,
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-const ITEM_COLUMNS: &str = "id, kind, name, enabled, spec, files, config, updated_at";
+const ITEM_COLUMNS: &str = "id, kind, name, enabled, allowed, spec, files, config, updated_at";
 
 async fn items(o: &Orchestrator) -> Result<Vec<ItemRow>> {
     Ok(sqlx::query_as(&format!(
@@ -644,33 +708,41 @@ async fn desired(o: &Orchestrator) -> Result<(KitContent, Vec<(i64, String)>)> {
     Ok((kit, unopened))
 }
 
-/// The kit's enabled MCP servers, as the JSON object a spawn carries in `extra_mcp_servers`;
-/// `None` when there are none. A server whose config cannot be opened is left out (its install
-/// status already says why).
+/// The kit's enabled MCP servers, as the JSON object a spawn carries in `extra_mcp_servers`
+/// (`None` when there are none), and the `--allowedTools` rules of those the owner allows without
+/// asking ([`set_allowed`]). A server whose config cannot be opened is left out of both (its
+/// install status already says why).
 ///
 /// Never fails a run: a kit it cannot read (a database hiccup, a config that no longer
 /// decrypts) is logged and the session starts with the fleet's server alone.
-pub async fn agent_servers(o: &Orchestrator) -> Option<String> {
+pub async fn agent_servers(o: &Orchestrator) -> (Option<String>, Vec<String>) {
     let read = async {
-        let rows: Vec<(String, Option<Vec<u8>>)> = sqlx::query_as(
-            "select name, config from kit_items where kind = 'mcp' and enabled order by name",
+        let rows: Vec<(String, Option<Vec<u8>>, bool)> = sqlx::query_as(
+            "select name, config, allowed from kit_items where kind = 'mcp' and enabled order by name",
         )
         .fetch_all(&o.db)
         .await?;
         let mut servers = serde_json::Map::new();
-        for (name, sealed) in rows {
+        let mut allowed = Vec::new();
+        for (name, sealed, allow) in rows {
             match open_config(o, sealed.as_deref()) {
                 Ok(config) => {
+                    if allow && let Some(rule) = allow_rule(&name) {
+                        allowed.push(rule);
+                    }
                     servers.insert(name, config);
                 }
                 Err(e) => tracing::warn!("kit MCP server {name} left out of a session: {e:#}"),
             }
         }
-        Ok::<_, anyhow::Error>((!servers.is_empty()).then(|| Value::Object(servers).to_string()))
+        Ok::<_, anyhow::Error>((
+            (!servers.is_empty()).then(|| Value::Object(servers).to_string()),
+            allowed,
+        ))
     };
     read.await.unwrap_or_else(|e| {
         tracing::warn!("the kit's MCP servers are left out of a session: {e:#}");
-        None
+        (None, vec![])
     })
 }
 
@@ -856,6 +928,7 @@ pub async fn json(o: &Orchestrator) -> Result<Value> {
             "kind": i.kind,
             "name": i.name,
             "enabled": i.enabled,
+            "allowed": i.allowed,
             "spec": i.spec.0,
             "files": i.files.as_ref().map(|f| f.0.iter().map(|(p, t)| json!({"path": p, "bytes": t.len()})).collect::<Vec<_>>()),
             "updated_at": i.updated_at,
@@ -894,6 +967,7 @@ pub async fn item_json(o: &Orchestrator, id: i64) -> Result<Value> {
         "kind": i.kind,
         "name": i.name,
         "enabled": i.enabled,
+        "allowed": i.allowed,
         "spec": i.spec.0,
         "files": i.files.map(|f| f.0),
         "config": config,
@@ -904,6 +978,17 @@ pub async fn item_json(o: &Orchestrator, id: i64) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rule is written only from a name Claude Code keeps as it is in its tool names, and never
+    /// for the fleet's own server.
+    #[test]
+    fn an_allowed_server_is_named_as_claude_names_its_tools() {
+        assert_eq!(allow_rule("codegraph").as_deref(), Some("mcp__codegraph"));
+        assert_eq!(allow_rule("web-mcp_2").as_deref(), Some("mcp__web-mcp_2"));
+        for bad in ["", "fleet", "code.graph", "a b", "x*", "a__b", "__x"] {
+            assert_eq!(allow_rule(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_masked_value_is_kept_only_when_nothing_else_changed() {

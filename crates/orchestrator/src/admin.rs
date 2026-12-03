@@ -2732,6 +2732,12 @@ pub async fn propose_for_task(
         }
         _ => args["params"]["project"] = json!(task.project),
     }
+    // Outward, like a comment (see `tools::handle`): not while the task's plan waits.
+    ensure!(
+        task.plan_approved,
+        "your plan is not approved yet: a ticket proposal waits until it is. Present the plan \
+         with ExitPlanMode; meanwhile you may read, ask (`fleet agent ask`) and post"
+    );
     propose_as(o, &args, Some((task, agent))).await
 }
 

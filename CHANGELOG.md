@@ -21,7 +21,7 @@ below is one release. How to add to this file is in `CLAUDE.md`
   state, checklist, questions and how they were answered, links, attachments, and the newest lines
   of its page (what its agent posted, the fleet's notes, the messages it got and what it answered).
   What an agent posts is seen when the orchestrator looks, though a post still does not wake it;
-  an agent that tries to `tell` the orchestrator is told so.
+  what an agent needs the orchestrator to act on, it now tells it (below).
 - **The orchestrator may read the fleet's database itself, when no command shows what it needs**
   (`fleet agent db "select ..." --gap "..."`). It is a workaround for a missing feature, never the
   first choice, and each read is meant to become one: it names the capability it stands in for,
@@ -38,6 +38,53 @@ below is one release. How to add to this file is in `CLAUDE.md`
   `docker compose exec postgres psql -U postgres -c 'ALTER ROLE fleet CREATEROLE'` (Postgres 16
   or later; on an older Postgres leave the read off, see `deploy/README.md`). Until then the read
   says the user cannot create the reader role, and nothing else is affected.
+- **Agents message the orchestrator** (`fleet agent tell orchestrator "..."`): for what only it can
+  do, or what you told the agent to ask it (a separate ticket, a task for another project). It
+  hears the agent's words as untrusted data with the task they come from, is told that an agent
+  saying you asked is not you (it finds your own words, or asks you, before acting), and answers
+  in the agent's session (`send-to-task`). At most six an hour per agent and forty an hour from
+  all agents; kept with the fleet's chatter.
+- **The orchestrator reads a request you name** (`fleet agent item Q-145`): any request, whoever
+  it went to, and what became of it, instead of asking you to paste it. What it (and triage) is
+  shown of an answer is who answered and the words or the choice, never the tool call a
+  permission or question carried.
+- **Agents' fleet commands no longer go to Claude Code's safety check.** A worker's session
+  allows `fleet agent ...` outright (what each command may do is the orchestrator's to decide), so
+  an agent's `fleet agent jira create` is no longer refused as an "unwanted action"
+  (BIOINS-5850). The skill tells agents to pass long text in a heredoc after the command, never
+  `cat ... | fleet agent ...`, which still goes to the check. Because the check no longer stands
+  in the way: while a task's plan waits for approval, nothing its agent does reaches anyone
+  outside the fleet (Jira comments and moves, ticket proposals, attachments, reply drafts,
+  deliverables are refused until the plan is approved; reading, asking, posting and linking are
+  not); and `fleet agent attach <file>` takes files only from the session's working directory,
+  its repository's worktrees and the temp directory, never the node's data directory or a
+  machine's credential stores (`.git-credentials`, `.netrc`, `.npmrc`, `.pypirc`, Docker,
+  Kubernetes, GitHub CLI, AWS, Azure). Nodes set `FLEET_WORK_DIR` for that; an older node's
+  agents attach from their shell's directory.
+- **Agents' questions come with their choices as buttons.** `fleet agent ask` refuses a decision
+  without at least two `--option`s (Q-145, Q-146 and Q-148 had their choices in prose, and
+  nothing to tap); a question only words can answer says `--open`. Notes (`--fyi`) are as before.
+  Checked by the node's CLI: agents on a node not yet updated ask as before.
+- **Agents move their own ticket in Jira** (`fleet agent jira transition BIOINS-6049 --to "Need
+  Code Review"`): only the ticket their task was given (linked by you or the orchestrator, never
+  one they linked themselves), in their project's Jira, audited as the agent. A roadmap ticket
+  stays the roadmap's and triage's to move (it moves when the agent links its MR); any other
+  ticket is still the orchestrator's.
+- **A merge request linked to a task with a ticket tells the orchestrator**, once, with where the
+  ticket stands in the fleet's copy of Jira, so it moves the ticket if the agent did not
+  (BIOINS-6049 stayed behind its MR). Not for roadmap tickets, which the fleet moves itself. And
+  when a task `complete`s with no merge or pull request linked and its summary gives the address
+  of exactly one, that one is linked ("orchestrator (from its summary)") and told the same way,
+  moving no roadmap ticket; several addresses are only shown to the orchestrator as candidates. A
+  bare `!N` in a summary is never read as one, as it often names someone else's.
+- **Kit MCP servers whose tools agents call without asking.** A "No prompts" switch per MCP
+  server on the Kit page: a worker's session then starts with that server's tools allowed
+  (`--allowedTools mcp__<name>`), so they never become a permission prompt. Only for a server
+  whose tools cannot write or spend, such as a code index; owner-only and audited
+  (`kit.allow`/`kit.disallow`); sessions started after the change get it. Its name must be
+  letters, digits, `-` and `_`, without `__`. **Migration 0044** adds `kit_items.allowed`
+  (default off; the previous release ignores it).
+- The orchestrator can link a merge request to any task (`fleet agent link !N --task F-n`).
 
 ## v0.2.41 — 2026-12-02
 

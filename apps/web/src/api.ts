@@ -813,6 +813,8 @@ export type KitItem = {
   /** A skill's directory, `plugin@marketplace`, or the MCP server's name. */
   name: string
   enabled: boolean
+  /** An MCP server whose tools agents call without asking (never a permission prompt). */
+  allowed: boolean
   /** A plugin's `{plugin, marketplace, marketplace_source}`; an MCP server's summary only,
    *  `{type, command?, endpoint?}`: its config is sealed in the vault and never sent here. */
   spec: Record<string, unknown>
