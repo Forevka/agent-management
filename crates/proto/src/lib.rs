@@ -328,6 +328,66 @@ pub enum ProtoError {
     Codec(#[from] postcard::Error),
 }
 
+/// The top-level commands a working session runs without Claude Code's permission check (its
+/// spawn allows `Bash(fleet agent <command>:*)` for each, see the orchestrator's `build_spawn`):
+/// every one only talks to the orchestrator, which decides what the caller may do. Not `attach`,
+/// which reads a local file the agent names: Claude Code still judges that one. A command added
+/// later is judged too until it is listed here (a test keeps the list complete otherwise).
+pub const ALLOWED_AS_THEY_ARE: &[&str] = &[
+    "milestones",
+    "done",
+    "skip",
+    "ask",
+    "close-question",
+    "link",
+    "external",
+    "detach",
+    "attachments",
+    "tell",
+    "post",
+    "complete",
+    "workflow-finish",
+    "feed",
+    "memory",
+    "workflow",
+    "wake",
+    "jira",
+    "retro",
+    "people",
+    "tasks",
+    "task-log",
+    "propose-reply",
+    "deliver",
+    "read-attachment",
+    "settle",
+    "return",
+    "pass",
+    "item",
+    "card",
+    "remind",
+    "propose-order",
+    "projects",
+    "agents",
+    "standing",
+    "create-task",
+    "send-to-task",
+    "stop-task",
+    "propose-task",
+    "reply",
+    "secretary-note",
+    "db",
+    "habit",
+    "roadmap",
+    "estimate",
+    "todo",
+    "escalate",
+    "digest",
+    "reply-draft",
+    "rule",
+    "triage",
+    "admin",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

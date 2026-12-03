@@ -49,7 +49,8 @@ below is one release. How to add to this file is in `CLAUDE.md`
   shown of an answer is who answered and the words or the choice, never the tool call a
   permission or question carried.
 - **Agents' fleet commands no longer go to Claude Code's safety check.** A worker's session
-  allows `fleet agent ...` outright (what each command may do is the orchestrator's to decide), so
+  allows each `fleet agent` command outright but `attach`, which reads a local file and is still
+  judged (what each command may do is the orchestrator's to decide), so
   an agent's `fleet agent jira create` is no longer refused as an "unwanted action"
   (BIOINS-5850). The skill tells agents to pass long text in a heredoc after the command, never
   `cat ... | fleet agent ...`, which still goes to the check. Because the check no longer stands

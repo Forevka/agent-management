@@ -1269,15 +1269,20 @@ pub(crate) async fn build_spawn(
         // The fleet's own commands are allowed as they are: what each may do is the
         // orchestrator's to decide (`tools::handle`), not Claude Code's auto-mode classifier,
         // which refused an agent's `fleet agent jira create` as an unwanted action (BIOINS-5850,
-        // 2026-12-03) and left the owner carrying the ticket by hand. So are the tools of the kit's
-        // servers the owner allows (`mcp__<server>`: every tool of one server), whose calls
-        // otherwise reached the owner as permission prompts all day. One `--allowedTools` taking
-        // them all as its values (a list, checked with the real CLI); what the node adds after
-        // the fleet's arguments (`--settings <file>`) starts with a flag, which ends the list.
-        extra.extend([
-            "--allowedTools".to_owned(),
-            "Bash(fleet agent:*)".to_owned(),
-        ]);
+        // 2026-12-03) and left the owner carrying the ticket by hand. One rule per command, and
+        // never `attach`, the one that reads a local file of the agent's choosing: it stays with
+        // the classifier, as a command the node adds later does until it is listed here
+        // (`fleet_proto::ALLOWED_AS_THEY_ARE`). So are the tools of the kit's servers the
+        // owner allows (`mcp__<server>`: every tool of one server), whose calls otherwise reached
+        // the owner as permission prompts all day. One `--allowedTools` taking them all as its
+        // values (a list, checked with the real CLI); what the node adds after the fleet's
+        // arguments (`--settings <file>`) starts with a flag, which ends the list.
+        extra.push("--allowedTools".to_owned());
+        extra.extend(
+            fleet_proto::ALLOWED_AS_THEY_ARE
+                .iter()
+                .map(|c| format!("Bash(fleet agent {c}:*)")),
+        );
         extra.extend(kit_allowed);
         let mode = if plan_first { "plan" } else { "auto" };
         (mode.to_owned(), Some(model), extra)

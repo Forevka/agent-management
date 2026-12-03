@@ -298,9 +298,10 @@ pub async fn from_summary(o: &Orchestrator, task: &crate::model::TaskRow, summar
                 "[Task {} finished with no merge request linked; its summary names several] {}. \
                  If one is its own, link it: `fleet agent link <address> --task {}`.",
                 task.key(),
+                // The agent's text (its host and path are its own words), quoted.
                 several
                     .iter()
-                    .map(|(page, _)| page.as_str())
+                    .map(|(page, _)| crate::tasks::untrusted(page, 300))
                     .collect::<Vec<_>>()
                     .join(", "),
                 task.key()
@@ -351,9 +352,13 @@ async fn tell_of_review(
     // What the agent gave, as little of it as says which: `!N` and `#N` are digits after their
     // mark (`classify`), and an address is the request's page as `review_page` cuts it.
     let at = match kind {
-        "url" => review_page(reference)
-            .map(|(page, _)| page)
-            .unwrap_or_else(|| crate::tasks::untrusted(reference, 300)),
+        // An address's host and path are the agent's own words: quoted, like all of it.
+        "url" => crate::tasks::untrusted(
+            &review_page(reference)
+                .map(|(page, _)| page)
+                .unwrap_or_else(|| reference.to_owned()),
+            300,
+        ),
         _ => reference.to_owned(),
     };
     let stands: Vec<String> = tickets

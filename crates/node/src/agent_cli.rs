@@ -1804,10 +1804,22 @@ fn is_credentials_name(name: &str) -> bool {
         || n.ends_with(".env")
         || n.ends_with(".pem")
         || n.ends_with(".key")
+        || n.ends_with(".pfx")
+        || n.ends_with(".p12")
         || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials"]
             .iter()
             .any(|p| n.starts_with(p))
-        || [".git-credentials", ".netrc", "_netrc", ".npmrc", ".pypirc"].contains(&n.as_str())
+        || [
+            ".git-credentials",
+            ".netrc",
+            "_netrc",
+            ".npmrc",
+            ".pypirc",
+            // Claude Code's own login.
+            ".credentials.json",
+            ".claude.json",
+        ]
+        .contains(&n.as_str())
 }
 
 /// Whether a file is where credentials are kept, by its name ([`is_credentials_name`]) or by
@@ -1832,7 +1844,8 @@ fn is_credentials_path(path: &std::path::Path) -> bool {
                 .zip(tail)
                 .all(|(a, b)| a == b)
     };
-    parts.iter().any(|p| p == ".azure")
+    // Anything inside a `.git` directory: a checkout's config can carry a token in its remotes.
+    parts.iter().any(|p| p == ".azure" || p == ".git")
         || ends(&[".docker", "config.json"])
         || ends(&[".kube", "config"])
         || ends(&[".config", "gh", "hosts.yml"])
@@ -2572,6 +2585,26 @@ mod tests {
 
     /// Every command is some session's: one no role is shown is either dead or missing from
     /// `shown`, which a new command must be added to.
+    #[test]
+    fn every_command_but_attach_runs_without_claude_codes_check() {
+        let all: Vec<String> = AgentCmd::augment_subcommands(clap::Command::new("agent"))
+            .get_subcommands()
+            .map(|s| s.get_name().to_owned())
+            .collect();
+        assert!(all.len() > 40, "{all:?}");
+        for name in &all {
+            let allowed = fleet_proto::ALLOWED_AS_THEY_ARE.contains(&name.as_str());
+            if name == "attach" {
+                assert!(!allowed, "attach reads a local file: Claude Code judges it");
+            } else {
+                assert!(allowed, "{name} is not in ALLOWED_AS_THEY_ARE");
+            }
+        }
+        for name in fleet_proto::ALLOWED_AS_THEY_ARE {
+            assert!(all.iter().any(|a| a == name), "{name} is no command");
+        }
+    }
+
     #[test]
     fn every_command_is_shown_to_some_session() {
         fn leaves(c: &clap::Command, path: &str, out: &mut Vec<String>) {

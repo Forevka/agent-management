@@ -141,7 +141,7 @@ pub async fn handle(
     }
     // While a plan waits for approval, the session may read, ask, post, tick its checklist, link
     // and tell the orchestrator, but nothing it does reaches anyone outside the fleet: its fleet
-    // commands run without Claude Code's own check (`Bash(fleet agent:*)` is allowed), so plan
+    // commands but `attach` run without Claude Code's own check (each is allowed), so plan
     // mode alone no longer holds them back. `plan_approved` is false only from a plan-mode
     // dispatch until the approval, which is recorded before the agent hears it (`human`).
     // (A ticket an agent proposes is held the same way, in `admin::propose_for_task`, after what
@@ -758,6 +758,22 @@ pub async fn handle(
                     format!("{target} was not linked to {reference}.")
                 });
             }
+            // A merge request before the plan is approved: there is no work to review yet, and the
+            // link would move the task's roadmap ticket to review and comment on it in Jira.
+            if !is_brain
+                && !task.plan_approved
+                && matches!(
+                    crate::links::classify(reference)
+                        .map(|(kind, _)| kind)
+                        .as_deref(),
+                    Ok("mr" | "pr")
+                )
+            {
+                bail!(
+                    "your plan is not approved yet: link your merge request once it is, and the \
+                     work it holds is the approved plan's"
+                );
+            }
             let l = crate::links::add(o, target, reference, who).await?;
             crate::roadmap::on_link(o, &l);
             ok(match &l.url {
@@ -965,9 +981,14 @@ pub async fn handle(
         | "jira_transition" => {
             if call.tool == "jira_transition" && !is_brain {
                 let issue = args["issue"].as_str().context("issue required")?.trim();
+                // Its own roadmap item, or one still planned that no task has taken yet (the
+                // roadmap adopts the current sprint's only): both are the roadmap's to move.
                 let roadmap: bool = sqlx::query_scalar(
                     "select exists(select 1 from roadmap_items
-                                    where task_id = $1 and upper(jira_key) = upper($2))",
+                                    where upper(jira_key) = upper($2)
+                                      and (task_id = $1
+                                           or (task_id is null
+                                               and state not in ('skipped', 'left', 'done'))))",
                 )
                 .bind(&task.id)
                 .bind(issue)

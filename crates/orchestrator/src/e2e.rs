@@ -3056,7 +3056,9 @@ async fn agent_to_brain_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         ]
     );
     let summed = format!(
-        "[Task {sum_key} linked its merge request {page}; its ticket {other} (not in the fleet's copy of Jira)]"
+        "[Task {sum_key} linked its merge request {}; its ticket {other} (not in the fleet's copy of Jira)]",
+        // The address is the agent's own words: quoted.
+        crate::tasks::untrusted(page, 300)
     );
     wait_for("the brain hears of the summary's merge request", || async {
         (brain_heard(db, &summed).await == 1).then_some(())
@@ -3081,10 +3083,11 @@ async fn agent_to_brain_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     )
     .await;
     assert!(links_of("demo-TWO").await.is_empty());
+    // Each address quoted: they are the agent's own words.
     let candidates = format!(
         "[Task {two_key} finished with no merge request linked; its summary names several] \
-         https://gitlab.example.test/g/p/-/merge_requests/5001, \
-         https://gitlab.example.test/g/p/-/merge_requests/5000."
+         \"https://gitlab.example.test/g/p/-/merge_requests/5001\", \
+         \"https://gitlab.example.test/g/p/-/merge_requests/5000\"."
     );
     wait_for("the brain is shown the candidates", || async {
         (brain_heard(db, &candidates).await == 1).then_some(())
@@ -14582,9 +14585,25 @@ async fn kit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, node_id: &str, cfg: 
                 .count(),
             1
         );
-        s.extra_args[at + 1..].to_vec()
+        // The fleet's own commands, one rule each and never `attach` (which reads a local file:
+        // Claude Code still judges it); then the kit servers the owner allowed.
+        let rules = s.extra_args[at + 1..].to_vec();
+        let fleet: Vec<String> = fleet_proto::ALLOWED_AS_THEY_ARE
+            .iter()
+            .map(|c| format!("Bash(fleet agent {c}:*)"))
+            .collect();
+        assert_eq!(rules[..fleet.len()], fleet[..]);
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.starts_with("Bash(fleet agent attach:") || r == "Bash(fleet agent:*)")
+        );
+        rules[fleet.len()..].to_vec()
     };
-    assert_eq!(allowed_of().await, ["Bash(fleet agent:*)"]);
+    assert!(
+        allowed_of().await.is_empty(),
+        "no kit server is allowed yet"
+    );
     let (web, demo_server) = (
         id_of("mcp", "web-mcp").await,
         id_of("mcp", "demo-mcp").await,
@@ -14592,10 +14611,7 @@ async fn kit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, node_id: &str, cfg: 
     for id in [web, demo_server] {
         api_post(o, "/api/kit", json!({"op": "allow", "body": {"id": id}})).await;
     }
-    assert_eq!(
-        allowed_of().await,
-        ["Bash(fleet agent:*)", "mcp__demo-mcp", "mcp__web-mcp"]
-    );
+    assert_eq!(allowed_of().await, ["mcp__demo-mcp", "mcp__web-mcp"]);
     let page = api_get(o, "/api/kit").await;
     let allowed: Vec<(&str, bool)> = page["items"]
         .as_array()
@@ -14661,14 +14677,14 @@ async fn kit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, node_id: &str, cfg: 
     );
     // A disabled server's tools are not allowed in any session, allowed or not; and a server
     // the owner takes back asks again.
-    assert_eq!(allowed_of().await, ["Bash(fleet agent:*)", "mcp__web-mcp"]);
+    assert_eq!(allowed_of().await, ["mcp__web-mcp"]);
     api_post(
         o,
         "/api/kit",
         json!({"op": "disallow", "body": {"id": web}}),
     )
     .await;
-    assert_eq!(allowed_of().await, ["Bash(fleet agent:*)"]);
+    assert!(allowed_of().await.is_empty());
     assert!(
         cfg.join("skills/seeded/SKILL.md").is_file(),
         "the owner's own skill stays"
