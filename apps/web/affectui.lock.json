@@ -2,6 +2,7 @@
   "roots": [
     "app-shell",
     "data-table",
+    "resizable",
     "scheduled-runs",
     "stat-card"
   ],
@@ -57,6 +58,12 @@
       "tier": "free",
       "files": {
         "popover-clean.tsx": "1115cc51917c9d69ec2da53af5ee5dd1e95e8482ddbe754d585e5775c717ad5d"
+      }
+    },
+    "resizable": {
+      "tier": "free",
+      "files": {
+        "resizable.tsx": "81446094762dccb6eaf2fd1e981bc19e1897efae2d5d331a86f154bf3ace7d90"
       }
     },
     "scheduled-runs": {

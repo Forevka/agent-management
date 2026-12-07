@@ -323,9 +323,29 @@ export function Planner({
     return () => document.removeEventListener('pointerdown', away)
   }, [editing])
 
-  /* ---------- Hover over the chart: one window's load ---------- */
+  /* ---------- Hover anywhere over the sprint: one window, top to bottom ---------- */
+  // The window under the pointer, over the chart or any ticket's lane, is marked down the whole
+  // planner and named above it: without that, where a window starts could only be read off a
+  // ticket being dragged in.
   const [hover, setHover] = useState<number | null>(null)
+  const hoverAt = (x: number): number | null => {
+    const lane = track.current?.getBoundingClientRect()
+    const names = root.current?.querySelector('.fx-planner__row--axis > .fx-planner__corner')?.getBoundingClientRect()
+    if (!lane || lane.width <= 0 || (names && x < names.right) || x < lane.left || x >= lane.right) return null
+    return Math.min(cells - 1, Math.max(0, Math.floor((x - lane.left) / (lane.width / cells))))
+  }
   const pct = (c: number) => `${(c / cells) * 100}%`
+  /** A window's start as its tick says it: "07:00" where there is room, "07" where there is not. */
+  const tick = (c: number) => {
+    const s = sessions[c % per] ?? ''
+    return cellW >= 38 ? s : s.replace(/:00$/, '')
+  }
+  /** Every other day shaded, so a window's day reads at a glance across the lanes. */
+  const bands = days.map((_, k) => k).filter((k) => k % 2 === 1)
+  /** The window marked down the planner: where a dragged bar would start, else the one under the
+   *  pointer. (The pointer is not the bar's start: the bar was grabbed somewhere along it.) */
+  const moving = !!dragging && pending?.id === dragging
+  const marked = moving && pending ? pending.cell : hover
   const H = (v: number) => `${(Math.min(v, limit * HEADROOM) / (limit * HEADROOM)) * 100}%`
 
   const state = over.length ? 'over' : unplaced.length ? 'close' : 'ok'
@@ -392,7 +412,14 @@ export function Planner({
       </header>
 
       <div ref={scroller} className="fx-planner__scroll">
-        <div className="fx-planner__body">
+        <div
+          className="fx-planner__body"
+          onPointerMove={(e) => {
+            const c = hoverAt(e.clientX)
+            setHover((h) => (h === c ? h : c))
+          }}
+          onPointerLeave={() => setHover(null)}
+        >
           {/* The load: one column per window, stacked from the tickets in it */}
           <div className="fx-planner__row fx-planner__row--chart">
             <div className="fx-planner__scale" aria-hidden="true">
@@ -401,7 +428,10 @@ export function Planner({
               </span>
               <span style={{ bottom: H(limit / 2) }}>{limit / 2}%</span>
             </div>
-            <div className="fx-planner__chart" onPointerLeave={() => setHover(null)}>
+            <div className="fx-planner__chart">
+              {bands.map((k) => (
+                <i key={k} className="fx-planner__band" style={{ left: pct(k * per), width: pct(per) }} aria-hidden="true" />
+              ))}
               <i className="fx-planner__limit" style={{ bottom: H(limit) }} aria-hidden="true" />
               {from > 0 && <i className="fx-planner__past" style={{ width: pct(from) }} aria-hidden="true" />}
               {Array.from({ length: cells }, (_, c) => {
@@ -413,7 +443,7 @@ export function Planner({
                     className="fx-planner__col"
                     style={{ left: pct(c), width: pct(1) }}
                     data-day-start={c % per === 0 ? '' : undefined}
-                    onPointerEnter={() => setHover(c)}
+                    data-hover={marked === c ? '' : undefined}
                   >
                     <div className="fx-planner__stack" style={{ height: H(used) }}>
                       {inCell.map(({ i, p }) => (
@@ -444,11 +474,12 @@ export function Planner({
                   aria-hidden="true"
                 />
               )}
-              {hover !== null && !drop && (
-                <span className="fx-planner__tip" data-side={hover > cells * 0.7 ? 'left' : undefined} style={{ left: pct(hover + 0.5) }} aria-hidden="true">
-                  {when(hover)} · {Math.round(load.used[hover])}%
+              {marked !== null && !drop && (
+                <span className="fx-planner__tip" data-side={marked > cells * 0.7 ? 'left' : undefined} style={{ left: pct(marked + 0.5) }} aria-hidden="true">
+                  {moving ? 'Starts ' : ''}
+                  {when(marked)} · {Math.round(load.used[marked])}%
                   {items
-                    .filter((i) => shown(i).some((p) => p.cell === hover))
+                    .filter((i) => shown(i).some((p) => p.cell === marked))
                     .map((i) => ` · ${i.label}`)
                     .join('')}
                 </span>
@@ -456,13 +487,28 @@ export function Planner({
             </div>
           </div>
 
-          {/* The days */}
+          {/* The days, and under each the windows it opens, by their start */}
           <div className="fx-planner__row fx-planner__row--axis" aria-hidden="true">
-            <span className="fx-planner__corner" />
+            <span className="fx-planner__corner">
+              <span className="fx-planner__axis-key">Windows start</span>
+            </span>
             <div className="fx-planner__axis">
               {days.map((d, k) => (
-                <span key={k} style={{ left: pct(k * per), width: pct(per) }} data-past={(k + 1) * per <= from ? '' : undefined}>
+                <span key={k} className="fx-planner__day" style={{ left: pct(k * per), width: pct(per) }} data-past={(k + 1) * per <= from ? '' : undefined}>
                   <b>{d.name}</b> {d.date}
+                </span>
+              ))}
+              {Array.from({ length: cells }, (_, c) => (
+                <span
+                  key={`t${c}`}
+                  className="fx-planner__tick"
+                  style={{ left: pct(c), width: pct(1) }}
+                  data-day-start={c % per === 0 ? '' : undefined}
+                  data-past={c < from ? '' : undefined}
+                  data-now={now !== null && c === from ? '' : undefined}
+                  data-hover={marked === c ? '' : undefined}
+                >
+                  {tick(c)}
                 </span>
               ))}
             </div>
@@ -473,10 +519,15 @@ export function Planner({
             <div className="fx-planner__row fx-planner__grid" aria-hidden="true">
               <span className="fx-planner__corner" />
               <div ref={track} className="fx-planner__grid-track">
-                {days.slice(1).map((_, k) => (
-                  <i key={k} className="fx-planner__vline" style={{ left: pct((k + 1) * per) }} />
+                {bands.map((k) => (
+                  <i key={`b${k}`} className="fx-planner__band" style={{ left: pct(k * per), width: pct(per) }} />
+                ))}
+                {/* A line where every window starts, firmer where a day does */}
+                {Array.from({ length: cells - 1 }, (_, k) => k + 1).map((c) => (
+                  <i key={c} className="fx-planner__vline" data-minor={c % per ? '' : undefined} style={{ left: pct(c) }} />
                 ))}
                 {from > 0 && from < cells && <i className="fx-planner__vline" data-now="" style={{ left: pct(from) }} />}
+                {marked !== null && <i className="fx-planner__hover-col" style={{ left: pct(marked), width: pct(1) }} />}
               </div>
             </div>
             {items.map((i) => {
@@ -852,7 +903,9 @@ const css = /* css */ `
 .fx-planner__past { position: absolute; top: 0; bottom: 0; left: 0; background: var(--fx-pl-subtle); opacity: 0.6; pointer-events: none; }
 .fx-planner__col { position: absolute; top: 0; bottom: 0; display: flex; align-items: flex-end; justify-content: center; padding: 0 1px; }
 .fx-planner__col[data-day-start]::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; border-left: 1px solid var(--fx-pl-line); opacity: 0.7; }
-.fx-planner__col:hover { background: color-mix(in srgb, var(--fx-pl-ink) 3%, transparent); }
+.fx-planner__col[data-hover] { background: color-mix(in srgb, var(--fx-pl-ink) 5%, transparent); }
+/* Every other day, shaded across the chart and the lanes. */
+.fx-planner__band { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--fx-pl-ink) 2.5%, transparent); pointer-events: none; }
 .fx-planner__stack { position: relative; width: 100%; max-width: 18px; display: flex; flex-direction: column-reverse; gap: 1px; border-radius: 3px 3px 0 0; overflow: hidden; transition: height 260ms var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1)); }
 .fx-planner__seg { display: block; min-height: 2px; flex-basis: 0; background: color-mix(in srgb, var(--fx-project, var(--fx-pl-hair)) 45%, var(--fx-pl-card)); transition: background-color 160ms ease; }
 .fx-planner__seg[data-on] { background: var(--fx-project, var(--fx-pl-muted)); }
@@ -863,18 +916,29 @@ const css = /* css */ `
 .fx-planner__tip { position: absolute; top: -26px; z-index: 3; margin-left: 8px; padding: 2px 6px; border-radius: var(--aui-radius-sm, 7px); background: var(--fx-pl-tip); color: var(--fx-pl-tip-text); font-size: 11px; line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none; }
 .fx-planner__tip[data-side='left'] { margin-left: -8px; transform: translateX(-100%); }
 
-.fx-planner__row--axis { height: 26px; }
+.fx-planner__row--axis { height: 42px; }
 .fx-planner__axis { position: relative; }
-.fx-planner__axis > span { position: absolute; top: 5px; padding-left: 4px; overflow: hidden; font-size: 11px; line-height: 16px; color: var(--fx-pl-faint); white-space: nowrap; text-overflow: clip; font-variant-numeric: tabular-nums; }
-.fx-planner__axis > span > b { font-weight: 500; color: var(--fx-pl-muted); }
-.fx-planner__axis > span[data-past] { opacity: 0.6; }
+.fx-planner__day { position: absolute; top: 4px; padding-left: 4px; overflow: hidden; font-size: 11px; line-height: 16px; color: var(--fx-pl-faint); white-space: nowrap; text-overflow: clip; font-variant-numeric: tabular-nums; }
+.fx-planner__day > b { font-weight: 500; color: var(--fx-pl-muted); }
+.fx-planner__day[data-past] { opacity: 0.6; }
+/* Each window's start under its day, on a small tick: what the owner looks for when placing work. */
+.fx-planner__tick { position: absolute; top: 22px; height: 18px; padding: 1px 0 0 4px; overflow: hidden; font-size: 10.5px; line-height: 16px; color: var(--fx-pl-faint); white-space: nowrap; text-overflow: clip; font-variant-numeric: tabular-nums; border-radius: 4px; transition: background-color 120ms ease, color 120ms ease; }
+.fx-planner__tick::before { content: ''; position: absolute; left: 0; top: 0; height: 6px; border-left: 1px solid var(--fx-pl-line); }
+.fx-planner__tick[data-day-start]::before { height: 100%; border-left-color: var(--fx-pl-hair); }
+.fx-planner__tick[data-past] { opacity: 0.55; }
+.fx-planner__tick[data-now] { color: var(--fx-pl-ink); font-weight: 600; }
+.fx-planner__tick[data-hover] { color: var(--fx-pl-ink); background: color-mix(in srgb, var(--fx-pl-ink) 7%, transparent); opacity: 1; }
+.fx-planner__axis-key { display: block; padding: 23px 10px 0 0; text-align: right; font-size: 10.5px; line-height: 16px; color: var(--fx-pl-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .fx-planner__lanes { position: relative; }
 .fx-planner__grid { position: absolute; inset: 0; pointer-events: none; }
 .fx-planner__grid > :first-child { background: transparent; }
 .fx-planner__grid-track { position: relative; }
 .fx-planner__vline { position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--fx-pl-line); opacity: 0.6; }
-.fx-planner__vline[data-now] { border-left-color: var(--fx-pl-muted); opacity: 0.5; }
+.fx-planner__vline[data-minor] { border-left-style: dashed; opacity: 0.4; }
+.fx-planner__vline[data-now] { border-left-style: solid; border-left-color: var(--fx-pl-muted); opacity: 0.5; }
+/* The window under the pointer (or where a dragged bar would start), down every lane. */
+.fx-planner__hover-col { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--fx-pl-ink) 4%, transparent); box-shadow: inset 1px 0 0 color-mix(in srgb, var(--fx-pl-ink) 14%, transparent), inset -1px 0 0 color-mix(in srgb, var(--fx-pl-ink) 14%, transparent); pointer-events: none; }
 .fx-planner__lane { position: relative; height: 44px; border-radius: 8px; }
 .fx-planner__lane:hover > :first-child, .fx-planner__lane[data-on] > :first-child { background: color-mix(in srgb, var(--fx-pl-ink) 3%, var(--fx-pl-card)); }
 .fx-planner__lane[data-on] { background: color-mix(in srgb, var(--fx-pl-ink) 3%, transparent); }
@@ -953,7 +1017,7 @@ const css = /* css */ `
 @container (max-width: 520px) { .fx-planner { --fx-pl-who: 150px; } }
 @media (max-width: 640px) { .fx-planner { --fx-pl-who: 128px; } .fx-planner__name > span, .fx-planner__at { display: none; } }
 @media (prefers-reduced-motion: reduce) {
-  .fx-planner__bar, .fx-planner__stack, .fx-planner__seg, .fx-planner__badge, .fx-planner__tools { transition: none; }
+  .fx-planner__bar, .fx-planner__stack, .fx-planner__seg, .fx-planner__badge, .fx-planner__tools, .fx-planner__tick { transition: none; }
   .fx-planner__details, .fx-planner__ghost { animation: none; }
   .fx-planner, .fx-planner__bar--ghost { transition: none; }
 }

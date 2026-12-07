@@ -250,6 +250,9 @@ export default function Roadmap() {
         </Text>
       )}
       <Split
+        // The planner reads best wide (a window per column, two weeks of them), so it starts with
+        // the larger share, and the owner can drag the line for more.
+        resize={{ id: 'roadmap', start: 40, label: 'Resize the tickets and the planner' }}
         start={
           <Tickets
             state={tickets}

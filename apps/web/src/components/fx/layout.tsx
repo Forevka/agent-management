@@ -1,4 +1,5 @@
-import type { ComponentPropsWithRef, ElementType, ReactNode } from 'react'
+import { useEffect, useRef, useState, type ComponentPropsWithRef, type ElementType, type ReactNode } from 'react'
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable'
 
 /*
  * Layout and type, written to the same contract as the components in `components/ui`: one file,
@@ -210,11 +211,23 @@ export function Page({
   )
 }
 
+/** Where two working areas can share a row (see `.fx-split`): the viewport, sidebar included. */
+const SPLIT_WIDE = '(min-width: 1440px)'
+
 /**
  * Two working areas side by side, `start` the narrower: on a wide screen they share the row and
  * each keeps its own width; below that they stack, `start` first.
+ *
+ * With `resize`, the line between them on a wide screen is affectUI's Resizable handle: the owner
+ * drags it (or uses the arrow keys on it) to give either side the room, and the split is kept per
+ * browser under `resize.id`; a double-click puts it back where the page opened with it.
+ * `resize.start` is where it starts the first time, as the percent `start` takes.
  */
-export function Split({ start, end }: { start: ReactNode; end: ReactNode }) {
+export function Split({ start, end, resize }: { start: ReactNode; end: ReactNode; resize?: { id: string; start: number; label?: string } }) {
+  const wide = useMedia(SPLIT_WIDE)
+  // Crossing the breakpoint mounts the two areas anew (what is open in them closes): rare, a
+  // window resized or zoomed, and simpler than one tree that is both a grid and a Resizable.
+  if (resize && wide) return <ResizableSplit start={start} end={end} resize={resize} />
   return (
     <>
       <style href="fx-layout" precedence="default">
@@ -226,6 +239,74 @@ export function Split({ start, end }: { start: ReactNode; end: ReactNode }) {
       </div>
     </>
   )
+}
+
+/** The smallest share either side of a resizable split may get, in percent. */
+const SPLIT_MIN = 28
+
+function ResizableSplit({ start, end, resize }: { start: ReactNode; end: ReactNode; resize: { id: string; start: number; label?: string } }) {
+  const key = `fx-split:${resize.id}`
+  // Read once: the panels take their sizes from this only when they first appear.
+  const [initial] = useState(() => {
+    try {
+      const saved = Number(JSON.parse(localStorage.getItem(key) ?? 'null')?.[0])
+      if (Number.isFinite(saved)) return Math.min(100 - SPLIT_MIN, Math.max(SPLIT_MIN, saved))
+    } catch {
+      // A value from some older layout, or no storage at all: the default is fine.
+    }
+    return resize.start
+  })
+  // Resizable reports the split on every move of a drag; it is written once the line rests.
+  const save = useRef(0)
+  useEffect(() => () => window.clearTimeout(save.current), [])
+  return (
+    <>
+      <style href="fx-layout" precedence="default">
+        {css}
+      </style>
+      <ResizablePanelGroup
+        className="fx-split-rsz"
+        direction="horizontal"
+        onLayout={(sizes) => {
+          window.clearTimeout(save.current)
+          save.current = window.setTimeout(() => {
+            try {
+              localStorage.setItem(key, JSON.stringify(sizes))
+            } catch {
+              // Private mode or a full store: the split is simply not remembered.
+            }
+          }, 250)
+        }}
+      >
+        {/* The gutter is inside each pane, not its padding: Resizable shares out the panes' whole
+            widths, and padding on them would make the line trail the pointer. */}
+        <ResizablePanel id={`${resize.id}-start`} className="fx-split-rsz__panel" defaultSize={initial} minSize={SPLIT_MIN} maxSize={100 - SPLIT_MIN}>
+          <div className="fx-split__pane fx-split-rsz__inner" data-side="start">
+            {start}
+          </div>
+        </ResizablePanel>
+        <ResizableHandle withHandle aria-label={resize.label ?? 'Resize the two areas'} />
+        <ResizablePanel id={`${resize.id}-end`} className="fx-split-rsz__panel" defaultSize={100 - initial} minSize={SPLIT_MIN}>
+          <div className="fx-split__pane fx-split-rsz__inner" data-side="end">
+            {end}
+          </div>
+        </ResizablePanel>
+      </ResizablePanelGroup>
+    </>
+  )
+}
+
+/** Whether a media query holds now, following it as the window changes. */
+function useMedia(query: string): boolean {
+  const [on, setOn] = useState(() => typeof window !== 'undefined' && window.matchMedia(query).matches)
+  useEffect(() => {
+    const m = window.matchMedia(query)
+    const sync = () => setOn(m.matches)
+    sync()
+    m.addEventListener('change', sync)
+    return () => m.removeEventListener('change', sync)
+  }, [query])
+  return on
 }
 
 export type PageHeaderProps = {
@@ -380,6 +461,33 @@ const css = /* css */ `
   .fx-split {
     grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
   }
+}
+/* Resizable: the group grows with its content in the page's own scroll (Resizable fills a box of
+   fixed height by default), and the panes keep the split's breathing room on either side of the
+   handle. Nothing in a pane is clipped: the planner's details and a list's menus overflow it. */
+.fx-split-rsz.ui-rsz {
+  height: auto;
+  overflow: visible;
+  align-items: flex-start;
+}
+.fx-split-rsz > .fx-split-rsz__panel {
+  overflow: visible;
+}
+.fx-split-rsz__inner {
+  box-sizing: border-box;
+  width: 100%;
+}
+.fx-split-rsz__inner[data-side='start'] {
+  padding-right: 12px;
+}
+.fx-split-rsz__inner[data-side='end'] {
+  padding-left: 12px;
+}
+.fx-split-rsz > .ui-rsz__handle {
+  align-self: stretch;
+}
+.fx-split-rsz > .ui-rsz__handle > .ui-rsz__grip {
+  top: 160px;
 }
 .fx-page[data-fill] {
   height: 100%;
