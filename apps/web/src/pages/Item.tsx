@@ -115,7 +115,7 @@ function Questions({ item, answers, set }: { item: ItemT; answers: Answers; set:
         }
         return (
           <Card key={qi}>
-            <CardHeader title={text} titleAs="h3" />
+            <CardHeader title={<RefText text={text} />} titleAs="h3" />
             <CardContent>
               {multi ? (
                 <Stack gap="2">
@@ -124,7 +124,7 @@ function Questions({ item, answers, set }: { item: ItemT; answers: Answers; set:
                       key={oi}
                       variant="card"
                       label={str(o.label)}
-                      description={str(o.description) || undefined}
+                      description={str(o.description) ? <RefText text={str(o.description)} /> : undefined}
                       checked={picked.includes(str(o.label))}
                       onChange={(e) => pick(str(o.label), e.currentTarget.checked)}
                     />
@@ -138,7 +138,8 @@ function Questions({ item, answers, set }: { item: ItemT; answers: Answers; set:
                   options={options.map((o) => ({
                     value: str(o.label),
                     label: str(o.label),
-                    description: str(o.description) || undefined,
+                    // The tickets and codes an option names open from here, as anywhere else.
+                    description: str(o.description) ? <RefText text={str(o.description)} /> : undefined,
                   }))}
                 />
               )}

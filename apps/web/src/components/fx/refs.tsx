@@ -12,11 +12,13 @@ import { VIEW_PARAM } from './attachment-viewer'
  *
  * F-1064 is a task, Q-87 something the fleet asked the owner, W-38 a check an agent set, A-12 an
  * attachment, H-3 a habit, P-5 a retrospective's proposal, T-40 a todo, R-7 a secretary's rule,
- * S-2 a sprint. To the owner each is only a code, so wherever one is written (`RefText` finds them
+ * S-2 a sprint; and a Jira ticket's key (BIOINS-5702, DAP-12) is one too, of the fleet's copy of
+ * every connected Jira. To the owner each is only a code, so wherever one is written (`RefText` finds them
  * in any text) it becomes a link: resting the pointer on it shows what it is and where it stands,
  * a click opens it — a task, and what belongs to one, beside the page; anything else on its own
- * page — and Ctrl+click opens it in a new tab, as any link does. A code that names nothing stays
- * text.
+ * page, a ticket in Jira in a tab of its own — and Ctrl+click opens it in a new tab, as any link
+ * does. A code that names nothing stays text: a word shaped like a key (UTF-8, SHA-256) is asked
+ * about and, naming no ticket, left as it is.
  *
  * The codes on a page are looked up together, in one request, and kept a minute; a card opened
  * after that is looked up again (a question gets answered, a check fires).
@@ -40,14 +42,14 @@ export type RefCard = {
 }
 
 /**
- * A code as agents and the orchestrator write it: one of the fleet's letters, a dash, a number.
- * Not inside a URL, a path or a longer name (`?id=A-12`, `/pages/Q-4`, `x-F-12`), where it is
- * part of something else; a ticket key (`BIOINS-5702`) never matches, its letter not being a
- * word's first. What may come before it is matched as group 1 rather than looked behind for:
- * a browser without lookbehind (Safari before 16.4) would fail on the pattern, and with it the
- * whole app, which imports this file.
+ * A code as agents and the orchestrator write it: one of the fleet's letters, a dash, a number;
+ * or a ticket's key, a project key (a capital, then one to nine capitals or digits), a dash and a
+ * number (`refs::parse_ticket`). Not inside a URL, a path or a longer name (`?id=A-12`,
+ * `/browse/BIOINS-4`, `x-F-12`), where it is part of something else. What may come before it is
+ * matched as group 1 rather than looked behind for: a browser without lookbehind (Safari before
+ * 16.4) would fail on the pattern, and with it the whole app, which imports this file.
  */
-const CODE = /(^|[^/=?&#.\w-])([FQWAHPTRS]-[1-9]\d{0,9})(?![\w/-])/g
+const CODE = /(^|[^/=?&#.\w-])([FQWAHPTRS]-[1-9]\d{0,9}|[A-Z][A-Z0-9]{1,9}-[1-9]\d{0,9})(?![\w/-])/g
 
 const KINDS: Record<string, string> = {
   task: 'Task',
@@ -60,6 +62,7 @@ const KINDS: Record<string, string> = {
   todo: 'Todo',
   rule: 'Secretary rule',
   sprint: 'Sprint',
+  ticket: 'Jira ticket',
 }
 
 /** How long a card is kept: a question gets answered, a check fires. */
@@ -180,13 +183,19 @@ function Preview({ card }: { card: RefCard }) {
       )}
       {card.task && card.kind !== 'task' && (
         <Text size="1" as="div">
-          Of <TaskLink id={card.task.id}>{card.task.key}</TaskLink>: {card.task.title}
+          {card.kind === 'ticket' ? 'Worked in' : 'Of'} <TaskLink id={card.task.id}>{card.task.key}</TaskLink>: {card.task.title}
         </Text>
       )}
       <Text size="1" as="div">
-        <Link to={card.href} className="fx-link">
-          {card.kind === 'item' && card.tone === 'warning' ? 'Answer it' : 'Open its page'}
-        </Link>
+        {card.kind === 'ticket' ? (
+          <a href={card.href} target="_blank" rel="noreferrer" className="fx-link">
+            Open in Jira
+          </a>
+        ) : (
+          <Link to={card.href} className="fx-link">
+            {card.kind === 'item' && card.tone === 'warning' ? 'Answer it' : 'Open its page'}
+          </Link>
+        )}
       </Text>
     </Stack>
   )
@@ -209,6 +218,21 @@ export function RefCode({ code }: { code: string }) {
     q.set(VIEW_PARAM, card.code)
     return { ...t, search: `?${q}` }
   })()
+  // A ticket's page is Jira's, outside this app: a tab of its own.
+  if (card.kind === 'ticket') {
+    return (
+      <>
+        <style href="fx-ref" precedence="default">
+          {css}
+        </style>
+        <HoverCard content={<Preview card={card} />} width={340} onOpenChange={(open) => open && refresh()}>
+          <a href={card.href} target="_blank" rel="noreferrer" className="fx-ref" data-tone={card.tone}>
+            {code}
+          </a>
+        </HoverCard>
+      </>
+    )
+  }
   return (
     <>
       <style href="fx-ref" precedence="default">

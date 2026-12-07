@@ -4,7 +4,10 @@ import { CaseModel, type CaseMilestone, type CaseStage, type CaseTask } from '@/
 import { ProjectCard, type ProjectOption } from '@/components/ui/project-card'
 import { Page, PageHeader, Row, Section, Stack, Text } from '@/components/fx/layout'
 import { Note } from '@/components/fx/note'
+import { RefCode, RefText } from '@/components/fx/refs'
 import * as api from '../api'
+import type { Item } from '../api'
+import { ItemCard, isOpen } from './TaskDetail'
 import { TaskLink } from '../peek'
 import { ErrorNote, Loaded, useApi } from '../ui'
 import { useState } from 'react'
@@ -47,6 +50,8 @@ type FeatureT = {
   milestones: { id: string; label: string; after: string[] }[]
   members: Member[]
   outside: { key: string; who: string; why: string; title: string | null; done: boolean }[]
+  /** Everything it put to the owner, newest first: what is open, and what was decided. */
+  items: Item[]
 }
 
 const STATE_TEXT: Record<string, string> = {
@@ -171,6 +176,28 @@ export default function Feature() {
                   {f.branching.why ? `: ${f.branching.why}` : ''}
                 </Text>
               )}
+              {/* What it asked the owner, as a task's page lists it: what waits, then a record
+                  of what was decided. */}
+              {f.items.filter(isOpen).length > 0 && (
+                <Section title="Waiting on you">
+                  <Stack gap="2">
+                    {f.items.filter(isOpen).map((i) => (
+                      <ItemCard key={i.id} item={i} />
+                    ))}
+                  </Stack>
+                </Section>
+              )}
+              {f.items.filter((i) => !isOpen(i)).length > 0 && (
+                <Section title="Decided">
+                  <Stack gap="2">
+                    {f.items
+                      .filter((i) => !isOpen(i))
+                      .map((i) => (
+                        <ItemCard key={i.id} item={i} answered />
+                      ))}
+                  </Stack>
+                </Section>
+              )}
               <Section title="Its tickets">
                 <Stack gap="2">
                   {f.members.map((m) => (
@@ -195,7 +222,7 @@ export default function Feature() {
                         </Text>
                         {m.why && (
                           <Text size="1" tone="muted" breakAll>
-                            {m.why}
+                            <RefText text={m.why} />
                           </Text>
                         )}
                       </Stack>
@@ -226,6 +253,8 @@ type FeatureCardT = {
   owner: string | null
   needs_you: number
   members: { key: string; state: string; by: string | null }[]
+  /** What it waits on the owner for now. */
+  open_items?: Item[]
 }
 
 /** What a feature's card says it is doing: one option each, picked by the server's state. */
@@ -267,6 +296,20 @@ export function FeatureCards({ project }: { project?: string }) {
             onStatusChange={noop}
             members={names.map((name) => ({ name }))}
             action={{ label: 'Open', onClick: () => navigate(`/features/${encodeURIComponent(f.task)}`) }}
+            // What waits on the owner opens from the card itself; its page has every decision.
+            hint={
+              f.open_items?.length ? (
+                <>
+                  Waiting on you:{' '}
+                  {f.open_items.map((i, n) => (
+                    <span key={i.id}>
+                      {n > 0 && ', '}
+                      <RefCode code={`Q-${i.id}`} />
+                    </span>
+                  ))}
+                </>
+              ) : undefined
+            }
             trigger="click"
           />
         )
