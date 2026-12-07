@@ -7,6 +7,19 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Jira tickets are codes too.** A ticket's key written anywhere the fleet's codes are links
+  (BIOINS-4052, DAP-12, in a question, its options, a session, the history) is now one: resting the
+  pointer on it shows the ticket's title, status, type and assignee from the fleet's copy of Jira,
+  and the fleet task working it; a click opens it in Jira in a tab of its own. A word shaped like a
+  key that names no ticket (UTF-8) stays text. A question's text and its options' descriptions on
+  its page now show codes as links too.
+- **A feature's questions are on its page and its card.** The feature page lists what its feature
+  owner waits on you for, and below it every decision it put to you, as a task's page does. A
+  feature's card on the board and the roadmap says which questions wait on you, each opening from
+  there.
+
+## v0.2.45 — 2026-12-07
+
 - **Feature owners, first part: a ticket whose work is split into tickets can be run as a
   feature.** "Run as a feature" on a ticket's sheet in the roadmap (or the orchestrator's
   proposal, `fleet agent feature start`, which you approve on a card) starts a feature owner: an

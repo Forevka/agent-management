@@ -48,6 +48,22 @@ pub fn parse(code: &str) -> Option<(char, i64)> {
     Some((c, n))
 }
 
+/// A Jira ticket's key as written (`BIOINS-5702`), upper case: a project key (a letter, then one
+/// to nine letters or digits), a dash and a number with no leading zero. Not one of the fleet's
+/// own codes, whose letter stands alone. Whether it names a ticket is the copy of Jira's to say.
+pub fn parse_ticket(code: &str) -> Option<String> {
+    let (project, n) = code.trim().split_once('-')?;
+    let first = project.chars().next()?;
+    let ok = first.is_ascii_alphabetic()
+        && (2..=10).contains(&project.len())
+        && project.chars().all(|c| c.is_ascii_alphanumeric())
+        && !n.is_empty()
+        && n.len() <= 10
+        && !n.starts_with('0')
+        && n.chars().all(|c| c.is_ascii_digit());
+    ok.then(|| format!("{}-{n}", project.to_ascii_uppercase()))
+}
+
 /// One card, as the page shows it.
 struct Card<'a> {
     code: String,
@@ -182,6 +198,49 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
         Vec::new()
     };
     task_ids.extend(proposals.iter().filter_map(|p| p.4.clone()));
+
+    // Jira tickets, from the fleet's copy of every connected Jira (`jira_sync`), with the task
+    // working each: the one named after it, else one the owner or the orchestrator linked it to.
+    let mut ticket_keys: Vec<String> = codes
+        .iter()
+        .take(MAX_CODES)
+        .filter(|c| parse(c).is_none())
+        .filter_map(|c| parse_ticket(c))
+        .collect();
+    ticket_keys.sort();
+    ticket_keys.dedup();
+    #[allow(clippy::type_complexity)]
+    let tickets: Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = if ticket_keys.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "select distinct on (i.jira_key) i.jira_key, i.site, i.summary, i.status,
+                    i.status_category, i.issue_type, i.assignee_name,
+                    coalesce(
+                        (select t.id from tasks t where t.id = i.project || '-' || i.jira_key),
+                        (select l.task_id from task_links l join tasks t on t.id = l.task_id
+                          where l.kind = 'jira' and l.ref = i.jira_key and t.project = i.project
+                            and l.added_by in ('orchestrator', 'owner')
+                            and t.kind is distinct from 'estimate'
+                          order by l.task_id desc limit 1))
+               from jira_issues i
+              where i.jira_key = any($1) and i.gone_at is null
+              order by i.jira_key, i.last_seen desc",
+        )
+        .bind(&ticket_keys)
+        .fetch_all(&o.db)
+        .await?
+    };
+    task_ids.extend(tickets.iter().filter_map(|t| t.7.clone()));
 
     // The tasks: by F-key, and by id for everything else's.
     let tasks: Vec<TaskRow> =
@@ -492,6 +551,33 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             });
         }
     }
+    for (key, site, summary, status, category, kind, assignee, task) in &tickets {
+        let tone = match category.as_deref() {
+            Some("done") => "success",
+            Some("indeterminate") => "info",
+            _ => "neutral",
+        };
+        let detail = [
+            kind.clone(),
+            Some(assignee.clone().unwrap_or_else(|| "Unassigned".into())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        put(Card {
+            code: key.clone(),
+            kind: "ticket",
+            title: summary.clone().unwrap_or_else(|| key.clone()),
+            state: status.clone().unwrap_or_else(|| "Unknown".into()),
+            at: None,
+            tone,
+            detail: Some(detail),
+            task: task.as_deref().and_then(task_by_id),
+            // Its page is Jira's: the web UI opens it in a tab of its own.
+            href: format!("https://{site}/browse/{key}"),
+        });
+    }
     Ok(out)
 }
 
@@ -517,6 +603,27 @@ mod tests {
             "",
         ] {
             assert_eq!(parse(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn a_ticket_key_is_a_project_key_and_a_number() {
+        assert_eq!(parse_ticket("BIOINS-5702").as_deref(), Some("BIOINS-5702"));
+        assert_eq!(parse_ticket(" dap-12 ").as_deref(), Some("DAP-12"));
+        assert_eq!(parse_ticket("A1B-3").as_deref(), Some("A1B-3"));
+        for not in [
+            "Q-87",
+            "1AB-2",
+            "AB-0",
+            "AB-012",
+            "AB-1a",
+            "AB-",
+            "-1",
+            "ABCDEFGHIJK-1",
+            "A_B-1",
+            "",
+        ] {
+            assert_eq!(parse_ticket(not), None, "{not}");
         }
     }
 }

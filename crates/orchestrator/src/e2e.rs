@@ -11784,6 +11784,30 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     assert_eq!(page["outside"][0]["key"], theirs);
     let cards = api_get(o, "/api/features?project=demo").await;
     assert_eq!(cards["features"][0]["task"], task_id.as_str(), "{cards}");
+    assert!(cards["features"][0]["open_items"].is_array(), "{cards}");
+    // Every decision it put to the owner is on its page: the plan they approved, at least.
+    assert!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == plan.id && i["kind"] == "plan"),
+        "{page}"
+    );
+    // A ticket's key, wherever it is written, is a code with a card: its title, where it stands,
+    // and the task working it. A word shaped like a key that names no ticket is no code.
+    let refs = api_get(o, &format!("/api/refs?codes={ROOT},UTF-8")).await;
+    let root = &refs["refs"][ROOT];
+    assert_eq!(root["kind"], "ticket", "{refs}");
+    assert_eq!(root["task"]["id"], task_id.as_str(), "{refs}");
+    assert!(
+        root["href"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/browse/{ROOT}")),
+        "{refs}"
+    );
+    assert!(refs["refs"].get("UTF-8").is_none(), "{refs}");
 
     // 4. The orchestrator sees the feature, may not run one, and proposes others to the owner,
     //    who alone may start them.

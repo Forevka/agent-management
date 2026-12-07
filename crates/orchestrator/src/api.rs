@@ -2434,15 +2434,44 @@ struct FeaturesQuery {
 async fn features_list(State(o): State<O>, h: HeaderMap, Query(q): Query<FeaturesQuery>) -> Api {
     guard!(o, h);
     let project = q.project.filter(|p| !p.trim().is_empty());
-    Ok(Json(
-        crate::features::list_json(&o, project.as_deref()).await?,
-    ))
+    let mut v = crate::features::list_json(&o, project.as_deref()).await?;
+    // What each waits on the owner for, so its card opens the question itself. One read for all.
+    let ids: Vec<String> = v["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["task"].as_str().map(str::to_owned))
+        .collect();
+    let open: Vec<HumanItemRow> = sqlx::query_as(
+        "select * from human_items where task_id = any($1) and state = 'open' order by id",
+    )
+    .bind(&ids)
+    .fetch_all(&o.db)
+    .await?;
+    for f in v["features"].as_array_mut().into_iter().flatten() {
+        let task = f["task"].as_str().unwrap_or_default().to_owned();
+        f["open_items"] = open
+            .iter()
+            .filter(|i| i.task_id.as_deref() == Some(task.as_str()))
+            .map(item_json)
+            .collect();
+    }
+    Ok(Json(v))
 }
 
 /// One feature's page: its plan, its tickets and where each stands.
 async fn feature_detail(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
     guard!(o, h);
-    Ok(Json(crate::features::detail_json(&o, &id).await?))
+    let mut v = crate::features::detail_json(&o, &id).await?;
+    // Every question and decision the feature put to the owner, newest first, as a task's page
+    // lists them: what is open, and a record of what was decided.
+    let items: Vec<HumanItemRow> =
+        sqlx::query_as("select * from human_items where task_id = $1 order by id desc")
+            .bind(v["task"].as_str().unwrap_or_default())
+            .fetch_all(&o.db)
+            .await?;
+    v["items"] = items.iter().map(item_json).collect();
+    Ok(Json(v))
 }
 
 /// The owner's decisions on the roadmap (see `roadmap`): which tickets go on the plan, where one
