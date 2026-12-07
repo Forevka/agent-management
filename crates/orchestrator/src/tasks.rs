@@ -155,7 +155,12 @@ async fn agent_for(
     // The fleet's own standing sessions are one of a kind, and a task that has already run is
     // bound to the agent that opened its session: in both cases the only answer is to wait. So is
     // a planner's estimate: one planner per project takes its tickets one at a time.
-    if resume.is_some() || crate::model::is_builtin_task(&task.id) || task.is_estimate() {
+    // A feature owner too: its agent is the one that holds what it learned of its feature.
+    if resume.is_some()
+        || crate::model::is_builtin_task(&task.id)
+        || task.is_estimate()
+        || task.is_feature()
+    {
         return Ok(None);
     }
     let siblings: Vec<AgentRow> = sqlx::query_as(
@@ -273,7 +278,11 @@ pub(crate) async fn is_free(o: &Orchestrator, agent: &str, except_task: &str) ->
 /// Whether this task's project may still be given another agent, so that a dispatch attempt is
 /// worth making even though every agent it has is busy.
 async fn can_grow(o: &Orchestrator, task: &TaskRow) -> bool {
-    if task.session_id.is_some() || crate::model::is_builtin_task(&task.id) || task.is_estimate() {
+    if task.session_id.is_some()
+        || crate::model::is_builtin_task(&task.id)
+        || task.is_estimate()
+        || task.is_feature()
+    {
         return false;
     }
     // Counted per role, exactly as `agent_for` does it: the cap is on how many of a kind work
@@ -315,6 +324,16 @@ pub async fn create_task_with(
     req: CreateTask,
     feeds: &[(String, String, String)],
 ) -> Result<TaskRow> {
+    create_task_of(o, req, feeds, None).await
+}
+
+/// [`create_task_with`], of a `kind` (`tasks.kind`): `None` for the fleet's ordinary work.
+pub(crate) async fn create_task_of(
+    o: &Arc<Orchestrator>,
+    req: CreateTask,
+    feeds: &[(String, String, String)],
+    kind: Option<&str>,
+) -> Result<TaskRow> {
     if let Some(m) = &req.model {
         crate::model::check_model_value("model", m)?;
     }
@@ -342,6 +361,14 @@ pub async fn create_task_with(
                 "{} is the project's planner: it only estimates tickets and takes no tasks",
                 agent.name
             );
+            // A feature owner runs its feature, and only that: another task given to it would take
+            // the one session it keeps its feature in.
+            ensure!(
+                agent.role != crate::model::FEATURE_ROLE
+                    || kind == Some(crate::model::FEATURE_KIND),
+                "{} owns a feature: give its work to it with `feature route`, not a task of its own",
+                agent.name
+            );
             agent
         }
         (None, Some(new)) => create_agent(o, &proj.slug, new).await?,
@@ -365,7 +392,7 @@ pub async fn create_task_with(
     // every task gets the handle the owner names it by (`F-41`) whichever path creates it.
     let mut tx = o.db.begin().await?;
     // No topic: a task lives on the web, and Telegram is only where it needs the owner.
-    sqlx::query("insert into tasks (id, project, title, brief, agent_id, status, model, effort) values ($1, $2, $3, $4, $5, 'queued', $6, $7)")
+    sqlx::query("insert into tasks (id, project, title, brief, agent_id, status, model, effort, kind) values ($1, $2, $3, $4, $5, 'queued', $6, $7, $8)")
         .bind(&id)
         .bind(&proj.slug)
         .bind(&req.title)
@@ -373,6 +400,7 @@ pub async fn create_task_with(
         .bind(&agent.id)
         .bind(&req.model)
         .bind(&req.effort)
+        .bind(kind)
         .execute(&mut *tx)
         .await?;
     for (source, conversation, _) in feeds {
@@ -891,6 +919,9 @@ async fn dispatch_locked(
 fn plan_first(task: &TaskRow, resume: Option<&str>) -> bool {
     !crate::model::is_builtin_task(&task.id)
         && !task.is_estimate()
+        // A feature owner's plan is approved once and stays so (see `features`): a fresh session
+        // after a lost one, or one woken when it was done, goes on under it, never asking again.
+        && (!task.is_feature() || !task.plan_approved)
         && (resume.is_none() || task.status == status::DONE || !task.plan_approved)
 }
 
@@ -911,7 +942,9 @@ async fn queue(
     // its last plan is taken back now (the right-hand side reads the status before this update).
     sqlx::query(
         "update tasks set status = 'queued', archived_at = null,
-                          plan_approved = plan_approved and status <> 'done', updated_at = now()
+                          plan_approved = plan_approved
+                                          and (status <> 'done' or kind is not distinct from 'feature'),
+                          updated_at = now()
          where id = $1",
     )
     .bind(&task.id)
@@ -1320,9 +1353,10 @@ pub(crate) async fn build_spawn(
     })
 }
 /// Whether a task's sessions need a node on this release: a planner's and triage's, whose seal
-/// an older node knows nothing of (it would give them the worker's skill and memory).
+/// an older node knows nothing of (it would give them the worker's skill and memory), and a
+/// feature owner's, whose commands an older node's CLI does not have.
 fn needs_current_node(task: &TaskRow) -> bool {
-    task.is_estimate() || task.id == crate::model::TRIAGE_TASK
+    task.is_estimate() || task.is_feature() || task.id == crate::model::TRIAGE_TASK
 }
 
 /// Whether a Claude command (after its program) has `flag`, alone or as `flag=value`.
@@ -2412,7 +2446,7 @@ pub fn slugify(s: &str) -> String {
 }
 
 /// Tracker keys keep their case (`ABC-123`) but lose anything unsafe for ids and topic names.
-fn slugify_ticket(s: &str) -> String {
+pub(crate) fn slugify_ticket(s: &str) -> String {
     s.trim()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')

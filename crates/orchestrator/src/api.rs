@@ -1473,7 +1473,8 @@ async fn item_answer(
             | "admin_change"
             | "sprint_plan"
             | crate::deliverables::DELIVERABLE
-            | crate::policy::PROPOSAL,
+            | crate::policy::PROPOSAL
+            | crate::features::FEATURE_PROPOSAL,
             "accept",
         ) => Some(Answer::Accept),
         (
@@ -1483,7 +1484,8 @@ async fn item_answer(
             | "admin_change"
             | "sprint_plan"
             | crate::deliverables::DELIVERABLE
-            | crate::policy::PROPOSAL,
+            | crate::policy::PROPOSAL
+            | crate::features::FEATURE_PROPOSAL,
             "dismiss",
         ) => Some(Answer::Dismiss),
         // Only the questions above were asked for.
@@ -2534,6 +2536,17 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
                 crate::estimates::record(&o, target, e, Source::Owner, "owner", None, None).await?;
             crate::roadmap::tick_soon(&o);
             Ok(Json(json!({"done": crate::estimates::said(&row)})))
+        }
+        // A ticket of the owner's run as a feature: a feature owner plans its tickets, and runs
+        // them once the owner approves its plan (see `features`).
+        "feature" => {
+            let project = need(&a.body, "project")?;
+            let key = need(&a.body, "key")?;
+            let task = crate::features::start(&o, &project, &key, "owner").await?;
+            Ok(Json(json!({
+                "done": format!("{} plans {key} now: its plan comes to you to approve", task.key()),
+                "task": task.id,
+            })))
         }
         // Jira first, so the roadmap reads what Jira says now; both in the background.
         "sync" => {

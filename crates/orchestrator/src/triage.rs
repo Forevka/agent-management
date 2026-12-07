@@ -131,13 +131,18 @@ pub async fn routes(o: &Orchestrator, agent_id: Option<&str>, kind: &str) -> boo
     if crate::model::is_builtin_agent(agent) || !ROUTED.contains(&kind) {
         return false;
     }
-    let ordinary: bool =
-        sqlx::query_scalar("select exists(select 1 from agents where id = $1 and role <> $2)")
-            .bind(agent)
-            .bind(crate::model::PLANNER_ROLE)
-            .fetch_one(&o.db)
-            .await
-            .unwrap_or(false);
+    let role: Option<String> = sqlx::query_scalar("select role from agents where id = $1")
+        .bind(agent)
+        .fetch_optional(&o.db)
+        .await
+        .unwrap_or(None);
+    let ordinary = match role.as_deref() {
+        None | Some(crate::model::PLANNER_ROLE) => false,
+        // A feature owner's own plan is the owner's (see `features`); its other requests are
+        // any agent's.
+        Some(crate::model::FEATURE_ROLE) => kind != "plan",
+        Some(_) => true,
+    };
     ordinary && enabled(o).await && runnable(o).await
 }
 

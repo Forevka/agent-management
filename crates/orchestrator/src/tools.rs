@@ -182,6 +182,16 @@ pub async fn handle(
             }
             ok(crate::planner::tool(o, &task, &agent, name, &args).await?)
         }
+        // A feature owner's own (see `features`), which checks it is one, of this feature.
+        name if crate::features::TOOLS.contains(&name) => {
+            ok(crate::features::tool(o, &task, &agent, name, &args).await?)
+        }
+        name if crate::features::BRAIN_TOOLS.contains(&name) => {
+            if !is_brain {
+                bail!("{name} is only available to the orchestrator");
+            }
+            ok(crate::features::brain_tool(o, name, &args).await?)
+        }
         "milestones_set" => {
             let items: Vec<String> = serde_json::from_value(args["items"].clone())
                 .context("items must be a list of strings")?;
@@ -518,6 +528,12 @@ pub async fn handle(
                 "posted on the task's page".into()
             })
         }
+        // A feature owner never finishes (see `features`): done, its approved plan would be taken
+        // back by the next queued delivery, and it would ask for it again.
+        "complete" | "workflow_finish" if task.is_feature() => bail!(
+            "a feature owner does not complete its task: when there is nothing to do, end your \
+             turn; work about your feature comes back to you"
+        ),
         "complete" => {
             // Already redacted, like every tool's arguments.
             let summary = args["summary"]
@@ -1878,10 +1894,32 @@ async fn permission(
     // `input` goes back to Claude as the call it makes, exactly as written; what the owner is
     // shown (`plan`, `display`) is a copy without the project's secret values.
     let display = tasks::redact_display(o, &task.project, &args["input"]).await?;
-    let payload = json!({"tool_name": tool, "input": args["input"], "plan": display["plan"], "display": display});
+    let mut payload = json!({"tool_name": tool, "input": args["input"], "plan": display["plan"], "display": display});
+    // A feature owner's plan is its stored one (`features`), which the owner approves with the
+    // words: none stored yet, and it is sent back to store it first.
+    let feature_plan =
+        kind == "plan" && task.is_feature() && agent.role == crate::model::FEATURE_ROLE;
+    if feature_plan {
+        match crate::features::plan_snapshot(o, task).await? {
+            Some(snap) => payload["feature_plan"] = snap,
+            None => {
+                return Ok(Some(ToolResult {
+                    call_id: call.call_id.clone(),
+                    ok: true,
+                    result: json!({
+                        "behavior": "deny",
+                        "message": "Store your plan first with `fleet agent feature plan --spec -` \
+                                    (it checks it), then present it again with ExitPlanMode.",
+                    })
+                    .to_string(),
+                }));
+            }
+        }
+    }
     // A plan the task's gate leaves to the orchestrator (`plan_gate`) is recorded like any
-    // other, but without a card asking the owner, and approved right after.
-    let auto = if kind == "plan" {
+    // other, but without a card asking the owner, and approved right after. Never a feature's:
+    // that one is the owner's (`human::owner_only`).
+    let auto = if kind == "plan" && !feature_plan {
         crate::plan_gate::auto_approves(o, task, display["plan"].as_str().unwrap_or_default()).await
     } else {
         None
@@ -1908,7 +1946,7 @@ async fn permission(
     // A plan of a job the owner always approves, with nothing in it that needs them, is approved
     // by the habit they taught instead of waiting for a tap (`habits`). Only a habit they
     // approved can do this, and only for a plan; everything else waits, as it always did.
-    if kind == "plan" {
+    if kind == "plan" && !feature_plan {
         match crate::habits::decide(o, &row, task).await {
             Ok(Some(what)) => tracing::info!("a habit {what}"),
             Ok(None) => {}

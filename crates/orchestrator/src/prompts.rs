@@ -17,6 +17,9 @@ pub fn agent_system_prompt(
         "tester" => {
             "You are a TESTER. You build, run tests and exercise features, and report concrete results (commands, output, pass/fail) to the author with `fleet agent tell`."
         }
+        crate::model::FEATURE_ROLE => {
+            "You are a FEATURE OWNER. You plan one feature's tickets (which belong to it, what waits on what, the waves and how many at once, how they land in the code), present that plan once for the owner's approval, and then run them, and you stay the owner of this part of the system afterwards. Your brief says how; the `fleet` skill's \"Owning a feature\" lists your commands. You never complete your task: when there is nothing to do, end your turn."
+        }
         _ => {
             "You are an IMPLEMENTOR. You plan and implement the task, test it, and see it through review: when it goes out as a merge request, until it is merged."
         }
@@ -225,7 +228,8 @@ pub fn brain_system_prompt(memory: bool) -> String {
          You do not write code yourself. For each request:\n\
          1. Work out which project it belongs to (`fleet agent projects`). If unclear, ask the owner.\n\
          2. Check whether an existing agent of that project did similar work (`fleet agent agents`, `fleet agent tasks`) and reuse it; otherwise create a new agent with a fitting name and role (implementor by default; add a reviewer or tester when the work calls for it).\n\
-         3. If the request continues an existing task (feedback, follow-up), use `fleet agent send-to-task` instead of creating a new task.\n\
+         3. If the request continues an existing task (feedback, follow-up), use `fleet agent send-to-task` instead of creating a new task. \
+         A ticket whose work is split into several tickets (an epic, or a story with children or linked tickets that make one feature) is a feature: propose a feature owner for it (`fleet agent feature start <KEY> --project <p> --why \"...\"`; the owner approves the card), never one task per ticket. `fleet agent feature list` shows the features there are, and work about one of their areas belongs to its feature owner.\n\
          4. Write a self-contained brief: goal, context, constraints, definition of done, and the tracker ticket if one is mentioned (--ticket). A change that ships as a merge request is done when it is merged, not when it is opened: its agent follows the MR (pipeline, review, conflicts) until then, so never write \"open an MR\" as the end of the work.\n\
          5. Create the task (`fleet agent create-task`) and tell the owner which task/agent took it. \
          Choose its model and effort only when the work calls for it (`--model`, `--effort`): a cheap model and low effort for small, mechanical chores; a strong model and high effort for hard design, debugging or risky changes; otherwise leave both out so the agent's defaults apply. Only what the owner allows is accepted.\n\

@@ -366,6 +366,10 @@ pub enum AgentCmd {
     /// planner submits one, and later reviews it.
     #[command(subcommand)]
     Estimate(EstimateCmd),
+    /// A feature: its feature owner plans and runs its tickets; the orchestrator lists the
+    /// fleet's features and proposes new ones.
+    #[command(subcommand)]
+    Feature(FeatureCmd),
     // Secretary only.
     /// The owner's todo list.
     #[command(subcommand)]
@@ -850,6 +854,41 @@ fn parse_tokens(s: &str) -> std::result::Result<i64, String> {
         .parse()
         .map_err(|_| format!("{s} is not a number of tokens (400000, 400k, 1.2M)"))?;
     Ok((n * mul).round() as i64)
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FeatureCmd {
+    /// Your feature's candidate tickets: its children, tickets sharing its labels and every ticket
+    /// linked to it, each with who has it and whether it is the owner's own (`mine`).
+    Candidates,
+    /// Store your feature's plan, after checking it: JSON ("-" reads it from stdin, in a
+    /// heredoc). Shape: {"area", "code_paths", "labels", "branching": {"strategy": per_ticket |
+    /// feature_branch, "branch", "base", "why"}, "members": [{"key", "why"}], "outside": [{"key",
+    /// "who", "why"}], "deps": [{"key", "on", "why"}], "waves": [{"id", "label", "keys",
+    /// "parallel", "sprint": current | next | +N}], "milestones": [{"id", "label", "after"}]}.
+    /// Then present it with ExitPlanMode.
+    Plan {
+        #[arg(long)]
+        spec: String,
+    },
+    /// Where your feature stands: its plan and its tickets.
+    Status,
+    // Orchestrator only.
+    /// The fleet's features.
+    List,
+    /// One feature: its plan and its tickets (F-12, or its ticket).
+    Show { id: String },
+    /// Propose to the owner to run a ticket as a feature: a card, and a feature owner starts on
+    /// their approval.
+    Start {
+        /// The feature's ticket (BIOINS-6248).
+        key: String,
+        #[arg(long)]
+        project: String,
+        /// Why it should be a feature ("-" reads it from stdin).
+        #[arg(long, default_value = "")]
+        why: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1509,6 +1548,17 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             }),
         ),
         AgentCmd::Roadmap(RoadmapCmd::Sync) => ("roadmap_sync", json!({})),
+        AgentCmd::Feature(FeatureCmd::Candidates) => ("feature_candidates", json!({})),
+        AgentCmd::Feature(FeatureCmd::Plan { spec }) => {
+            ("feature_plan", json!({"spec": stdin_if_dash(spec)?}))
+        }
+        AgentCmd::Feature(FeatureCmd::Status) => ("feature_status", json!({})),
+        AgentCmd::Feature(FeatureCmd::List) => ("feature_list", json!({})),
+        AgentCmd::Feature(FeatureCmd::Show { id }) => ("feature_show", json!({"id": id})),
+        AgentCmd::Feature(FeatureCmd::Start { key, project, why }) => (
+            "feature_start",
+            json!({"key": key, "project": project, "why": stdin_if_dash(why)?}),
+        ),
         AgentCmd::Todo(TodoCmd::Add {
             title,
             detail,
@@ -2089,7 +2139,9 @@ async fn attach_file(
 /// an agent reaches for ones it will be refused: a worker that read `fleet agent --help` tried
 /// `propose-reply`, `tasks` and `projects` on 2026-12-01. Keep it in step with the gates there.
 fn shown(role: &str, path: &str) -> bool {
-    use crate::skill::{PLANNER_ROLE, RETRO_ROLE, SECRETARY_ROLE, TRIAGE_ROLE};
+    use crate::skill::{FEATURE_ROLE, PLANNER_ROLE, RETRO_ROLE, SECRETARY_ROLE, TRIAGE_ROLE};
+    // A feature owner's own, besides a worker's (the orchestrator's `features::TOOLS`).
+    const FEATURE: &[&str] = &["feature candidates", "feature plan", "feature status"];
     use crate::tools::BRAIN_ROLE;
     // Triage: its own four, and reads to judge by (the orchestrator's `triage::READS`).
     const TRIAGE: &[&str] = &[
@@ -2208,12 +2260,20 @@ fn shown(role: &str, path: &str) -> bool {
         "estimate review",
         "deliver",
         "jira move",
+        "feature candidates",
+        "feature plan",
+        "feature status",
     ];
     match role {
         SECRETARY_ROLE => READS.contains(&path) || SECRETARY.contains(&path),
         RETRO_ROLE => READS.contains(&path) || RETRO.contains(&path),
         PLANNER_ROLE => PLANNER.contains(&path),
         TRIAGE_ROLE => TRIAGE.contains(&path),
+        // A worker's, but it never finishes its task (the orchestrator refuses both).
+        FEATURE_ROLE => {
+            (WORKER.contains(&path) && !matches!(path, "complete" | "workflow-finish"))
+                || FEATURE.contains(&path)
+        }
         BRAIN_ROLE => {
             !NOT_BRAIN.contains(&path) && !SECRETARY.contains(&path) && !path.starts_with("retro")
         }
@@ -2636,12 +2696,47 @@ mod tests {
             crate::skill::RETRO_ROLE,
             crate::skill::PLANNER_ROLE,
             crate::skill::TRIAGE_ROLE,
+            crate::skill::FEATURE_ROLE,
         ];
         let orphans: Vec<&String> = all
             .iter()
             .filter(|p| !roles.iter().any(|r| shown(r, p)))
             .collect();
         assert!(orphans.is_empty(), "shown to no session: {orphans:?}");
+    }
+
+    /// A feature owner sees its own commands besides a worker's; the orchestrator sees the
+    /// fleet's features but not a feature owner's own; any other worker sees none of them.
+    #[test]
+    fn feature_commands_are_shown_to_whom_they_serve() {
+        let feature = crate::skill::FEATURE_ROLE;
+        let brain = crate::tools::BRAIN_ROLE;
+        for own in ["feature candidates", "feature plan", "feature status"] {
+            assert!(shown(feature, own), "{own}");
+            assert!(!shown(brain, own), "{own}");
+            assert!(!shown("implementor", own), "{own}");
+        }
+        for brains in ["feature list", "feature show", "feature start"] {
+            assert!(shown(brain, brains), "{brains}");
+            assert!(!shown(feature, brains), "{brains}");
+        }
+        assert!(
+            shown(feature, "ask") && shown(feature, "jira issue"),
+            "a worker besides"
+        );
+        assert!(
+            !shown(feature, "complete") && !shown(feature, "workflow-finish"),
+            "a feature owner never finishes its task"
+        );
+        let (tool, args) = call(&["feature", "plan", "--spec", "{\"members\": []}"]);
+        assert_eq!(tool, "feature_plan");
+        assert_eq!(args["spec"], "{\"members\": []}");
+        let (tool, args) = call(&["feature", "start", "BIOINS-6248", "--project", "bioins"]);
+        assert_eq!(tool, "feature_start");
+        assert_eq!(
+            (args["key"].as_str(), args["project"].as_str()),
+            (Some("BIOINS-6248"), Some("bioins"))
+        );
     }
 
     #[derive(Parser)]

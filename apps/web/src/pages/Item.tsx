@@ -17,6 +17,84 @@ import { ErrorNote, Loaded, Pre, useApi } from '../ui'
 const str = (v: unknown): string =>
   typeof v === 'string' ? v : v === undefined || v === null ? '' : JSON.stringify(v, null, 2)
 
+/// A feature owner's stored plan (`features::Spec`), as the plan card carries it.
+type FeaturePlanSnap = {
+  root: string
+  version: number
+  spec: {
+    area?: string
+    branching: { strategy: string; branch?: string; base?: string; why?: string }
+    members: { key: string; why?: string }[]
+    outside?: { key: string; who?: string; why?: string }[]
+    deps?: { key: string; on: string; why?: string }[]
+    waves: { id: string; label?: string; keys: string[]; parallel: number; sprint?: string }[]
+  }
+}
+
+/// What approving a feature's plan decides: its tickets in waves, what each waits on and why,
+/// and how the work lands. Everything in it is the feature owner's text, shown as text.
+function FeaturePlan({ snap }: { snap: FeaturePlanSnap }) {
+  const s = snap.spec
+  const why = new Map(s.members.map((m) => [m.key, m.why ?? '']))
+  const waits = (key: string) => (s.deps ?? []).filter((d) => d.key === key)
+  const outside = new Map((s.outside ?? []).map((x) => [x.key, x]))
+  return (
+    <Section
+      title={`Feature ${snap.root}: what you approve`}
+      description={`${s.members.length} tickets in ${s.waves.length} waves · ${
+        s.branching.strategy === 'feature_branch'
+          ? `on the feature branch ${s.branching.branch ?? ''}${s.branching.base ? ` from ${s.branching.base}` : ''}`
+          : 'one merge request per ticket'
+      }`}
+    >
+      <Stack gap="3">
+        {s.area && (
+          <Text size="2" breakAll>
+            {s.area}
+          </Text>
+        )}
+        {s.waves.map((w, n) => (
+          <Card key={w.id}>
+            <CardHeader
+              title={`Wave ${n + 1}${w.label ? ` · ${w.label}` : ''}`}
+              titleAs="h3"
+              description={`${w.parallel} at a time${w.sprint ? ` · ${w.sprint} sprint` : ''}`}
+            />
+            <CardContent>
+              <Stack gap="2">
+                {w.keys.map((k) => (
+                  <Stack key={k} gap="1">
+                    <Text size="2" weight="medium" mono>
+                      {k}
+                    </Text>
+                    {why.get(k) && (
+                      <Text size="1" tone="muted" breakAll>
+                        {why.get(k)}
+                      </Text>
+                    )}
+                    {waits(k).map((d) => (
+                      <Text key={d.on} size="1" breakAll>
+                        waits on {d.on}
+                        {outside.has(d.on) ? ` (${outside.get(d.on)?.who || 'someone else'}'s)` : ''}
+                        {d.why ? `: ${d.why}` : ''}
+                      </Text>
+                    ))}
+                  </Stack>
+                ))}
+              </Stack>
+            </CardContent>
+          </Card>
+        ))}
+        {(s.outside ?? []).length > 0 && (
+          <Text size="1" tone="muted" breakAll>
+            Waits on others: {(s.outside ?? []).map((x) => `${x.key}${x.who ? ` (${x.who})` : ''}`).join(', ')}
+          </Text>
+        )}
+      </Stack>
+    </Section>
+  )
+}
+
 /// Answers to an `AskUserQuestion`, keyed the way the server wants them: the item's id, then the
 /// question's own text, then the labels picked. The server maps labels back itself, so nothing
 /// here needs to know the real options.
@@ -197,6 +275,7 @@ export default function Item() {
                   <Pre>{str(plan.payload?.plan ?? plan.summary)}</Pre>
                 </Section>
               )}
+              {plan?.payload?.feature_plan && <FeaturePlan snap={plan.payload.feature_plan as FeaturePlanSnap} />}
 
               {questions.length > 0 && (
                 <Section title="Questions">

@@ -368,7 +368,7 @@ impl Jira {
             .call(
                 reqwest::Method::GET,
                 &format!(
-                    "issue/{key}?fields=summary,description,status,assignee,reporter,issuetype,priority,labels,parent,duedate"
+                    "issue/{key}?fields=summary,description,status,assignee,reporter,issuetype,priority,labels,parent,duedate,issuelinks,subtasks"
                 ),
                 None,
             )
@@ -1008,7 +1008,49 @@ fn brief(v: &Value) -> Value {
     if let Some(labels) = f["labels"].as_array().filter(|l| !l.is_empty()) {
         out["labels"] = json!(labels);
     }
+    let links = links_of(v);
+    if !links.is_empty() {
+        out["links"] = json!(
+            links
+                .iter()
+                .map(|(how, key, summary)| json!({"how": how, "key": key, "summary": summary}))
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(subs) = f["subtasks"].as_array().filter(|s| !s.is_empty()) {
+        out["subtasks"] = json!(
+            subs.iter()
+                .map(|s| json!({"key": s["key"], "summary": s["fields"]["summary"], "status": s["fields"]["status"]["name"]}))
+                .collect::<Vec<_>>()
+        );
+    }
     out
+}
+
+/// An issue's links to other issues, each as how this one relates to the other ("blocks", "is
+/// blocked by", "relates to": the link type's own words for that direction), the other's key and
+/// its summary. What a feature owner reads a feature's shape from.
+pub fn links_of(v: &Value) -> Vec<(String, String, String)> {
+    v["fields"]["issuelinks"]
+        .as_array()
+        .map(|links| {
+            links
+                .iter()
+                .filter_map(|l| {
+                    let (how, other) = if l["outwardIssue"].is_object() {
+                        (&l["type"]["outward"], &l["outwardIssue"])
+                    } else {
+                        (&l["type"]["inward"], &l["inwardIssue"])
+                    };
+                    Some((
+                        how.as_str().unwrap_or("relates to").to_owned(),
+                        other["key"].as_str()?.to_owned(),
+                        clip(other["fields"]["summary"].as_str().unwrap_or_default(), 200),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A link a page may open: http or https, parsed, at most 2000 characters. Anything else

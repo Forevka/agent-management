@@ -234,6 +234,35 @@ for line in sys.stdin:
              "usage": {"input_tokens": 1000, "output_tokens": 2000, "cache_read_input_tokens": 0,
                        "cache_creation_input_tokens": 0}})
         continue
+    # A feature owner planning its feature (the features flow): it reads its candidates, is sent
+    # back when it presents a plan before storing one, has a plan refused that makes someone
+    # else's ticket a member, stores a good one, and presents it. Its brief comes as a task's, so
+    # this goes before those.
+    if "You are the feature owner of " in text:
+        key = text.split("You are the feature owner of ", 1)[1].split(" ", 1)[0]
+        n = int(key.rsplit("-", 1)[1])
+        mine1, mine2, theirs = ["BIOINS-%d" % (n + i) for i in (1, 2, 3)]
+        tool("feature_candidates", {})
+        r = tool("permission", {"tool_name": "ExitPlanMode", "input": {"plan": "# Plan\nNothing stored yet."}})
+        out({"type": "feature_plan_early", "decision": json.loads(r["result"])})
+        spec = {"area": "Patient claims: storing and serving them", "code_paths": ["api/claims/"],
+                "labels": ["patient-kb"], "branching": {"strategy": "per_ticket", "why": "small, separate changes"},
+                "members": [{"key": mine1, "why": "the schema"}, {"key": mine2, "why": "uses the schema"}],
+                "outside": [{"key": theirs, "who": "Olha", "why": "the events it reads"}],
+                "deps": [{"key": mine2, "on": mine1, "why": "stores into its tables"},
+                         {"key": mine2, "on": theirs, "why": "reads its events"}],
+                "waves": [{"id": "w1", "label": "Schema", "keys": [mine1], "parallel": 1, "sprint": "current"},
+                          {"id": "w2", "label": "Intake", "keys": [mine2], "parallel": 2, "sprint": "next"}],
+                "milestones": [{"id": "m1", "label": "Claims are stored", "after": [mine2]}]}
+        bad = json.loads(json.dumps(spec))
+        bad["members"].append({"key": theirs, "why": "Olha's, but taken anyway"})
+        tool("feature_plan", {"spec": json.dumps(bad)})
+        tool("feature_plan", {"spec": json.dumps(spec)})
+        r = tool("permission", {"tool_name": "ExitPlanMode", "input": {"plan": "# %s\nTwo waves: the schema, then intake, which also waits on Olha's events." % key}})
+        out({"type": "plan_decision", "decision": json.loads(r["result"])})
+        tool("feature_status", {})
+        out({"type": "result", "subtype": "success", "duration_ms": 30000, "total_cost_usd": 0.02})
+        continue
     # Token-by-token output, as the real CLI writes it with --include-partial-messages (2.1.268):
     # deltas, then the whole block as an assistant line, then the block's stop. Slow enough that a
     # page watching the session sees it being written.

@@ -59,7 +59,10 @@ pub fn key(spawn: &SpawnAgent) -> Option<String> {
         | crate::skill::RETRO_ROLE
         | crate::skill::PLANNER_ROLE
         | crate::skill::TRIAGE_ROLE => None,
-        BRAIN_ROLE => Some(format!(
+        // A feature owner keeps what it learns of its part of the system as its own (see the
+        // orchestrator's `features`): it starts from the project's notes, like any worker, and
+        // what it writes from then on is its own.
+        BRAIN_ROLE | crate::skill::FEATURE_ROLE => Some(format!(
             "agent-{}",
             crate::runner::sanitize(&spawn.agent_id)
         )),

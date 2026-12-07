@@ -454,7 +454,8 @@ fn own_banks_only(agent: &AgentRow) -> bool {
 /// fleet's standing sessions their usual bank (the brain's is `fleet`; the secretary's and the
 /// retrospective's are their own, since what they learn comes from third parties).
 pub fn note_bank(agent: &AgentRow, project: &str) -> Result<String> {
-    if crate::model::is_builtin_agent(&agent.id) {
+    // A feature owner's notes are what it knows of its part of the system: its own (`features`).
+    if crate::model::is_builtin_agent(&agent.id) || agent.role == crate::model::FEATURE_ROLE {
         resolve_bank(agent, project, None, false)
     } else {
         Ok(project_bank(project))

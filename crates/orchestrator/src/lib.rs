@@ -24,6 +24,7 @@ pub mod deliverables;
 pub mod disk;
 pub mod estimates;
 pub mod external;
+pub mod features;
 pub mod feeds;
 pub mod habits;
 pub mod history;

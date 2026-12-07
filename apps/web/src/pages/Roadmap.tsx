@@ -755,6 +755,11 @@ function TicketSheet({
           {r?.state === 'approved' && !r.task && (
             <BulkButton onClick={() => act(PATH, 'skip', { ids: [r.item] })}>Take off the roadmap</BulkButton>
           )}
+          {/* A ticket whose work is split into tickets: a feature owner plans them, and runs them
+              once its plan is approved (see `features`). */}
+          {!r?.task && i.status_category !== 'done' && (
+            <BulkButton onClick={() => act(PATH, 'feature', { project: i.project, key: i.key })}>Run as a feature</BulkButton>
+          )}
           <a href={i.url} target="_blank" rel="noopener noreferrer" className="fx-link">
             <Text size="1">Open in Jira</Text>
           </a>

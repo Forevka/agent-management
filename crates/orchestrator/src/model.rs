@@ -139,10 +139,21 @@ impl TaskRow {
     pub fn is_estimate(&self) -> bool {
         self.kind.as_deref() == Some(ESTIMATE_KIND)
     }
+
+    /// A feature owner's task (see `features`): work, but its own agent's alone, and never
+    /// finished by itself.
+    pub fn is_feature(&self) -> bool {
+        self.kind.as_deref() == Some(FEATURE_KIND)
+    }
 }
 
 /// `tasks.kind` of a planner's estimate session.
 pub const ESTIMATE_KIND: &str = "estimate";
+/// `tasks.kind` of a feature owner's task (see `features`).
+pub const FEATURE_KIND: &str = "feature";
+/// The role of a feature owner's agent: a full worker of its project, plus the commands that
+/// run its feature. One agent per feature, so what it learned stays with that part of the system.
+pub const FEATURE_ROLE: &str = "feature";
 /// The role of a project's planner agent. Not one of the fleet's own sessions: a planner is held
 /// for usage and disk like any worker, and takes a node slot.
 pub const PLANNER_ROLE: &str = "planner";

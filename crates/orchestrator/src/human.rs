@@ -66,6 +66,13 @@ pub(crate) fn owner_payload(row: &HumanItemRow) -> Value {
             match v.as_object_mut() {
                 Some(obj) => {
                     obj.insert("tool_name".into(), p["tool_name"].clone());
+                    // A feature owner's plan as it stored it (`features`): its project's secrets
+                    // were taken out on the way in, as from every tool call's arguments. Only the
+                    // orchestrator's: one an agent wrote into its own call is not shown as one.
+                    obj.remove("feature_plan");
+                    if p["feature_plan"].is_object() {
+                        obj.insert("feature_plan".into(), p["feature_plan"].clone());
+                    }
                     v
                 }
                 // Nothing to flatten (a call that is not an object). Still never `input`, which
@@ -271,6 +278,27 @@ async fn announce_with(
             ),
             vec![vec![
                 Button::callback("Create task", format!("x|{}|y", row.id)),
+                Button::callback("Dismiss", format!("x|{}|n", row.id)),
+            ]],
+        ),
+        crate::features::FEATURE_PROPOSAL => (
+            format!(
+                "🧭 <b>Q-{}</b> Run <b>{}</b> as a feature in <b>{}</b>: {}\nA feature owner plans its tickets and runs them once you approve its plan.{}",
+                row.id,
+                esc(p["key"].as_str().unwrap_or_default()),
+                esc(p["project"].as_str().unwrap_or_default()),
+                esc(p["title"].as_str().unwrap_or_default()),
+                p["why"]
+                    .as_str()
+                    .filter(|w| !w.is_empty())
+                    .map(|w| format!(
+                        "\n<blockquote expandable>{}</blockquote>",
+                        esc(&clip(w, 1500))
+                    ))
+                    .unwrap_or_default()
+            ),
+            vec![vec![
+                Button::callback("Start feature owner", format!("x|{}|y", row.id)),
                 Button::callback("Dismiss", format!("x|{}|n", row.id)),
             ]],
         ),
@@ -598,9 +626,18 @@ pub(crate) fn owner_only(row: &HumanItemRow, ans: &Answer) -> Option<&'static st
             Some("a change to the fleet's setup is the owner's")
         }
         (
-            "task_proposal" | "sprint_plan" | "retro_proposal" | "policy_proposal",
+            "task_proposal"
+            | "sprint_plan"
+            | "retro_proposal"
+            | "policy_proposal"
+            | crate::features::FEATURE_PROPOSAL,
             Answer::Accept,
         ) => Some("starting work or changing standing orders is the owner's"),
+        // A feature's plan decides what a feature owner starts and whose plans it approves from
+        // then on (see `features`): the owner's alone, whatever a gate or a habit would do.
+        ("plan", Answer::Approve) if row.payload.0["feature_plan"].is_object() => {
+            Some("a feature's plan is the owner's")
+        }
         (crate::deliverables::DELIVERABLE, _) => Some("a deliverable is handed to the owner"),
         ("permission", Answer::Allow) if permission_needs_owner(&row.payload.0) => {
             Some("it touches credentials or secrets")
@@ -648,6 +685,9 @@ fn check_actor(row: &HumanItemRow, ans: &Answer, by: &By) -> Result<()> {
                 row.id,
                 row.kind
             );
+            if let Some(why) = owner_only(row, ans) {
+                bail!("only the owner may answer Q-{} that way: {why}", row.id);
+            }
             Ok(())
         }
         By::Triage { reason } => {
@@ -835,6 +875,32 @@ async fn apply(
             Ok((text.clone(), json!({"text": text})))
         }
         ("plan", Answer::Approve) => {
+            // A feature owner's plan becomes its feature's (members, what waits on what), as
+            // approved, before the session hears it: what it may do next is read from there. Only
+            // the plan of its current session: a stale card's plan would make the feature active
+            // while the session that is planning now is never approved.
+            if p["feature_plan"].is_object() {
+                let current: bool = sqlx::query_scalar(
+                    "select exists(select 1 from tasks where id = $1
+                                     and (dispatched_at is null or dispatched_at <= $2))",
+                )
+                .bind(row.task_id.as_deref().unwrap_or_default())
+                .bind(row.created_at)
+                .fetch_one(&o.db)
+                .await?;
+                if !current {
+                    reply_permission(
+                        o,
+                        row,
+                        json!({"behavior": "deny", "message": "A newer session plans now; present your plan again."}),
+                    )?;
+                    return Ok((
+                        "not applied: the feature owner plans again in a newer session; approve its newer plan".into(),
+                        json!({"approved": false, "stale": true}),
+                    ));
+                }
+                crate::features::apply_plan(o, row).await?;
+            }
             if let Some(t) = &row.task_id {
                 // Approved: from now on a resumed run of this round continues in auto mode. Only
                 // a plan of the task's current run closes its round: a stale card of a lost run
@@ -1049,6 +1115,23 @@ async fn apply(
             Ok(("dismissed".into(), json!({"accepted": false})))
         }
         ("task_proposal" | "slack_reply", Answer::Dismiss) => {
+            Ok(("dismissed".into(), json!({"dismissed": true})))
+        }
+        // The orchestrator proposed running a ticket as a feature (see `features`).
+        (crate::features::FEATURE_PROPOSAL, Answer::Accept) => {
+            let task = crate::features::start(
+                o,
+                p["project"].as_str().unwrap_or_default(),
+                p["key"].as_str().unwrap_or_default(),
+                "owner",
+            )
+            .await?;
+            Ok((
+                format!("feature owner started: {}", task.key()),
+                json!({"task": task.id}),
+            ))
+        }
+        (crate::features::FEATURE_PROPOSAL, Answer::Dismiss) => {
             Ok(("dismissed".into(), json!({"dismissed": true})))
         }
         // The item was claimed before this runs, so an approved change runs at most once. From

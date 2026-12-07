@@ -7,6 +7,22 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Feature owners, first part: a ticket whose work is split into tickets can be run as a
+  feature.** "Run as a feature" on a ticket's sheet in the roadmap (or the orchestrator's
+  proposal, `fleet agent feature start`, which you approve on a card) starts a feature owner: an
+  agent of its own (role `feature`) that reads the feature's ticket, its children, the tickets
+  sharing its labels and everything linked to it (`fleet agent jira issue` now shows a ticket's
+  links and sub-tasks to every agent), and proposes one plan: which of your tickets belong to it,
+  what waits on what and why, the waves they run in and how many at once, which sprint each wave
+  is for, and how the work lands (one merge request each, or a feature branch). The plan is yours
+  alone to approve (never a plan gate, a habit or triage); its page shows the waves before you
+  tap. Approved, it becomes the feature's. **Starting the tickets, approving their plans and
+  reviewing their merge requests come in the next releases**: for now a feature owner plans.
+  Migration `0045_features` (new tables, nullable columns on `human_items` and `roadmap_items`).
+  Nodes need this release to run a feature owner; a node on an older one is not given it.
+
+## v0.2.44 — 2026-12-07
+
 - **Attachments open on the page.** A file's title, on a task's page or panel, or any `A-12` in
   text, opens it in a viewer over the page (`?attachment=A-12`, so it is a link): Markdown
   rendered (or its source), JSON indented, a CSV as a table, any other text as its source with
