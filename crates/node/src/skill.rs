@@ -584,7 +584,9 @@ tool is available to you. Every command prints its result; a failed one exits no
 error. `fleet agent help` lists your commands, `fleet agent help <command>` explains one.
 
 Run each `fleet agent` command on its own: no `$(...)`, no `VAR=... fleet agent`, nothing piped
-into it (those are refused). For long text pass `-` and give the text in a heredoc:
+into it (those are refused). A refused command is that one command, never your shell: it is
+refused when it is not a plain `fleet agent` command or its quotes do not pair up, so fix it and
+run it again. For long text pass `-` and give the text in a heredoc:
 
 ```
 fleet agent digest post --text - <<'EOF'
@@ -680,7 +682,9 @@ tool is available to you, and nothing you do changes the fleet: you read, and yo
 `fleet agent help` lists your commands, `fleet agent help <command>` explains one.
 
 Run each `fleet agent` command on its own: no `$(...)`, no `VAR=... fleet agent`, nothing piped
-into it (those are refused). For long text pass `-` and give the text in a heredoc:
+into it (those are refused). A refused command is that one command, never your shell: it is
+refused when it is not a plain `fleet agent` command or its quotes do not pair up, so fix it and
+run it again. For long text pass `-` and give the text in a heredoc:
 
 ```
 fleet agent retro propose --area harness --title "Short, concrete" --detail - <<'EOF'
@@ -767,7 +771,9 @@ else is refused without asking anyone. `fleet agent help` lists your commands, `
 <command>` explains one.
 
 Run each `fleet agent` command on its own: no `$(...)`, no `VAR=... fleet agent`, nothing piped
-into it (those are refused). For long text pass `-` and give the text in a heredoc:
+into it (those are refused). A refused command is that one command, never your shell: it is
+refused when it is not a plain `fleet agent` command or its quotes do not pair up, so fix it and
+run it again. For long text pass `-` and give the text in a heredoc:
 
 ```
 fleet agent estimate submit DAP-356 --complexity 3 --effort 2 --tokens 400k --minutes 90 --confidence medium --note - <<'EOF'
@@ -829,7 +835,9 @@ tool is available to you. `fleet agent help` lists your commands, `fleet agent h
 explains one.
 
 Run each `fleet agent` command on its own: no `$(...)`, no `VAR=... fleet agent`, nothing piped
-into it (those are refused). For long text pass `-` and give the text in a heredoc:
+into it (those are refused). A refused command is that one command, never your shell: it is
+refused when it is not a plain `fleet agent` command or its quotes do not pair up, so fix it and
+run it again. For long text pass `-` and give the text in a heredoc:
 
 ```
 fleet agent return Q-12 --feedback - <<'EOF'
