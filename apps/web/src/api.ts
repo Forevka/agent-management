@@ -584,6 +584,8 @@ export type RoadmapItem = {
   jira_sprint: { id: number; name: string | null; state: string | null } | null
   /** `owner`: planned by hand (the roadmap's ticket list or the Jira page). */
   origin: string | null
+  /** The feature whose plan put it on the roadmap (its feature owner's task). */
+  feature?: string | null
 }
 
 export type SprintRef = { id: number; name: string; starts_on: string; ends_on: string; span: string; current: boolean; next: boolean }

@@ -1,7 +1,9 @@
 {
   "roots": [
     "app-shell",
+    "case-model",
     "data-table",
+    "project-card",
     "resizable",
     "scheduled-runs",
     "stat-card"
@@ -17,6 +19,12 @@
         "@hugeicons/core-free-icons"
       ],
       "html": "renders a \"doc\" artifact of the work area as HTML it builds itself, escaping title, paragraphs and bullets; only doc.html goes in raw, and the fleet never passes doc.html"
+    },
+    "case-model": {
+      "tier": "pro",
+      "files": {
+        "case-model.tsx": "a5d3eebe3644962a289cf23969dfbe2d682233e98ddae967c69b495d4bf2b7ac"
+      }
     },
     "command-menu-clean": {
       "tier": "pro",
@@ -58,6 +66,12 @@
       "tier": "free",
       "files": {
         "popover-clean.tsx": "1115cc51917c9d69ec2da53af5ee5dd1e95e8482ddbe754d585e5775c717ad5d"
+      }
+    },
+    "project-card": {
+      "tier": "pro",
+      "files": {
+        "project-card.tsx": "cd3db4dcf7517f7c6d76923c29e97e5df6414e90c59eec9395d9f14c5fead257"
       }
     },
     "resizable": {

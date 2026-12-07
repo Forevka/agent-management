@@ -20,6 +20,7 @@ import { EstimateCard, EstimateStatus, estimating, progressLines } from '@/compo
 import { ExternalBadge } from '@/components/fx/external'
 import type { BoardTask } from '../api'
 import { Loaded, StatusBadge, When, useApi } from '../ui'
+import { FeatureCards } from './Feature'
 import { TaskLink, useTaskPeek } from '../peek'
 import { COST_NOTE, costLine, money } from '../usage'
 import { FINISHED } from './TaskDetail'
@@ -159,6 +160,8 @@ export default function BoardPage() {
           />
         }
       />
+      {/* The features the fleet runs, one card each (see pages/Feature.tsx). */}
+      <FeatureCards />
       <Loaded state={state}>
         {(d) => {
           const columns = COLUMNS.map((c) => ({ ...c, tasks: [] as BoardTask[] }))

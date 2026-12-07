@@ -15,6 +15,7 @@ import type { JiraIssue, JiraPage, Roadmap as RoadmapT, RoadmapItem, TicketEstim
 import { EstimateEditor, EstimateStatus, byWhom, estimateHint, estimating, minutesText, tokensText } from '@/components/fx/estimate'
 import { ActionButton, ErrorNote, Loaded, When, useApi } from '../ui'
 import { TaskLink } from '../peek'
+import { FeatureCards } from './Feature'
 
 /*
  * The roadmap: what the fleet works through, sprint by sprint (see `roadmap.rs`). Two working
@@ -162,7 +163,8 @@ export default function Roadmap() {
     const from = { x: e.clientX, y: e.clientY }
     const pointer = e.pointerId
     // Started or done in Jira: nothing to plan, so a press only ever opens it.
-    const plannable = !issue.roadmap?.task && issue.status_category !== 'done'
+    // A feature's ticket waiting for its blockers is the feature's to place, not the owner's.
+    const plannable = !issue.roadmap?.task && issue.roadmap?.state !== 'held' && issue.status_category !== 'done'
     let started = false
     let frame = 0
     const root = document.documentElement
@@ -243,6 +245,8 @@ export default function Roadmap() {
         }
         meta={board.data && <SyncLine d={board.data} />}
       />
+      {/* The features whose tickets the roadmap runs in their plans' order. */}
+      <FeatureCards />
       {error && <ErrorNote>{error}</ErrorNote>}
       {said && !error && (
         <Text size="1" tone="muted">
@@ -338,7 +342,7 @@ function Tickets({
   const picked = checked.map((id) => byId.get(id)).filter((i): i is JiraIssue => !!i)
   const waiting = picked.filter((i) => i.roadmap?.state === 'new' && !i.roadmap.task)
   const planned = picked.filter((i) => i.roadmap?.state === 'approved' && !i.roadmap.task)
-  const plannable = picked.filter((i) => !i.roadmap?.task && i.status_category !== 'done')
+  const plannable = picked.filter((i) => !i.roadmap?.task && i.roadmap?.state !== 'held' && i.status_category !== 'done')
   // The rows are kept while the data stays the same; their buttons ask through the latest `act`.
   const askRef = useRef((i: JiraIssue) => act(PATH, 'estimate_request', { project: i.project, key: i.key }))
   askRef.current = (i: JiraIssue) => act(PATH, 'estimate_request', { project: i.project, key: i.key })
@@ -717,7 +721,7 @@ function TicketSheet({
   const fleet = fleetOf(i)
   const current = board?.sprints.find((s) => s.id === board.current)
   const next = board?.sprints.find((s) => s.id === board.next)
-  const plannable = !r?.task && i.status_category !== 'done'
+  const plannable = !r?.task && r?.state !== 'held' && i.status_category !== 'done'
   const plan = (sprint: number) => act(PATH, 'plan', { tickets: [{ project: i.project, key: i.key }], sprint })
   const s = i.sprint
   const jiraSprint = s
@@ -1058,5 +1062,8 @@ function Description({ project, jiraKey, issueUrl }: { project: string; jiraKey:
 function statusOf(i: RoadmapItem): string {
   if (i.task) return `${i.task.status} · ${i.task.key}`
   if (i.start_error) return 'could not start'
+  // A feature's ticket waits for its blockers before its feature releases it (see `features`).
+  if (i.state === 'held') return 'waits for its blockers'
+  if (i.origin === 'feature') return 'released by its feature'
   return i.origin === 'owner' ? 'planned by you' : 'approved'
 }

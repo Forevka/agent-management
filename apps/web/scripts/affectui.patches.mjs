@@ -179,4 +179,47 @@ export const PATCHES = {
         '    if ((e.target as HTMLElement).closest?.("td button")) return;',
     ],
   ],
+  // Case Model draws a run of its own, on its own clock (a showcase). `states` shows a real case
+  // instead: the clock stands still, and what is done, under way or waiting is what it says, by
+  // the id of each task, milestone and case file item (an item it does not name is in the file).
+  'case-model.tsx': [
+    [
+      '  onPlan?: (taskId: string) => void;\n  className?: string;\n};',
+      '  onPlan?: (taskId: string) => void;\n  className?: string;\n' +
+        '  /** (fleet patch) A real case: each id\'s state, the clock held still */\n' +
+        '  states?: Record<string, "waiting" | "active" | "approval" | "done">;\n};',
+    ],
+    ['onApprove, onPlan, className }: CaseModelProps) {', 'onApprove, onPlan, className, states }: CaseModelProps) {'],
+    // Types only (a non-null assertion, no change at run time): the loop's condition already rules
+    // out null, which TypeScript does not carry into the update clause under this app's strict
+    // settings.
+    [
+      'p !== document.documentElement; p = p.parentElement)',
+      'p !== document.documentElement; p = p!.parentElement)',
+    ],
+    // A real case (`states`): the clock stands far past every light's run, so what is done counts
+    // as met and no wire or wave plays; the run's simulated timers are not shown. Behaviour
+    // changes only under the new prop: without it the component is exactly affectUI's.
+    ['  const [clock, setClock] = useState(0);', '  const [clock, setClock] = useState(states ? 1e9 : 0);'],
+    [
+      '<span className="ui-csm__count">{secs(at(task.id) - started)}</span>',
+      '<span className="ui-csm__count">{states ? "" : secs(at(task.id) - started)}</span>',
+    ],
+    [
+      '<span className="ui-csm__count">{secs(clock - started)}</span>',
+      '<span className="ui-csm__count">{states ? "" : secs(clock - started)}</span>',
+    ],
+    [
+      '<dd>{stateOf(card) === "done" ? secs(at(card.id) - startOf(card.id))',
+      '<dd>{states ? (stateOf(card) === "done" ? "Done" : clock >= startOf(card.id) ? "Under way" : "Not yet") : stateOf(card) === "done" ? secs(at(card.id) - startOf(card.id))',
+    ],
+    ['  const [playing, setPlaying] = useState(true);', '  const [playing, setPlaying] = useState(!states);'],
+    [
+      '  const at = (id: string) => plan.done.get(id) ?? Infinity;\n  const startOf = (id: string) => plan.start.get(id) ?? Infinity;',
+      '  const at = (id: string) =>\n' +
+        '    states ? (states[id] === "done" || (states[id] === undefined && itemById.has(id)) ? 0 : Infinity) : (plan.done.get(id) ?? Infinity);\n' +
+        '  const startOf = (id: string) =>\n' +
+        '    states ? (["active", "approval", "done"].includes(states[id] ?? "") ? 0 : Infinity) : (plan.start.get(id) ?? Infinity);',
+    ],
+  ],
 }

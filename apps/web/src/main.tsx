@@ -37,6 +37,7 @@ import Person from './pages/Person'
 import Kit from './pages/Kit'
 import KitItem from './pages/KitItem'
 import Item from './pages/Item'
+import Feature from './pages/Feature'
 
 // Before the first paint: the owner's choice of light or dark is on <html> already, so the page
 // never flashes the wrong one (see components/fx/theme.tsx).
@@ -81,6 +82,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/kit" element={<Kit />} />
           <Route path="/kit/:id" element={<KitItem />} />
           <Route path="/items/:id" element={<Item />} />
+          <Route path="/features/:id" element={<Feature />} />
         </Route>
       </Routes>
     </BrowserRouter>
