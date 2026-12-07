@@ -338,10 +338,11 @@ for line in sys.stdin:
         tool("attach_chunk", {"upload": up, "index": 0, "data": base64.b64encode(body).decode()})
         tool("attach_finish", {"upload": up})
         # Asked once, then asked again in better words: the fleet must leave one open question,
-        # not two cards saying the same thing. The note in between blocks nobody, so asking
-        # something else must not take it away.
+        # not two cards saying the same thing. The note in between blocks nobody, and the
+        # question about the trim is another question, so neither is taken away.
         tool("ask_human", {"question": "Should I push?", "options": ["Yes", "No"], "blocking": True})
         tool("ask_human", {"question": "FYI: the bikeshed had two coats already.", "blocking": False})
+        tool("ask_human", {"question": "Which colour for the trim?", "options": ["White", "Green"], "blocking": True})
         tool("ask_human", {"question": "Push the branch? It uses token " + jira_token(), "options": ["Yes", "No"], "blocking": True})
         # The real CLI ends a turn with its last words in `result`; a task's history shows them.
         out({"type": "result", "subtype": "success", "result": "First coat on; the push waits on your answer.",

@@ -1771,18 +1771,7 @@ pub(crate) async fn with_open_questions(o: &Orchestrator, task: &TaskRow, text: 
     {
         return text;
     }
-    // `fleet agent close-question` is in the node's binary: an agent on a node not yet updated
-    // would be told to run a command its CLI does not have.
-    let node_version: Option<String> = match &task.node_id {
-        Some(node) => sqlx::query_scalar("select app_version from nodes where id = $1")
-            .bind(node)
-            .fetch_optional(&o.db)
-            .await
-            .ok()
-            .flatten(),
-        None => None,
-    };
-    if !node_version.is_some_and(|v| fleet_proto::node_is_current(&v)) {
+    if !has_close_question(o, task).await {
         return text;
     }
     let open = match open_questions(o, &task.id).await {
@@ -1810,6 +1799,22 @@ pub(crate) async fn with_open_questions(o: &Orchestrator, task: &TaskRow, text: 
          close-question Q-{first} --note \"what settled it\"`. Only the human's own answer, \
          here or passed on by the orchestrator, settles it.)"
     )
+}
+
+/// Whether the task's agent may be told to run `fleet agent close-question`: the command is in
+/// the node's binary, and an agent on a node not yet updated would be told to run a command its
+/// CLI does not have.
+pub(crate) async fn has_close_question(o: &Orchestrator, task: &TaskRow) -> bool {
+    let node_version: Option<String> = match &task.node_id {
+        Some(node) => sqlx::query_scalar("select app_version from nodes where id = $1")
+            .bind(node)
+            .fetch_optional(&o.db)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    node_version.is_some_and(|v| fleet_proto::node_is_current(&v))
 }
 
 /// Where [deliver] put the text.

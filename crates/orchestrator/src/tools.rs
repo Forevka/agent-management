@@ -240,16 +240,23 @@ pub async fn handle(
         "ask_human" => {
             let question = args["question"].as_str().context("question required")?;
             let blocking = args["blocking"].as_bool().unwrap_or(true);
-            // An agent running this is not itself blocked in a question, so anything blocking of
-            // its own still open is either the same thing in older words or a call it has moved
-            // on from (an `AskUserQuestion` the session abandoned). One open question per task:
-            // the owner answers the live one instead of guessing which of two identical cards
-            // still counts. Fail-closed, unlike the cleanup in `complete`: queueing a second
-            // question for the owner is worse than this tool call failing and being retried.
-            let withdrawn = if blocking {
-                human::supersede(o, &task.id, "the agent asked again").await?
+            // The same question asked again, in older words, is withdrawn, and so is a call the
+            // session moved on from (an `AskUserQuestion` it abandoned): the owner answers the
+            // live one instead of guessing which of two identical cards still counts. A question
+            // about something else stays open (see `human::supersede`). Fail-closed, unlike the
+            // cleanup in `complete`: queueing the same question twice for the owner is worse
+            // than this tool call failing and being retried.
+            let earlier = if blocking {
+                human::supersede(
+                    o,
+                    &task.id,
+                    question,
+                    &args["options"],
+                    "the agent asked again",
+                )
+                .await?
             } else {
-                vec![]
+                human::Superseded::default()
             };
             let row = human::create(
                 o,
@@ -265,19 +272,43 @@ pub async fn handle(
                 },
             )
             .await?;
+            let list = |ids: &[i64]| {
+                ids.iter()
+                    .map(|id| format!("Q-{id}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             // Which earlier questions this one replaced, so the agent stops waiting for them.
-            let replaced = match withdrawn.as_slice() {
+            let replaced = match earlier.withdrawn.as_slice() {
                 [] => String::new(),
                 ids => format!(
                     " This replaces {}, which no longer waits for an answer.",
-                    ids.iter()
-                        .map(|id| format!("Q-{id}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    list(ids)
                 ),
             };
+            // And which it did not, so the agent neither asks one of them again nor leaves one
+            // on the owner's board that this question has made moot.
+            let others = match earlier.still_open.as_slice() {
+                [] => String::new(),
+                ids => {
+                    let close = if tasks::has_close_question(o, &task).await {
+                        format!(
+                            " If this question makes one of them moot, close it: `fleet agent \
+                             close-question {} --note \"why\"`.",
+                            list(&ids[..1])
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        " Still open, each waiting for its own answer: {}; do not ask them \
+                         again.{close}",
+                        list(ids)
+                    )
+                }
+            };
             ok(format!(
-                "Queued as Q-{}. The answer will arrive as a message starting with [Answer to Q-{}].{replaced}",
+                "Queued as Q-{}. The answer will arrive as a message starting with [Answer to Q-{}].{replaced}{others}",
                 row.id, row.id
             ))
         }

@@ -620,6 +620,21 @@ impl Actual {
     }
 }
 
+/// How long a task waited on the owner, in seconds (`$1` the task, `$2` its end or null): the time
+/// covered by at least one of its blocking items (an ask, a plan, a question or a permission), each
+/// from when it was asked to its answer (or the end); one cancelled (asked again, or its task
+/// ended) does not count. Time two items were open together counts once: an agent may have two
+/// questions open about different things (`human::supersede`).
+pub(crate) const OWNER_WAIT_SQL: &str = "
+    select coalesce(sum(extract(epoch from upper(w) - lower(w))), 0)::bigint
+    from unnest((
+        select range_agg(tstzrange(created_at,
+                   greatest(created_at, least(coalesce(answered_at, now()), coalesce($2, now())))))
+        from human_items
+        where task_id = $1 and blocking and kind in ('question', 'plan', 'permission', 'ask')
+          and state <> 'cancelled'
+    )) as w";
+
 /// What `task_id`'s work took, from its runs, its owner items and its finish (see [`Actual`]).
 pub async fn actuals(o: &Orchestrator, task_id: &str) -> Result<Actual> {
     // Where the work ends: a finished task at its finish (or, for one finished before that was
@@ -671,17 +686,11 @@ pub async fn actuals(o: &Orchestrator, task_id: &str) -> Result<Actual> {
     // Waits on the owner, in seconds, each to its answer (or the task's end). An answered one
     // inside a turn (a permission prompt holds the turn open) is also in the turn's time, which
     // `progress_of` takes off the working time; `fleet agent ask` ends the turn, so its is not.
-    let wait_all: i64 = sqlx::query_scalar(
-        "select coalesce(sum(greatest(extract(epoch from
-                     least(coalesce(answered_at, now()), coalesce($2, now())) - created_at), 0)), 0)::bigint
-         from human_items
-         where task_id = $1 and blocking and kind in ('question', 'plan', 'permission', 'ask')
-           and state <> 'cancelled'",
-    )
-    .bind(task_id)
-    .bind(end)
-    .fetch_one(&o.db)
-    .await?;
+    let wait_all: i64 = sqlx::query_scalar(OWNER_WAIT_SQL)
+        .bind(task_id)
+        .bind(end)
+        .fetch_one(&o.db)
+        .await?;
     // The window share: only runs that had their node to themselves say what they used (a run
     // that never reported anything shared nothing, so it does not count against the others). What
     // a run used of a window that reset while it ran is in `window_prior`.

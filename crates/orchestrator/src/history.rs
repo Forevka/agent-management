@@ -715,20 +715,12 @@ async fn build(o: &Orchestrator, task_id: &str, jira: bool) -> Result<Option<Val
             plans.push((i.created_at, approved_at));
         }
     }
-    // How long it waited on the owner, as its ticket's actuals count it (`estimates::actuals`):
-    // each blocking ask, plan, question or permission to its answer or the task's end; one
-    // cancelled (asked again, or its task ended) does not count.
-    let waited_on_you: i64 = sqlx::query_scalar(
-        "select coalesce(sum(greatest(extract(epoch from
-                     least(coalesce(answered_at, now()), coalesce($2, now())) - created_at), 0)), 0)::bigint
-         from human_items
-         where task_id = $1 and blocking and kind in ('question', 'plan', 'permission', 'ask')
-           and state <> 'cancelled'",
-    )
-    .bind(&task.id)
-    .bind(ended)
-    .fetch_one(&o.db)
-    .await?;
+    // How long it waited on the owner, as its ticket's actuals count it (`estimates::actuals`).
+    let waited_on_you: i64 = sqlx::query_scalar(crate::estimates::OWNER_WAIT_SQL)
+        .bind(&task.id)
+        .bind(ended)
+        .fetch_one(&o.db)
+        .await?;
 
     // Its checklist.
     let milestones: Vec<(String, bool, Option<String>, At)> = sqlx::query_as(

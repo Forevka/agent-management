@@ -16042,7 +16042,7 @@ async fn lifecycle() {
     );
     // Asked twice, one card: the earlier wording is cancelled when the agent asks again, so
     // "waiting on you" never shows the same question twice. The note in between blocks nobody,
-    // so it is left alone.
+    // and the question about the trim asks something else, so both are left alone.
     let asked: Vec<(i64, bool, String)> = sqlx::query_as(
         "select id, blocking, state from human_items where task_id = $1 and kind = 'ask' order by id",
     )
@@ -16050,14 +16050,19 @@ async fn lifecycle() {
     .fetch_all(&db)
     .await
     .unwrap();
-    assert_eq!(asked.len(), 3, "all three asks are on record: {asked:?}");
+    assert_eq!(asked.len(), 4, "all four asks are on record: {asked:?}");
     assert_eq!(asked[0].2, "cancelled", "the superseded question is closed");
     assert_eq!(
         (asked[1].1, asked[1].2.as_str()),
         (false, "open"),
         "a note nobody is blocked on survives the next question"
     );
-    assert_eq!(asked[2].0, ask.id);
+    assert_eq!(
+        (asked[2].1, asked[2].2.as_str()),
+        (true, "open"),
+        "another question survives the next one, which would otherwise be asked again"
+    );
+    assert_eq!(asked[3].0, ask.id);
     // The page can answer it without opening the task: the question, its options and whose task
     // it is all come with the item, not just its one-line summary.
     let ask_api = api_get(&o, &format!("/api/items/{}", ask.id)).await;

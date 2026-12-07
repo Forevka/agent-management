@@ -7,6 +7,33 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **An agent's question no longer reaches you twice.** A new question used to withdraw every
+  question its task still had open, so an unrelated one asked a minute later took the first away,
+  and the agent asked it again once you had answered the second (F-2096: "where should the eval
+  run?" came as Q-159 and again as Q-161). Now a new question withdraws only one that asks the same
+  thing (the same choices, or mostly the same words); another stays open, and the agent is told it
+  still waits for its own answer and how to close it if it no longer matters.
+- **A refused command no longer makes the secretary give up.** Twice it took one refused command
+  for "the shell is off" and answered every batch after with "I can't triage, Bash is denied":
+  from 2026-11-27 for five days (the daily digest's feed was too big to read, and the secretary
+  reached for `grep` and `python3`, which it may not run) and on 2026-12-07 for half an hour (a
+  `fleet agent triage` command whose quotes did not pair up). Its instructions, and those of the
+  retrospective, triage and the planner, now say a refusal is that one command, to be fixed and
+  run again. (Since v0.2.43 a secretary stuck this way is also started afresh within the hour.)
+- **Waiting on the owner counts once** in a task's history and its ticket's actuals: time when two
+  of its questions were open together is no longer added twice. A run gone silent is now noticed
+  while an `ask` about something else waits (only a prompt that holds the turn, a plan, question
+  or permission, means the task is waiting).
+- **The roadmap's planner shows when each usage window starts.** Under each day the windows' start
+  times (07 · 12 · 17), a line where every window begins (firmer where a day does), every other day
+  shaded, and the window under the pointer marked down the whole planner, chart and tickets alike,
+  and named above it (while a ticket is dragged, the window it would start in). On a wide screen
+  the line between the tickets and the planner can be dragged (or moved with the arrow keys) to
+  give the planner more room, and it is remembered per browser; the planner starts with the larger
+  share. It is affectUI's Resizable, now in `components/ui`.
+
+## v0.2.43 — 2026-12-03
+
 - **A stuck secretary is started afresh on its own.** When three batches handed to it bring no
   decision, todo or reply draft for half an hour, its session is replaced, it is given your notes
   again (they lived only in the old session; its rules are kept anyway), and the messages of the

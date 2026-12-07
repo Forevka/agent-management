@@ -1216,15 +1216,130 @@ pub async fn close_own_question(
     ))
 }
 
-/// One blocking question per task: the agent has asked again, so what it asked before is
-/// withdrawn. Returns the ids it withdrew.
+/// What a new blocking question of the agent's did to the ones its task already had open.
+#[derive(Debug, Default)]
+pub struct Superseded {
+    /// Withdrawn: the same question asked again, or an `AskUserQuestion` the session left.
+    pub withdrawn: Vec<i64>,
+    /// Still open: other questions, each waiting for its own answer.
+    pub still_open: Vec<i64>,
+}
+
+/// The agent asks something blocking: what it asked before that this one asks again is withdrawn,
+/// so the owner never sees one question on two cards. So is a blocking `question` (an
+/// `AskUserQuestion` call): an agent running a command is not inside that call any more, so the
+/// session has moved on from it.
+///
+/// An earlier `ask` about something else stays open. Withdrawing every earlier one made the agent
+/// ask the withdrawn one again once the new one was answered, and the owner got the same question
+/// twice (F-2096, 2026-12-07: "where should the eval run?", withdrawn by a question about a
+/// migration file, then asked again as Q-161).
 ///
 /// Deliberately not scoped to a run: the question being retired usually belongs to the run that
 /// walked away from it, which is the whole reason it is still open. Only blocking items are
 /// touched — a `--fyi` note is fire-and-forget by design and may wait for its answer as long as
 /// it likes.
-pub async fn supersede(o: &Arc<Orchestrator>, task_id: &str, why: &str) -> Result<Vec<i64>> {
-    cancel(o, task_id, &["ask", "question"], true, true, why).await
+pub async fn supersede(
+    o: &Arc<Orchestrator>,
+    task_id: &str,
+    question: &str,
+    options: &Value,
+    why: &str,
+) -> Result<Superseded> {
+    let open: Vec<HumanItemRow> = sqlx::query_as(
+        "select * from human_items where task_id = $1 and state = 'open' and blocking
+           and kind in ('ask', 'question') order by id",
+    )
+    .bind(task_id)
+    .fetch_all(&o.db)
+    .await?;
+    let (again, other): (Vec<&HumanItemRow>, Vec<&HumanItemRow>) = open.iter().partition(|r| {
+        r.kind == "question"
+            || same_question(
+                r.payload.0["question"].as_str().unwrap_or_default(),
+                &r.payload.0["options"],
+                question,
+                options,
+            )
+    });
+    let ids: Vec<i64> = again.iter().map(|r| r.id).collect();
+    let withdrawn = if ids.is_empty() {
+        vec![]
+    } else {
+        cancel(o, task_id, &[], true, true, Some(&ids), why).await?
+    };
+    Ok(Superseded {
+        withdrawn,
+        still_open: other.iter().map(|r| r.id).collect(),
+    })
+}
+
+/// Whether two of an agent's questions ask the same thing. A rewording keeps its choices or most
+/// of its words; two questions about different things share neither.
+///
+/// - The same choices (in any case and order) are the same question when they say something of
+///   their own (three or more, or one of several words); "Yes"/"No" says nothing of the question,
+///   so with those the questions must also share a word that means something.
+/// - Otherwise most of the same meaningful words (two thirds of all the words either has, and at
+///   least three). Ticket keys, numbers and the small words every question has do not count: an
+///   agent starts every question with its ticket's key, and "deploy to dev now?" is not "merge to
+///   dev now?".
+fn same_question(a: &str, a_options: &Value, b: &str, b_options: &Value) -> bool {
+    let options = |v: &Value| {
+        let mut o: Vec<String> = v
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        o.sort();
+        o
+    };
+    let (aw, bw) = (meaningful_words(a), meaningful_words(b));
+    let shared = aw.intersection(&bw).count();
+    let (ao, bo) = (options(a_options), options(b_options));
+    if !ao.is_empty() && ao == bo {
+        let telling = ao.len() >= 3 || ao.iter().any(|o| o.split_whitespace().count() >= 3);
+        return telling || shared >= 1;
+    }
+    let all = aw.union(&bw).count();
+    shared >= 3 && shared * 3 >= all * 2
+}
+
+/// The words of a question that say what it is about: three letters or more, lowercased, without
+/// ticket and fleet keys (`BIOINS-6249`, `F-41`, `Q-12`), bare numbers, or the small words any
+/// question has.
+fn meaningful_words(s: &str) -> std::collections::HashSet<String> {
+    const SMALL: &[&str] = &[
+        "the", "and", "for", "you", "your", "should", "would", "could", "can", "this", "that",
+        "these", "those", "with", "from", "into", "onto", "are", "was", "were", "will", "what",
+        "which", "when", "where", "who", "how", "why", "now", "then", "there", "here", "our",
+        "its", "has", "have", "had", "does", "did", "not", "but", "all", "any", "may", "might",
+        "shall", "let", "yes", "please", "want", "need", "like", "about", "before", "after",
+        "again", "also", "just", "still", "yet", "one", "both", "either",
+    ];
+    // A key is letters, a hyphen and digits; the hyphen is what tells it from two words, so keys
+    // go before the text is split at every other character.
+    let is_key = |t: &str| {
+        let t = t.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+        t.split_once('-').is_some_and(|(k, n)| {
+            !k.is_empty()
+                && k.chars().all(|c| c.is_ascii_alphanumeric())
+                && !n.is_empty()
+                && n.chars().all(|c| c.is_ascii_digit())
+        })
+    };
+    s.split_whitespace()
+        .filter(|t| !is_key(t))
+        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| w.chars().count() >= 3 && !w.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_lowercase)
+        .filter(|w| !SMALL.contains(&w.as_str()))
+        .collect()
 }
 
 /// Nothing waits on the owner for a task that is over: every open item of it is closed, blocking
@@ -1232,20 +1347,22 @@ pub async fn supersede(o: &Arc<Orchestrator>, task_id: &str, why: &str) -> Resul
 /// again after a reconnect is answered from the item's own state (`tools::permission`); denying
 /// here would instead let the agent take another turn on a task already reported as finished.
 pub async fn close_all(o: &Arc<Orchestrator>, task_id: &str, why: &str) -> Result<Vec<i64>> {
-    cancel(o, task_id, &[], false, false, why).await
+    cancel(o, task_id, &[], false, false, None, why).await
 }
 
 /// Cancels the task's open items and shows `why` as the outcome on every copy of them, Telegram
-/// included ("cancelled: …"). `kinds` narrows which; empty is every kind. With `release_calls`,
-/// an item that blocked a tool call gets a denial, so an agent still waiting on an answer that
-/// will never come is let go instead of hanging. If this leaves the task with no blocking item,
-/// it goes back to running, exactly as answering the last one would.
+/// included ("cancelled: …"). `kinds` narrows which; empty is every kind. `ids`, when given,
+/// narrows it to those items. With `release_calls`, an item that blocked a tool call gets a
+/// denial, so an agent still waiting on an answer that will never come is let go instead of
+/// hanging. If this leaves the task with no blocking item, it goes back to running, exactly as
+/// answering the last one would.
 async fn cancel(
     o: &Arc<Orchestrator>,
     task_id: &str,
     kinds: &[&str],
     only_blocking: bool,
     release_calls: bool,
+    ids: Option<&[i64]>,
     why: &str,
 ) -> Result<Vec<i64>> {
     let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
@@ -1255,12 +1372,14 @@ async fn cancel(
          where task_id = $1 and state = 'open'
            and (cardinality($2::text[]) = 0 or kind = any($2::text[]))
            and (not $3::bool or blocking)
+           and ($5::bigint[] is null or id = any($5::bigint[]))
          returning *",
     )
     .bind(task_id)
     .bind(&kinds)
     .bind(only_blocking)
     .bind(why)
+    .bind(ids)
     .fetch_all(&o.db)
     .await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
@@ -1479,6 +1598,74 @@ pub fn is_waiting(task: &TaskRow) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_question_is_a_rewording_not_another_question() {
+        let none = Value::Null;
+        // F-2096: the eval question, asked again with the same choices after another question.
+        let eval = json!([
+            "I run it on my machine; send me the steps",
+            "Use the dev deploy (BIOINS-4951); you may migrate and build vectors there",
+            "Another environment (I'll say which)"
+        ]);
+        assert!(same_question(
+            "BIOINS-6249 eval: where should the harness run?",
+            &eval,
+            "BIOINS-6249 eval, again: where do I run compare.py?",
+            &eval,
+        ));
+        // The question about the migration file, asked in between, is another question.
+        assert!(!same_question(
+            "BIOINS-6249 eval: the sid-sandbox harness (compare.py) runs TrustCore's retrieve in Docker. Where should it run?",
+            &eval,
+            "BIOINS-6249: my tool permissions blocked writing the migration file V87. Write it?",
+            &json!(["Yes, write the V87 migration as planned", "No, wait"]),
+        ));
+        // The same choices in another order and case are the same choices.
+        assert!(same_question(
+            "Should I push?",
+            &json!(["Yes", "No"]),
+            "Push the branch?",
+            &json!(["no", " yes"]),
+        ));
+        // Without choices, mostly the same words.
+        assert!(same_question(
+            "Which database should the migration run against?",
+            &none,
+            "Which database should I run the migration against?",
+            &none,
+        ));
+        assert!(!same_question(
+            "Which database should the migration run against?",
+            &none,
+            "Can I open the merge request now?",
+            &none,
+        ));
+        // Too short to tell by words.
+        assert!(!same_question("Ok?", &none, "Ok?", &none));
+        // Two different Yes/No questions: the choices say nothing of what is asked.
+        let yes_no = json!(["Yes", "No"]);
+        assert!(!same_question(
+            "Run the V87 migration on dev?",
+            &yes_no,
+            "Open the MR now?",
+            &yes_no,
+        ));
+        // The ticket's key and the small words make no two questions alike.
+        assert!(!same_question(
+            "BIOINS-6249: deploy to dev now?",
+            &none,
+            "BIOINS-6249: merge to dev now?",
+            &none,
+        ));
+        assert_eq!(
+            meaningful_words("BIOINS-6249 (F-41): should the 2 harness run 46.7k vectors?"),
+            ["harness", "run", "vectors"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+    }
 
     fn item(kind: &str, payload: Value, route: Option<&str>) -> HumanItemRow {
         HumanItemRow {

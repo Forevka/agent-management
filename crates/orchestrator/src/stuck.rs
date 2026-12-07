@@ -261,6 +261,9 @@ pub async fn check(o: &Arc<Orchestrator>) -> Result<()> {
     // Per running task on a connected node: its run, and when it last did anything — its last
     // line, its dispatch (a run that never wrote a line), or the node's connection, whichever is
     // latest. Few tasks run at once, and each lookup walks the `(task_id, id)` index backwards.
+    // A task whose turn is held by a prompt waiting on the owner (a plan, question or permission:
+    // the items with a tool call) is waiting, not silent. An open `ask` holds no turn, and an
+    // agent may work on while one about something else waits, so that is no reason to look away.
     let rows: Vec<(String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
         "select t.id, t.run_id,
                 greatest(coalesce(t.dispatched_at, t.updated_at),
@@ -271,7 +274,8 @@ pub async fn check(o: &Arc<Orchestrator>) -> Result<()> {
          from tasks t join nodes n on n.id = t.node_id
          where t.running and n.online and t.status <> 'stopped' and t.id <> all($1)
            and not exists (select 1 from human_items h
-                           where h.task_id = t.id and h.state = 'open' and h.blocking)",
+                           where h.task_id = t.id and h.state = 'open' and h.blocking
+                             and h.call_id is not null)",
     )
     .bind(crate::model::BUILTIN_TASKS)
     .fetch_all(&o.db)
