@@ -227,10 +227,11 @@ async fn security_headers(mut resp: Response) -> Response {
         .or_insert(header::HeaderValue::from_static(
             // Everything is served from here, so every source is 'self' and nothing may be
             // fetched from elsewhere. `style-src` needs 'unsafe-inline' because the UI's
-            // components set style attributes; scripts do not, so they stay strict.
+            // components set style attributes; scripts do not, so they stay strict. A frame may
+            // only be this site's: the attachment viewer shows a PDF from its own `?view` URL.
             "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
              img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; \
-             frame-ancestors 'none'; base-uri 'none'",
+             frame-src 'self'; frame-ancestors 'none'; base-uri 'none'",
         ));
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,

@@ -142,6 +142,23 @@ export const FileIcon = (p: IconProps) => (
   </Icon>
 )
 
+/** Save a file to this machine. */
+export const DownloadIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M12 4v11" />
+    <path d="m7.5 10.8 4.5 4.5 4.5-4.5" />
+    <path d="M4.5 19.5h15" />
+  </Icon>
+)
+
+/** Look at something here, without saving it. */
+export const EyeIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M2.8 12s3.4-6.5 9.2-6.5 9.2 6.5 9.2 6.5-3.4 6.5-9.2 6.5S2.8 12 2.8 12Z" />
+    <circle cx="12" cy="12" r="2.8" />
+  </Icon>
+)
+
 /** What something cost: a coin. */
 export const CoinIcon = (p: IconProps) => (
   <Icon {...p}>

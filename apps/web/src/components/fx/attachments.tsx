@@ -2,25 +2,23 @@
  * A task's attachments: what it produced, as links and files.
  *
  * Ours (`fx-`), to the same contract as the rest: one file, styles beside it, colour from tokens.
- * The list is plain anchors — a link opens where it points, a file downloads from the
- * orchestrator (which serves it as a download whatever it is, so nothing an agent made can run
+ * In the list a link opens where it points, and a file's title opens it in the viewer over the
+ * page (`fx/attachment-viewer`, `?attachment=A-12`), with a download button beside it (the
+ * orchestrator serves a file as a download whatever it is, so nothing an agent made can run
  * here). The form adds a link, or uploads a file in 1 MiB pieces through the same
  * begin/chunk/finish the agents use, so the limits and the secret check are the server's alone.
  */
 
 import { useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { TextField } from '@/components/ui/text-field'
 import type { Attachment } from '../../api'
 import * as api from '../../api'
-import { ExternalIcon, FileIcon, PaperclipIcon } from './icons'
+import { size, useViewLink } from './attachment-viewer'
+import { DownloadIcon, ExternalIcon, FileIcon, PaperclipIcon } from './icons'
 
-export function size(n: number | null | undefined): string {
-  const b = n ?? 0
-  if (b < 1024) return `${b} B`
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`
-  return `${(b / 1024 / 1024).toFixed(1)} MB`
-}
+export { size }
 
 function host(url: string): string {
   try {
@@ -37,30 +35,44 @@ export function AttachmentList({
   items: Attachment[]
   onRemove?: (a: Attachment) => void
 }) {
+  const view = useViewLink()
   return (
     <ul className="fx-attach">
       <style href="fx-attach" precedence="default">
         {css}
       </style>
       {items.map((a) => {
-        const href = a.kind === 'file' ? (a.download ?? '#') : (a.url ?? '#')
         return (
           <li key={a.id} className="fx-attach__item">
             <span className="fx-attach__icon" aria-hidden="true">
               {a.kind === 'file' ? <FileIcon /> : <ExternalIcon />}
             </span>
             <span className="fx-attach__body">
-              <a
-                className="fx-attach__title"
-                href={href}
-                {...(a.kind === 'url' ? { target: '_blank', rel: 'noreferrer noopener' } : { download: a.file_name ?? '' })}
-              >
-                {a.title}
-              </a>
+              {a.kind === 'file' ? (
+                // A file opens in the viewer, over this page; the button beside it downloads.
+                <Link className="fx-attach__title" to={view(a.ref)} title="View it here">
+                  {a.title}
+                </Link>
+              ) : (
+                <a className="fx-attach__title" href={a.url ?? '#'} target="_blank" rel="noreferrer noopener">
+                  {a.title}
+                </a>
+              )}
               <span className="fx-attach__meta">
                 {a.ref} · {a.kind === 'file' ? `${a.file_name} · ${size(a.size)}` : host(a.url ?? '')} · by {a.added_by}
               </span>
             </span>
+            {a.kind === 'file' && a.download && (
+              <a
+                className="fx-attach__download"
+                href={a.download}
+                download={a.file_name ?? ''}
+                aria-label={`Download ${a.title}`}
+                title="Download"
+              >
+                <DownloadIcon />
+              </a>
+            )}
             {onRemove && (
               <Button size="sm" variant="ghost" onClick={() => onRemove(a)} aria-label={`Remove ${a.title}`}>
                 Remove
@@ -237,6 +249,25 @@ const css = /* css */ `
 }
 .fx-attach__title:hover {
   text-decoration: underline;
+}
+.fx-attach__download {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  color: var(--fx-attach-muted);
+  font-size: 16px;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.fx-attach__download:hover {
+  color: var(--fx-attach-ink);
+  background: var(--aui-subtle, #f4f4f5);
+}
+.fx-attach__download:focus-visible {
+  outline: 2px solid var(--aui-focus, rgba(0, 96, 226, 0.7));
+  outline-offset: 1px;
 }
 .fx-attach__meta {
   color: var(--fx-attach-muted);

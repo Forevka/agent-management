@@ -5,6 +5,7 @@ import { HoverCard } from '@/components/ui/hover-card'
 import { Row, Stack, Text } from '@/components/fx/layout'
 import { TaskLink, useTaskPeek } from '../../peek'
 import * as api from '../../api'
+import { VIEW_PARAM } from './attachment-viewer'
 
 /*
  * Refs – the fleet's short codes, explained where they are written (`refs.rs`).
@@ -197,6 +198,17 @@ export function RefCode({ code }: { code: string }) {
   const peek = useTaskPeek()
   if (!card) return <>{code}</>
   const beside = besideOf(card)
+  // A file opens in the viewer, with its task beside the page as any code of a task does.
+  const file = card.kind === 'attachment' && card.href.includes('attachment=')
+  const to = (() => {
+    if (!beside) return card.href
+    const t = peek.to(beside)
+    // `peek.to` gives a path object; a string `To` (its type allows one) is used as it is.
+    if (!file || typeof t === 'string') return t
+    const q = new URLSearchParams(t.search)
+    q.set(VIEW_PARAM, card.code)
+    return { ...t, search: `?${q}` }
+  })()
   return (
     <>
       <style href="fx-ref" precedence="default">
@@ -204,8 +216,8 @@ export function RefCode({ code }: { code: string }) {
       </style>
       <HoverCard content={<Preview card={card} />} width={340} onOpenChange={(open) => open && refresh()}>
         <Link
-          to={beside ? peek.to(beside) : card.href}
-          onClick={beside ? peek.onClick(beside) : undefined}
+          to={to}
+          onClick={beside && !file ? peek.onClick(beside) : undefined}
           className="fx-ref"
           data-tone={card.tone}
         >

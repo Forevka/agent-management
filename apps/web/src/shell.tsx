@@ -36,6 +36,7 @@ import { useTheme, type Mode } from '@/components/fx/theme'
 import { act, type Overview } from './api'
 import { useApi } from './ui'
 import { RevealTask, useTaskPeek } from './peek'
+import { AttachmentViewer } from '@/components/fx/attachment-viewer'
 import { TaskPeek } from './pages/TaskPeek'
 
 /*
@@ -377,6 +378,8 @@ export function Shell() {
         panelTitle="Task panel"
       >
         <Outlet />
+        {/* A file a task produced, over whatever page is open (`?attachment=A-12`). */}
+        <AttachmentViewer />
       </AppShell>
     </div>
     </ProjectsProvider>

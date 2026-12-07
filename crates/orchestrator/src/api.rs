@@ -54,6 +54,7 @@ pub fn router() -> Router<O> {
         .route("/api/tasks/{id}/stream", get(task_stream))
         .route("/api/tasks/{id}/links", post(task_link))
         .route("/api/tasks/{id}/attachments", post(task_attach))
+        .route("/api/attachments/{id}", get(attachment))
         .route("/api/attachments/{id}/file", get(attachment_file))
         .route("/api/runs", get(runs))
         .route("/api/projects", get(projects).post(projects_act))
@@ -1015,15 +1016,47 @@ async fn task_attach(
     }
 }
 
+/// One attachment as a task's page lists it, with its task: what the web UI's viewer opens from
+/// anywhere an `A-12` is (`?attachment=A-12`), so it needs no task page around it.
+async fn attachment(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
+    guard!(o, h);
+    let n = crate::attachments::parse_id(&id)?;
+    let a = crate::attachments::get(&o, n)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no attachment A-{n}")))?;
+    let task = o.task(&a.task_id).await?;
+    // Whether its `?view` shows it as a PDF (`attachment_file`), so the viewer frames only what
+    // will show and never a download.
+    let pdf = a.kind == "file"
+        && a.mime.as_deref() == Some("application/pdf")
+        && crate::attachments::chunk_count(&a) > 0
+        && crate::attachments::read_chunk(&o, n, 0)
+            .await?
+            .starts_with(b"%PDF-");
+    Ok(Json(json!({
+        "attachment": crate::attachments::json(&a),
+        "task": task.map(|t| json!({"id": t.id, "key": t.key(), "title": t.title})),
+        "pdf": pdf,
+    })))
+}
+
 /// A file attachment, streamed out of its stored pieces.
 ///
 /// Always a download, except for the raster images a page may preview: whatever name or type
 /// an agent gave a file, the owner's browser never renders it as a page (`nosniff`, and a
 /// sandboxing CSP in case anything tries).
+///
+/// `?view` is the web UI's viewer asking to show it, not to save it, and changes only two kinds:
+/// an SVG is served as one, still under the sandboxing CSP (the viewer draws it in an `<img>`,
+/// where its scripts never run, and opened on its own it is a sandboxed page with none), and a
+/// PDF whose bytes start as a PDF does is served as one, under a policy that lets only this site
+/// frame it and loads nothing (the browser's PDF viewer will not run in a sandboxed document).
+/// Anything else, HTML above all, is a download however it is asked for.
 async fn attachment_file(
     State(o): State<O>,
     h: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> std::result::Result<axum::response::Response, ApiError> {
     guard!(o, h);
     let n = crate::attachments::parse_id(&id)?;
@@ -1032,15 +1065,33 @@ async fn attachment_file(
         .filter(|a| a.kind == "file")
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no file A-{n}")))?;
     let name = a.file_name.clone().unwrap_or_else(|| format!("A-{n}"));
-    let inline = a.inline();
+    let view = q.contains_key("view");
+    let count = crate::attachments::chunk_count(&a);
+    // A PDF is shown only once its first bytes say it is one; they are read for that and then
+    // sent first.
+    let mut first: Option<axum::body::Bytes> = None;
+    let pdf = view && a.mime.as_deref() == Some("application/pdf") && count > 0 && {
+        let head = crate::attachments::read_chunk(&o, n, 0).await?;
+        let is = head.starts_with(b"%PDF-");
+        first = Some(axum::body::Bytes::from(head));
+        is
+    };
+    let svg = view && a.mime.as_deref() == Some("image/svg+xml");
+    let inline = a.inline() || svg || pdf;
     let mime = if inline {
         a.mime.clone().unwrap_or_default()
     } else {
         "application/octet-stream".into()
     };
-    let count = crate::attachments::chunk_count(&a);
+    let policy = if pdf {
+        "default-src 'none'; frame-ancestors 'self'"
+    } else {
+        "sandbox; default-src 'none'"
+    };
     let db = o.clone();
-    let stream = futures_util::stream::unfold(0i64, move |idx| {
+    let start = i64::from(first.is_some());
+    let head = futures_util::stream::iter(first.map(Ok::<_, std::io::Error>));
+    let rest = futures_util::stream::unfold(start, move |idx| {
         let o = db.clone();
         async move {
             if idx >= count {
@@ -1059,7 +1110,8 @@ async fn attachment_file(
         name.replace(|c: char| !c.is_ascii() || c == '"' || c == '\\', "_"),
         utf8_percent(&name)
     );
-    let mut r = axum::response::Response::new(axum::body::Body::from_stream(stream));
+    use futures_util::StreamExt;
+    let mut r = axum::response::Response::new(axum::body::Body::from_stream(head.chain(rest)));
     let hs = r.headers_mut();
     let hv = |s: &str| {
         header::HeaderValue::from_str(s)
@@ -1072,10 +1124,7 @@ async fn attachment_file(
         hv(&a.size.unwrap_or(0).to_string())?,
     );
     hs.insert(header::X_CONTENT_TYPE_OPTIONS, hv("nosniff")?);
-    hs.insert(
-        header::CONTENT_SECURITY_POLICY,
-        hv("sandbox; default-src 'none'")?,
-    );
+    hs.insert(header::CONTENT_SECURITY_POLICY, hv(policy)?);
     hs.insert(header::CACHE_CONTROL, hv("private, no-cache")?);
     if let Some(sha) = &a.sha256 {
         hs.insert(header::ETAG, hv(&format!("\"{sha}\""))?);

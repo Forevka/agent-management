@@ -350,7 +350,12 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             tone: "neutral",
             detail: None,
             task: task_by_id(task_id),
-            href: format!("/tasks/{task_id}"),
+            // A file opens in the viewer over its task's page; a link's task page lists it.
+            href: if kind == "file" {
+                format!("/tasks/{task_id}?attachment=A-{id}")
+            } else {
+                format!("/tasks/{task_id}")
+            },
         });
     }
 

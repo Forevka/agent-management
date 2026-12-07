@@ -13305,6 +13305,87 @@ async fn attachments_search_archive_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPoo
             "sandbox; default-src 'none'"
         );
         assert_eq!(headers["x-content-type-options"], "nosniff");
+        // What the web UI's viewer opens it from (`?attachment=A-n`): the attachment and its
+        // task, with where its bytes are; the bytes themselves stay a download, as above.
+        let shown = api_get(o, &format!("/api/attachments/A-{}", a.id)).await;
+        assert_eq!(shown["attachment"]["ref"], format!("A-{}", a.id), "{shown}");
+        assert_eq!(shown["attachment"]["file_name"], name);
+        assert_eq!(
+            shown["attachment"]["download"],
+            format!("/api/attachments/{}/file", a.id)
+        );
+        assert_eq!(shown["task"]["id"], "demo-BS-1");
+        assert!(shown["task"]["key"].as_str().unwrap().starts_with("F-"));
+        // Asked for by the viewer (`?view`): an SVG is shown, still sandboxed; a page is still a
+        // download.
+        let (_, headers, got) =
+            api_download(o, &format!("/api/attachments/{}/file?view", a.id)).await;
+        assert_eq!(got, bytes, "{name}");
+        let disposition = headers["content-disposition"].to_str().unwrap();
+        assert_eq!(
+            disposition.starts_with("inline;"),
+            inline || name.ends_with(".svg"),
+            "{name} viewed: {disposition}"
+        );
+        assert_eq!(
+            headers["content-security-policy"], "sandbox; default-src 'none'",
+            "{name} viewed"
+        );
+    }
+
+    // A PDF is shown by the viewer only when it is one: its bytes, under a policy that lets only
+    // this site frame it; one that only says it is a PDF stays a download.
+    for (name, bytes, shown) in [
+        (
+            "report.pdf",
+            &b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"[..],
+            true,
+        ),
+        (
+            "fake.pdf",
+            &b"<html><script>alert(1)</script></html>"[..],
+            false,
+        ),
+    ] {
+        let r = upload("Report", name, bytes.to_vec(), sha(bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r.ok, "{}", r.result);
+        let a = crate::attachments::of_task(o, "demo-BS-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.file_name.as_deref() == Some(name))
+            .unwrap();
+        let (plain, _, _) = api_download(o, &format!("/api/attachments/{}/file", a.id)).await;
+        assert_eq!(plain, 200);
+        assert_eq!(
+            api_get(o, &format!("/api/attachments/A-{}", a.id)).await["pdf"],
+            shown,
+            "{name}: the viewer frames only a PDF that will show"
+        );
+        let (status, headers, got) =
+            api_download(o, &format!("/api/attachments/{}/file?view", a.id)).await;
+        assert_eq!(status, 200);
+        assert_eq!(got, bytes, "{name}: every byte, the first piece included");
+        let disposition = headers["content-disposition"].to_str().unwrap();
+        if shown {
+            assert_eq!(headers["content-type"], "application/pdf");
+            assert!(disposition.starts_with("inline;"), "{disposition}");
+            assert_eq!(
+                headers["content-security-policy"],
+                "default-src 'none'; frame-ancestors 'self'"
+            );
+        } else {
+            assert_eq!(headers["content-type"], "application/octet-stream");
+            assert!(disposition.starts_with("attachment;"), "{disposition}");
+            assert_eq!(
+                headers["content-security-policy"],
+                "sandbox; default-src 'none'"
+            );
+        }
+        assert_eq!(headers["x-content-type-options"], "nosniff");
     }
 
     // Uploads in progress are bounded: per task, by the bytes of every file it has or is being
@@ -13419,7 +13500,7 @@ async fn attachments_search_archive_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPoo
             .await
             .unwrap()
             .len(),
-        7,
+        9,
         "every complete attachment is still there"
     );
 

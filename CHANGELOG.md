@@ -7,6 +7,17 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Attachments open on the page.** A file's title, on a task's page or panel, or any `A-12` in
+  text, opens it in a viewer over the page (`?attachment=A-12`, so it is a link): Markdown
+  rendered (or its source), JSON indented, a CSV as a table, any other text as its source with
+  line numbers, images, SVG drawings and PDFs as themselves. What is not text, or too big to read
+  here (over 5 MB, 50 MB for a PDF), says so. Download stays, in the viewer and beside every file.
+  Nothing an agent wrote runs: the viewer reads the bytes and shows them itself (a tag in a text
+  is text, a link works only when it is http(s) or mailto, a picture in Markdown is never
+  fetched), the file URL stays a download, and only the viewer's own `?view` form of it serves an
+  SVG to draw (sandboxed) and a PDF that really is one (framable only by this site; the UI's
+  policy now allows frames from itself, `frame-src 'self'`). A hostile Markdown file cannot hang
+  or blank the page: parsing is linear, and long lines, deep nesting and big tables are capped.
 - **An agent's question no longer reaches you twice.** A new question used to withdraw every
   question its task still had open, so an unrelated one asked a minute later took the first away,
   and the agent asked it again once you had answered the second (F-2096: "where should the eval
