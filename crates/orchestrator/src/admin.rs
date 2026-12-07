@@ -2924,7 +2924,7 @@ fn link_allowed(page: &str) -> bool {
             None,
         ) => true,
         (
-            "projects" | "secrets" | "nodes" | "items" | "tasks" | "people" | "kit",
+            "projects" | "secrets" | "nodes" | "items" | "tasks" | "people" | "kit" | "features",
             Some(s),
             None,
         ) => id(s),
@@ -2942,7 +2942,7 @@ pub async fn send_link(o: &Orchestrator, page: &str, text: Option<&str>) -> Resu
     let page = page.trim();
     ensure!(
         link_allowed(page),
-        "page must be one of /, /tasks[/<id>[/session]], /sessions, /projects[/<slug>[/tasks|/sessions|/agents|/settings]], /inbox, /agents, /nodes[/<node-id>], /secrets[/<folder-id>], /kit[/<item-id>], /habits, /retro, /roadmap, /jira, /integrations, /people[/<id>], /items/<id>, optionally with a filter query such as /tasks?project=bioins&status=failed"
+        "page must be one of /, /tasks[/<id>[/session]], /sessions, /projects[/<slug>[/tasks|/sessions|/agents|/settings]], /inbox, /agents, /nodes[/<node-id>], /secrets[/<folder-id>], /kit[/<item-id>], /habits, /retro, /roadmap, /jira, /integrations, /people[/<id>], /items/<id>, /features/<task-id>, optionally with a filter query such as /tasks?project=bioins&status=failed"
     );
     let text = clip(
         text.map(str::trim)

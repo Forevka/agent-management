@@ -1452,6 +1452,17 @@ pub async fn handle(
             };
             let (model, effort) = (opt("model")?, opt("effort")?);
             o.cfg.check_allowed(model.as_deref(), effort.as_deref())?;
+            // A ticket of a feature is its feature owner's to start, in its plan's order.
+            if let (Some(project), Some(ticket)) =
+                (args["project"].as_str(), args["ticket"].as_str())
+                && let Some(feature) = crate::features::owner_of(o, project, ticket).await?
+            {
+                let key = o.task(&feature).await?.map_or(feature.clone(), |t| t.key());
+                bail!(
+                    "{ticket} belongs to feature {key}: its feature owner starts it in its plan's \
+                     order. Send what you have for it there (`fleet agent send-to-task {key} \"...\"`)."
+                );
+            }
             // The conversations its agent may read besides its project's channels (a colleague's
             // direct message it is to answer, say), checked before anything is created.
             let mut feeds = vec![];

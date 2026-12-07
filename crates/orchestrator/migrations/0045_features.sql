@@ -26,9 +26,11 @@ create table features (
     plan_version integer not null default 0,
     draft jsonb,
     draft_at timestamptz,
-    -- The plan item the owner approved it with.
+    -- The plan item the owner approved it with, and the first day of the fleet sprint that was
+    -- current then: a plan names sprints from there (`current`, `next`, `+N`).
     approved_item bigint,
     approved_at timestamptz,
+    approved_sprint_start date,
     created_by text not null default 'owner',
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),

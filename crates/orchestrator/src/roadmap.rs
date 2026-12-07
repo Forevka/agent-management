@@ -126,6 +126,9 @@ pub struct ItemRow {
     /// The status of its task, when [`items`] read it (not a column of the table).
     #[sqlx(default)]
     pub task_status: Option<String>,
+    /// The feature whose plan put it here (`features`): `held` until its blockers are done.
+    #[sqlx(default)]
+    pub feature_task: Option<String>,
 }
 
 /// Where the clock is in a sprint: the window running now (`open`), or, between windows, the
@@ -439,6 +442,9 @@ async fn items(o: &Orchestrator, sprint: i32) -> Result<Vec<ItemRow>> {
 /// Jira sprint that has not begun yet starts in this sprint's windows once the owner plans it
 /// here (its Jira sprint is only shown).
 fn planned(i: &ItemRow) -> bool {
+    // A feature's ticket waiting for its blockers (`held`) takes no window: one blocked for long
+    // would hold the earliest ones and keep everything planned after it from starting. Released,
+    // it is approved and placed like any other.
     i.state == "started" || (i.state == "approved" && !i.jira_done)
 }
 
@@ -527,6 +533,11 @@ pub async fn tick(o: &Arc<Orchestrator>) -> Result<()> {
         adopt(o, &sprint, now).await?;
     }
     propose(o, &sprint, now).await?;
+    // Features' tickets: placed as their sprint comes near, released as their blockers finish
+    // (see `features`). Under this lock, which placing them needs.
+    if let Err(e) = crate::features::release(o, &sprint).await {
+        tracing::warn!("running the features' tickets failed: {e:#}");
+    }
     // Only inside the sprint: before its first day the clamped cell would be its first window.
     // And not while the owner is away: approved tickets wait for their return like all new work
     // (see `away`), and start from the first tick after it, in the plan's order.
@@ -779,7 +790,8 @@ async fn refresh_owner_items(o: &Orchestrator, s: &SprintRow) -> Result<()> {
          from jira_issues i
          left join jira_sprints sp on sp.site = i.site and sp.sprint_id = i.sprint_id
          where r.sprint_id in (select id from sprints where starts_on >= (select starts_on from sprints where id = $1))
-           and r.origin = 'owner' and i.project = r.project
+           -- A feature's tickets too: they are often in no Jira sprint, so nothing else reads them.
+           and r.origin in ('owner', 'feature') and i.project = r.project
            and i.jira_key = r.jira_key",
     )
     .bind(s.id)
@@ -915,12 +927,72 @@ pub async fn plan_tickets_pinned(
             );
         }
     }
+    let (planned_keys, notes) = plan_into(o, tickets, &current, &next, &target, pin, None).await?;
+    if planned_keys.is_empty() {
+        bail!("{}", notes.join("; "));
+    }
+    let placed = match pin {
+        Pin::At(Some((d, s))) => json!({"day": d, "session": s}),
+        Pin::At(None) => json!("by the plan"),
+        Pin::Keep => Value::Null,
+    };
+    o.audit(
+        actor,
+        "roadmap.plan",
+        json!({"sprint": target.name(), "issues": planned_keys, "placed": placed}),
+    )
+    .await;
+    tick_soon(o);
+    let mut said = if planned_keys.len() == 1 {
+        format!(
+            "{} is on the roadmap of sprint {}",
+            planned_keys[0],
+            target.name()
+        )
+    } else {
+        format!(
+            "{} tickets are on the roadmap of sprint {}",
+            planned_keys.len(),
+            target.name()
+        )
+    };
+    if !notes.is_empty() {
+        said.push_str(&format!(" ({})", notes.join("; ")));
+    }
+    Ok(said)
+}
+
+/// Puts tickets on `target`'s roadmap (the current sprint or the next) in one transaction, under
+/// the roadmap's lock, which the caller holds. `held_for`: a feature's tickets (see `features`),
+/// placed `held`, so their windows are kept but none starts before the feature releases it.
+/// Returns the keys placed and what could not be, in words.
+pub(crate) async fn plan_into(
+    o: &Orchestrator,
+    tickets: &[(String, String)],
+    current: &SprintRow,
+    next: &SprintRow,
+    target: &SprintRow,
+    pin: Pin,
+    held_for: Option<&str>,
+) -> Result<(Vec<String>, Vec<String>)> {
     let open = vec![current.id, next.id];
     let mut planned_keys = Vec::new();
     let mut notes = Vec::new();
+    // A feature's tickets are placed by the feature alone, in its plan's order (`features`).
+    let members = if held_for.is_none() {
+        crate::features::member_keys(o).await?
+    } else {
+        Default::default()
+    };
     let mut tx = o.db.begin().await?;
     for (project, key) in tickets {
         let key = key.trim().to_uppercase();
+        if members.contains(&(project.clone(), key.clone())) {
+            notes.push(format!(
+                "{key} is part of a feature, whose feature owner places it in its plan's order"
+            ));
+            continue;
+        }
         let rows: Vec<CopyRow> = sqlx::query_as(COPY_ROWS)
             .bind(project)
             .bind(false)
@@ -1054,41 +1126,21 @@ pub async fn plan_tickets_pinned(
             .execute(&mut *tx)
             .await?;
         }
+        // A feature's: on the plan, its windows kept, but held until its blockers are done.
+        if let Some(feature) = held_for {
+            sqlx::query(
+                "update roadmap_items set state = 'held', origin = 'feature', feature_task = $2
+                  where id = $1",
+            )
+            .bind(kept)
+            .bind(feature)
+            .execute(&mut *tx)
+            .await?;
+        }
         planned_keys.push(key);
     }
     tx.commit().await?;
-    if planned_keys.is_empty() {
-        bail!("{}", notes.join("; "));
-    }
-    let placed = match pin {
-        Pin::At(Some((d, s))) => json!({"day": d, "session": s}),
-        Pin::At(None) => json!("by the plan"),
-        Pin::Keep => Value::Null,
-    };
-    o.audit(
-        actor,
-        "roadmap.plan",
-        json!({"sprint": target.name(), "issues": planned_keys, "placed": placed}),
-    )
-    .await;
-    tick_soon(o);
-    let mut said = if planned_keys.len() == 1 {
-        format!(
-            "{} is on the roadmap of sprint {}",
-            planned_keys[0],
-            target.name()
-        )
-    } else {
-        format!(
-            "{} tickets are on the roadmap of sprint {}",
-            planned_keys.len(),
-            target.name()
-        )
-    };
-    if !notes.is_empty() {
-        said.push_str(&format!(" ({})", notes.join("; ")));
-    }
-    Ok(said)
+    Ok((planned_keys, notes))
 }
 
 /// "Spread out": every ticket of a sprint the owner placed by hand goes back to wherever the plan
@@ -1161,9 +1213,15 @@ fn when(cfg: &RoadmapConfig, s: &SprintRow, cell: usize) -> String {
 /// for a planner), so the plan the owner approves is sized by someone who read the tickets.
 async fn propose(o: &Arc<Orchestrator>, s: &SprintRow, now: usize) -> Result<()> {
     let list = items(o, s.id).await?;
+    // A feature's tickets are its feature owner's to place, in its plan's order (`features`).
+    let members = crate::features::member_keys(o).await?;
     let waiting: Vec<&ItemRow> = list
         .iter()
-        .filter(|i| i.state == "new" && !i.jira_done)
+        .filter(|i| {
+            i.state == "new"
+                && !i.jira_done
+                && !members.contains(&(i.project.clone(), i.jira_key.clone()))
+        })
         .collect();
     // New tickets, and those the owner added by hand (approved as added), go to the brain once.
     // Tickets the owner planned ahead, into a later sprint, are estimated now too, so the plan of
@@ -1182,7 +1240,7 @@ async fn propose(o: &Arc<Orchestrator>, s: &SprintRow, now: usize) -> Result<()>
     let open: Vec<&ItemRow> = list
         .iter()
         .chain(ahead.iter())
-        .filter(|i| matches!(i.state.as_str(), "new" | "approved") && !i.jira_done)
+        .filter(|i| matches!(i.state.as_str(), "new" | "approved" | "held") && !i.jira_done)
         .collect();
     let keys: Vec<(String, String)> = open
         .iter()
@@ -1585,12 +1643,17 @@ async fn start(o: &Arc<Orchestrator>, s: &SprintRow, i: &ItemRow, now: usize) ->
             return Ok((t, false));
         }
         let agent = human::pick_implementor(o, &i.project).await?;
+        // A feature's ticket is told whose feature it is part of, and how its work lands.
+        let mut brief = brief(s, i);
+        if let Some(f) = &i.feature_task {
+            brief.push_str(&crate::features::member_brief(o, f, &i.jira_key).await?);
+        }
         let t = tasks::create_task(
             o,
             tasks::CreateTask {
                 project: i.project.clone(),
                 title: format!("{}: {}", i.jira_key, clip(&i.title, 120)),
-                brief: brief(s, i),
+                brief,
                 ticket: Some(i.jira_key.clone()),
                 agent: agent.clone(),
                 new_agent: agent.is_none().then(|| crate::model::NewAgent {
@@ -1624,6 +1687,9 @@ async fn start(o: &Arc<Orchestrator>, s: &SprintRow, i: &ItemRow, now: usize) ->
         .bind(&task.id)
         .execute(&o.db)
         .await?;
+    if let Some(f) = &i.feature_task {
+        crate::features::member_started(o, f, &i.jira_key, &task.id).await?;
+    }
     o.audit(
         "orchestrator",
         if fresh {
@@ -2015,9 +2081,14 @@ pub async fn board_json(o: &Orchestrator, sprint: Option<i32>) -> Result<Value> 
     };
     let now = clock.cell(per_day, cells);
     let list = items(o, s.id).await?;
+    let members = crate::features::member_keys(o).await?;
     let waiting: Vec<&ItemRow> = list
         .iter()
-        .filter(|i| i.state == "new" && !i.jira_done)
+        .filter(|i| {
+            i.state == "new"
+                && !i.jira_done
+                && !members.contains(&(i.project.clone(), i.jira_key.clone()))
+        })
         .collect();
     let plan = plan_items(&list, &waiting, per_day, cells, now);
     let task_ids: Vec<String> = list.iter().filter_map(|i| i.task_id.clone()).collect();
@@ -2070,6 +2141,8 @@ pub async fn board_json(o: &Orchestrator, sprint: Option<i32>) -> Result<Value> 
                     "id": id, "name": i.jira_sprint_name, "state": i.jira_sprint_state,
                 })),
                 "origin": i.origin,
+                // The feature whose plan put it here (`features`), by its task.
+                "feature": i.feature_task,
                 "at": at,
                 "planned": pieces.iter().map(|p| json!({
                     "day": p.cell / per_day, "session": p.cell % per_day, "usage": p.usage,

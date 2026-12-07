@@ -16,10 +16,26 @@ below is one release. How to add to this file is in `CLAUDE.md`
   what waits on what and why, the waves they run in and how many at once, which sprint each wave
   is for, and how the work lands (one merge request each, or a feature branch). The plan is yours
   alone to approve (never a plan gate, a habit or triage); its page shows the waves before you
-  tap. Approved, it becomes the feature's. **Starting the tickets, approving their plans and
-  reviewing their merge requests come in the next releases**: for now a feature owner plans.
+  tap. Approved, it becomes the feature's.
   Migration `0045_features` (new tables, nullable columns on `human_items` and `roadmap_items`).
   Nodes need this release to run a feature owner; a node on an older one is not given it.
+- **A feature's tickets run on the roadmap in its plan's order.** Once you approve a feature's
+  plan, each wave's tickets go on the roadmap as their sprint becomes this one or the next,
+  **held** ("waits for its blockers", taking no usage window) until what they wait on is done: a
+  fellow ticket whose task is done, or someone else's ticket done in Jira (of any project). Then
+  they are released, no more at once than the wave allows and never more than the project's agent
+  cap, and are placed and started like any approved ticket, told which feature they are part of,
+  who its feature owner is and how their work lands. One left on a sprint that ended is carried
+  on to the next; one done in Jira before it started comes off the roadmap. A feature's tickets
+  are its own to place: the roadmap no longer suggests them on its sprint card, you cannot plan
+  them by hand, and the orchestrator may not start one as an ordinary task (once done, a ticket is
+  free again). A feature whose tickets are all done goes to sleep as the owner of its area.
+  Features run with the roadmap: while it is off (`FLEET_ROADMAP`) or no project has a Jira, an
+  approved feature places nothing. **Its page** (`/features/<task>`, linked from the board and the roadmap)
+  draws the plan as affectUI's Case Model: a stage per wave, each ticket where it stands, what it
+  waits on, the milestones, and the plan to approve while it waits for you; the board and the
+  roadmap show each feature as a Project Card. **Approving their workers' plans and reviewing
+  their merge requests come in the next release.**
 
 ## v0.2.44 — 2026-12-07
 

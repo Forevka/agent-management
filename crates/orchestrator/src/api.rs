@@ -70,6 +70,8 @@ pub fn router() -> Router<O> {
         .route("/api/triage", get(triage).post(triage_act))
         .route("/api/retro", get(retro).post(retro_act))
         .route("/api/roadmap", get(roadmap).post(roadmap_act))
+        .route("/api/features", get(features_list))
+        .route("/api/features/{id}", get(feature_detail))
         .route("/api/roadmap/ticket", get(roadmap_ticket))
         .route("/api/jira", get(jira_issues).post(jira_act))
         .route("/api/jira/issue", get(jira_issue))
@@ -2420,6 +2422,27 @@ async fn roadmap_ticket(State(o): State<O>, h: HeaderMap, Query(q): Query<Ticket
 async fn roadmap(State(o): State<O>, h: HeaderMap, Query(q): Query<RoadmapQuery>) -> Api {
     guard!(o, h);
     Ok(Json(crate::roadmap::board_json(&o, q.sprint).await?))
+}
+
+/// Which features `/api/features` lists: one project's, or all.
+#[derive(Deserialize)]
+struct FeaturesQuery {
+    project: Option<String>,
+}
+
+/// The fleet's features (see `features`), for the board and a project's page.
+async fn features_list(State(o): State<O>, h: HeaderMap, Query(q): Query<FeaturesQuery>) -> Api {
+    guard!(o, h);
+    let project = q.project.filter(|p| !p.trim().is_empty());
+    Ok(Json(
+        crate::features::list_json(&o, project.as_deref()).await?,
+    ))
+}
+
+/// One feature's page: its plan, its tickets and where each stands.
+async fn feature_detail(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
+    guard!(o, h);
+    Ok(Json(crate::features::detail_json(&o, &id).await?))
 }
 
 /// The owner's decisions on the roadmap (see `roadmap`): which tickets go on the plan, where one

@@ -21,7 +21,7 @@
 //! own Jira account says (`mine`). Its plan is the owner's to approve (`human::owner_only`), and a
 //! ticket, an agent or a feed reaches it as data, framed as such.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -324,6 +324,15 @@ pub async fn start(
             // Texts still queued for the old agent's next run (never an agent's own messages).
             sqlx::query(
                 "delete from messages where task_id = $1 and run_id is null and from_agent is null",
+            )
+            .bind(&id)
+            .execute(&o.db)
+            .await
+            .ok();
+            // And the old work's wakeups: they would wake the feature owner about another job.
+            sqlx::query(
+                "update wakeups set state = 'cancelled'
+                  where task_id = $1 and state in ('armed', 'drafting')",
             )
             .bind(&id)
             .execute(&o.db)
@@ -875,7 +884,7 @@ pub async fn plan_snapshot(o: &Orchestrator, task: &TaskRow) -> Result<Option<Va
 /// The owner approved a feature's plan: it becomes the feature's, with its members, what they
 /// wait on and the outside tickets, in one transaction. Checked again first: the copy of Jira
 /// may have changed since it was drafted.
-pub async fn apply_plan(o: &Orchestrator, item: &crate::model::HumanItemRow) -> Result<()> {
+pub async fn apply_plan(o: &Arc<Orchestrator>, item: &crate::model::HumanItemRow) -> Result<()> {
     let snap = &item.payload.0["feature_plan"];
     let task_id = snap["feature"]
         .as_str()
@@ -894,12 +903,15 @@ pub async fn apply_plan(o: &Orchestrator, item: &crate::model::HumanItemRow) -> 
         .enumerate()
         .flat_map(|(i, w)| w.keys.iter().map(move |k| (k.as_str(), (i, w))))
         .collect();
+    // The sprint the plan counts its sprints from (`current`, `next`, `+N`).
+    let sprint_start = crate::roadmap::current_sprint(o).await?.starts_on;
     let mut tx = o.db.begin().await?;
     let version: i32 = sqlx::query_scalar(
         "update features set plan = $2, plan_version = plan_version + 1, draft = null, draft_at = null,
                 state = case when state = 'planning' then 'active' else state end,
                 area = $3, code_paths = $4, labels = $5, branching = $6,
-                approved_item = $7, approved_at = now(), updated_at = now()
+                approved_item = $7, approved_at = now(), approved_sprint_start = $8,
+                updated_at = now()
           where task_id = $1 returning plan_version",
     )
     .bind(task_id)
@@ -909,6 +921,7 @@ pub async fn apply_plan(o: &Orchestrator, item: &crate::model::HumanItemRow) -> 
     .bind(&spec.labels)
     .bind(sqlx::types::Json(json!(spec.branching)))
     .bind(item.id)
+    .bind(sprint_start)
     .fetch_one(&mut *tx)
     .await?;
     // The plan's tickets replace what was planned; a ticket already started keeps its task.
@@ -1012,7 +1025,528 @@ pub async fn apply_plan(o: &Orchestrator, item: &crate::model::HumanItemRow) -> 
         json!({"feature": task_id, "version": version, "members": spec.members.len()}),
     )
     .await;
+    // Its first wave goes on the roadmap now, not at the next housekeeping tick.
+    crate::roadmap::tick_soon(o);
     Ok(())
+}
+
+/// Every ticket an active feature still has to run: the roadmap never suggests those to the owner
+/// on its own, nor plans them by hand, since the feature places them in its plan's order. A done
+/// one is free again (reopened, or followed up), as is every ticket of a feature asleep.
+pub async fn member_keys(o: &Orchestrator) -> Result<HashSet<(String, String)>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select m.project, m.jira_key from feature_members m
+           join features f on f.task_id = m.feature_task
+          where m.state not in ('dropped', 'done') and f.state = 'active'",
+    )
+    .fetch_all(&o.db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The active feature a ticket belongs to, if any (its task, and its F-key for the words).
+pub async fn owner_of(o: &Orchestrator, project: &str, key: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select m.feature_task from feature_members m join features f on f.task_id = m.feature_task
+          where m.project = $1 and m.jira_key = upper($2) and m.state not in ('dropped', 'done')
+            and f.state = 'active'",
+    )
+    .bind(project)
+    .bind(key.trim())
+    .fetch_optional(&o.db)
+    .await?)
+}
+
+/// Runs every active feature's tickets, from the roadmap's tick (under its lock, which placing
+/// them needs). One feature's failure is logged and the others still run. For each, in order:
+/// 1. what its tickets' tasks and Jira say: one whose task started is `started`, one whose task
+///    is done or whose ticket is done in Jira is `done` (and comes off the roadmap if it never
+///    started there);
+/// 2. tickets whose sprint is the current one or the next go on that sprint's roadmap, `held`;
+///    one left on a sprint that has passed (held, or released and never started) goes on the
+///    current one, held again;
+/// 3. a held ticket whose blockers are all done (its fellow members done, others' tickets done in
+///    Jira) is released (`approved`), in its wave's order, only while the wave has room for
+///    another at once and the feature has fewer at work than the project's agent cap; the roadmap
+///    then places and starts it like any approved ticket.
+///
+/// A feature whose tickets are all done or dropped is `dormant`: the owner of its area, asleep.
+pub async fn release(o: &Arc<Orchestrator>, current: &crate::roadmap::SprintRow) -> Result<()> {
+    let next = crate::roadmap::next_sprint(o).await?;
+    // A feature's plan approved by an older release after a rollback (which knows no feature
+    // plan and only marked the task approved) was never applied: its next session plans again.
+    // Only between sessions, so a session at work is never pulled up mid-run; and ten minutes
+    // leave the owner's own approval, which applies the plan before marking the task, alone.
+    sqlx::query(
+        "update tasks t set plan_approved = false
+           from features f
+          where f.task_id = t.id and f.state = 'planning' and t.plan_approved and not t.running
+            and f.updated_at < now() - interval '10 minutes'",
+    )
+    .execute(&o.db)
+    .await?;
+    let active: Vec<(
+        String,
+        String,
+        Option<chrono::NaiveDate>,
+        Option<sqlx::types::Json<Value>>,
+    )> = sqlx::query_as(
+        "select task_id, project, approved_sprint_start, plan from features where state = 'active'",
+    )
+    .fetch_all(&o.db)
+    .await?;
+    for (feature, project, approved_start, plan) in active {
+        let Some(spec) = plan.and_then(|p| serde_json::from_value::<Spec>(p.0).ok()) else {
+            continue;
+        };
+        if let Err(e) =
+            release_one(o, current, &next, &feature, &project, approved_start, &spec).await
+        {
+            tracing::warn!("running feature {feature}'s tickets failed: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+async fn release_one(
+    o: &Arc<Orchestrator>,
+    current: &crate::roadmap::SprintRow,
+    next: &crate::roadmap::SprintRow,
+    feature: &str,
+    project: &str,
+    approved_start: Option<chrono::NaiveDate>,
+    spec: &Spec,
+) -> Result<()> {
+    let open = [current.id, next.id];
+    // 1. Where its tickets stand.
+    sqlx::query(
+        "update feature_members m set state = 'started', task_id = r.task_id, updated_at = now()
+           from roadmap_items r
+          where m.feature_task = $1 and r.project = m.project and r.jira_key = m.jira_key
+            and r.task_id is not null and r.task_id <> m.feature_task
+            and m.state in ('planned', 'held', 'released')",
+    )
+    .bind(feature)
+    .execute(&o.db)
+    .await?;
+    sqlx::query(
+        "update feature_members m set state = 'done', updated_at = now()
+          where m.feature_task = $1 and m.state in ('planned', 'held', 'released', 'started')
+            and (exists (select 1 from tasks t where t.id = m.task_id and t.status = 'done')
+                 or exists (select 1 from jira_issues i where i.project = m.project
+                              and i.jira_key = m.jira_key and i.gone_at is null
+                              and i.status_category = 'done'))",
+    )
+    .bind(feature)
+    .execute(&o.db)
+    .await?;
+    // A ticket done before its task started: nothing is to start for it.
+    sqlx::query(
+        "update roadmap_items r set state = 'skipped'
+           from feature_members m
+          where m.feature_task = $1 and m.state = 'done' and r.feature_task = m.feature_task
+            and r.jira_key = m.jira_key and r.task_id is null and r.state in ('held', 'approved')",
+    )
+    .bind(feature)
+    .execute(&o.db)
+    .await?;
+    // 2. On the roadmap as their sprints come near; carried on from a sprint that passed.
+    let sprint_days = current.days().max(1);
+    let shift = approved_start
+        .map(|d| ((current.starts_on - d).num_days() / sprint_days) as i32)
+        .unwrap_or(0);
+    let waiting: Vec<(String, Option<i32>, String, bool)> = sqlx::query_as(
+        "select m.jira_key, m.sprint_target, m.state,
+                m.state in ('held', 'released') and not exists (
+                    select 1 from roadmap_items r
+                     where r.feature_task = m.feature_task and r.jira_key = m.jira_key
+                       and r.sprint_id = any($2) and r.state in ('held', 'approved', 'started'))
+           from feature_members m
+          where m.feature_task = $1 and m.mine and m.state in ('planned', 'held', 'released')
+          order by m.wave, m.position",
+    )
+    .bind(feature)
+    .bind(open.as_slice())
+    .fetch_all(&o.db)
+    .await?;
+    let (mut now_list, mut next_list) = (Vec::new(), Vec::new());
+    for (key, target, state, stranded) in &waiting {
+        let due = target.unwrap_or(0) - shift;
+        let planned_only = state == "planned";
+        if *stranded || (planned_only && due <= 0) {
+            now_list.push((project.to_owned(), key.clone()));
+        } else if planned_only && due == 1 {
+            next_list.push((project.to_owned(), key.clone()));
+        }
+    }
+    for (list, target) in [(&now_list, current), (&next_list, next)] {
+        if list.is_empty() {
+            continue;
+        }
+        let (placed, notes) = crate::roadmap::plan_into(
+            o,
+            list,
+            current,
+            next,
+            target,
+            crate::roadmap::Pin::Keep,
+            Some(feature),
+        )
+        .await?;
+        if !placed.is_empty() {
+            // Held (again, for one carried on), and its row on the sprint that passed is done
+            // with, so that sprint's page does not show it waiting for good.
+            sqlx::query(
+                "update feature_members set state = 'held', updated_at = now()
+                  where feature_task = $1 and jira_key = any($2) and state in ('planned', 'released')",
+            )
+            .bind(feature)
+            .bind(&placed)
+            .execute(&o.db)
+            .await?;
+            sqlx::query(
+                "update roadmap_items set state = 'skipped'
+                  where feature_task = $1 and jira_key = any($2) and sprint_id <> all($3)
+                    and task_id is null and state in ('held', 'approved')",
+            )
+            .bind(feature)
+            .bind(&placed)
+            .bind(open.as_slice())
+            .execute(&o.db)
+            .await?;
+        }
+        if !notes.is_empty() {
+            tracing::info!("placing {feature}'s tickets: {}", notes.join("; "));
+        }
+    }
+    // 3. Released as their blockers finish, within each wave's parallelism and the project's cap.
+    let members: Vec<(String, i32, String, Option<String>)> = sqlx::query_as(
+        "select m.jira_key, m.wave, m.state, t.status from feature_members m
+           left join tasks t on t.id = m.task_id
+          where m.feature_task = $1 and m.state <> 'dropped' order by m.wave, m.position",
+    )
+    .bind(feature)
+    .fetch_all(&o.db)
+    .await?;
+    let state_of: HashMap<&str, &str> = members
+        .iter()
+        .map(|(k, _, s, _)| (k.as_str(), s.as_str()))
+        .collect();
+    // At work: released and not yet started, or started on a task still open. One whose task was
+    // stopped or failed holds no slot; what becomes of it is its feature owner's call.
+    let at_work = |m: &&(String, i32, String, Option<String>)| match m.2.as_str() {
+        "released" => true,
+        "started" => !matches!(
+            m.3.as_deref(),
+            Some(crate::model::status::FAILED | crate::model::status::STOPPED)
+        ),
+        _ => false,
+    };
+    let deps: Vec<(String, String, bool)> = sqlx::query_as(
+        "select jira_key, on_key, outside from feature_deps where feature_task = $1",
+    )
+    .bind(feature)
+    .fetch_all(&o.db)
+    .await?;
+    // Someone else's ticket may be of another Jira project: a key names its project itself.
+    let outside_done: BTreeSet<String> = sqlx::query_scalar(
+        "select distinct jira_key from jira_issues
+          where status_category = 'done' and gone_at is null and jira_key = any($1)",
+    )
+    .bind(
+        deps.iter()
+            .filter(|d| d.2)
+            .map(|d| d.1.clone())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(&o.db)
+    .await?
+    .into_iter()
+    .collect();
+    let blocked = |key: &str| {
+        deps.iter().filter(|d| d.0 == key).any(|(_, on, outside)| {
+            if *outside {
+                !outside_done.contains(on)
+            } else {
+                state_of.get(on.as_str()).copied() != Some("done")
+            }
+        })
+    };
+    let mut total = members.iter().filter(at_work).count() as i64;
+    let cap = o.cfg.max_agents_per_project.max(1);
+    for (wave_ix, wave) in spec.waves.iter().enumerate() {
+        let in_wave: Vec<&(String, i32, String, Option<String>)> =
+            members.iter().filter(|m| m.1 == wave_ix as i32).collect();
+        let busy = in_wave.iter().filter(|m| at_work(m)).count() as i64;
+        let mut room = (wave.parallel - busy).max(0);
+        for (key, _, state, _) in in_wave {
+            if room == 0 || total >= cap {
+                break;
+            }
+            if state != "held" || blocked(key) {
+                continue;
+            }
+            let mut tx = o.db.begin().await?;
+            let released = sqlx::query(
+                "update roadmap_items set state = 'approved', approved_at = coalesce(approved_at, now())
+                  where feature_task = $1 and jira_key = $2 and state = 'held' and sprint_id = any($3)",
+            )
+            .bind(feature)
+            .bind(key)
+            .bind(open.as_slice())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if released == 0 {
+                continue;
+            }
+            sqlx::query(
+                "update feature_members set state = 'released', updated_at = now()
+                  where feature_task = $1 and jira_key = $2 and state = 'held'",
+            )
+            .bind(feature)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            o.audit(
+                "orchestrator",
+                "feature.release",
+                json!({"feature": feature, "issue": key}),
+            )
+            .await;
+            room -= 1;
+            total += 1;
+        }
+    }
+    // All of it done: asleep, as the owner of its area.
+    sqlx::query(
+        "update features set state = 'dormant', updated_at = now()
+          where task_id = $1 and state = 'active'
+            and not exists (select 1 from feature_members where feature_task = $1
+                               and mine and state not in ('done', 'dropped'))
+            and exists (select 1 from feature_members where feature_task = $1 and mine)",
+    )
+    .bind(feature)
+    .execute(&o.db)
+    .await?;
+    Ok(())
+}
+
+/// What a feature's ticket's task is told besides the roadmap's brief: whose feature it is part
+/// of, who owns it, and how its work lands.
+pub async fn member_brief(o: &Orchestrator, feature: &str, key: &str) -> Result<String> {
+    let row: Option<(
+        String,
+        Option<sqlx::types::Json<Value>>,
+        Option<String>,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "select f.root_key, f.branching, a.name, t.key_no
+               from features f join tasks t on t.id = f.task_id
+               left join agents a on a.id = t.agent_id
+              where f.task_id = $1",
+    )
+    .bind(feature)
+    .fetch_optional(&o.db)
+    .await?;
+    let Some((root, branching, owner, key_no)) = row else {
+        return Ok(String::new());
+    };
+    let b: Branching = branching
+        .and_then(|b| serde_json::from_value(b.0).ok())
+        .unwrap_or_default();
+    let lands = if b.strategy == "feature_branch" {
+        format!(
+            "Branch from the feature branch `{}` and open your merge request into it, not into the \
+             default branch.",
+            b.branch.as_deref().unwrap_or_default()
+        )
+    } else {
+        "Open your merge request as usual.".to_owned()
+    };
+    let fkey = key_no
+        .map(crate::model::task_key)
+        .unwrap_or_else(|| feature.to_owned());
+    // Named only when it has an agent: a task id is no one to `tell`.
+    let ask = owner
+        .map(|owner| {
+            format!(
+                ", whose feature owner is the agent \"{owner}\": it planned the order of the \
+                 feature's tickets and knows how they fit. Ask it about how your work fits the \
+                 feature with `fleet agent tell \"{owner}\" \"...\"`."
+            )
+        })
+        .unwrap_or_else(|| ".".to_owned());
+    Ok(format!(
+        "\n\n{key} is part of the feature {root} ({fkey}){ask} {lands}"
+    ))
+}
+
+/// A feature's ticket started (`roadmap::start`): its task is the member's.
+pub async fn member_started(o: &Orchestrator, feature: &str, key: &str, task: &str) -> Result<()> {
+    sqlx::query(
+        "update feature_members set state = 'started', task_id = $3, updated_at = now()
+          where feature_task = $1 and jira_key = $2 and state in ('planned', 'held', 'released')",
+    )
+    .bind(feature)
+    .bind(key)
+    .bind(task)
+    .execute(&o.db)
+    .await?;
+    Ok(())
+}
+
+/// The fleet's features for the web UI (the board's strip, a project's list): each with its
+/// tickets as the Project Card shows them. Agents' and Jira's words are text the page shows as
+/// text.
+pub async fn list_json(o: &Orchestrator, project: Option<&str>) -> Result<Value> {
+    // One query, since the board polls it: each feature with its tickets and what waits on the
+    // owner, aggregated by Postgres.
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        i64,
+        sqlx::types::Json<Value>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "select f.task_id, f.project, f.root_key, f.state, coalesce(i.summary, f.root_key),
+                t.key_no, a.name,
+                (select count(*) from human_items h where h.task_id = f.task_id and h.state = 'open'),
+                coalesce((select json_agg(json_build_object('key', m.jira_key, 'state', m.state,
+                                                            'by', ma.name)
+                                          order by m.wave, m.position)
+                            from feature_members m
+                            left join tasks mt on mt.id = m.task_id
+                            left join agents ma on ma.id = mt.agent_id
+                           where m.feature_task = f.task_id and m.state <> 'dropped' and m.mine),
+                         '[]'::json)
+           from features f join tasks t on t.id = f.task_id
+           left join agents a on a.id = t.agent_id
+           left join lateral (select summary from jira_issues
+                               where project = f.project and jira_key = f.root_key
+                                 and gone_at is null limit 1) i on true
+          where ($1::text is null or f.project = $1) and f.state <> 'retired'
+          order by f.created_at desc limit 50",
+    )
+    .bind(project)
+    .fetch_all(&o.db)
+    .await?;
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(task, project, root, state, title, key_no, owner, needs_you, members)| {
+                json!({
+                    "task": task, "key": key_no.map(crate::model::task_key), "project": project,
+                    "root": root, "title": title, "state": state, "owner": owner,
+                    "needs_you": needs_you, "members": members.0,
+                })
+            },
+        )
+        .collect();
+    Ok(json!({"features": out}))
+}
+
+/// One feature for its page: its plan in waves, each ticket with where it stands and what it
+/// waits on, others' tickets it waits on, its milestones, and the plan that waits for the owner.
+pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
+    let task = o
+        .task(id)
+        .await?
+        .with_context(|| format!("no feature {id}"))?;
+    let f = get(o, &task.id)
+        .await?
+        .with_context(|| format!("{} is not a feature", task.key()))?;
+    let spec: Option<Spec> = f
+        .plan
+        .as_ref()
+        .and_then(|p| serde_json::from_value(p.0.clone()).ok());
+    let owner: Option<(String, String)> =
+        sqlx::query_as("select id, name from agents where id = $1")
+            .bind(task.agent_id.as_deref().unwrap_or_default())
+            .fetch_optional(&o.db)
+            .await?;
+    type MemberRow = (
+        String,
+        i32,
+        String,
+        bool,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let members: Vec<MemberRow> = sqlx::query_as(
+        "select m.jira_key, m.wave, m.state, m.mine, m.why, m.task_id, t.key_no, t.status,
+                a.name, i.summary, i.status
+           from feature_members m
+           left join tasks t on t.id = m.task_id
+           left join agents a on a.id = t.agent_id
+           left join jira_issues i on i.project = m.project and i.jira_key = m.jira_key and i.gone_at is null
+          where m.feature_task = $1 and m.state <> 'dropped'
+          order by m.wave, m.position",
+    )
+    .bind(&task.id)
+    .fetch_all(&o.db)
+    .await?;
+    let deps: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "select jira_key, on_key, why, outside from feature_deps where feature_task = $1",
+    )
+    .bind(&task.id)
+    .fetch_all(&o.db)
+    .await?;
+    let outside: Vec<(String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "select x.jira_key, x.who, x.why, i.summary, i.status_category
+           from feature_outside x
+           -- Someone else's ticket may be of another Jira project: a key names its project.
+           left join lateral (select summary, status_category from jira_issues
+                               where jira_key = x.jira_key and gone_at is null limit 1) i on true
+          where x.feature_task = $1 order by x.jira_key",
+    )
+    .bind(&task.id)
+    .fetch_all(&o.db)
+    .await?;
+    // The plan that waits for the owner, if one does: its card is where they approve it.
+    let plan_item: Option<i64> = sqlx::query_scalar(
+        "select id from human_items where task_id = $1 and kind = 'plan' and state = 'open'
+          order by id desc limit 1",
+    )
+    .bind(&task.id)
+    .fetch_optional(&o.db)
+    .await?;
+    let root_title: Option<String> = sqlx::query_scalar(
+        "select summary from jira_issues where project = $1 and jira_key = $2 and gone_at is null",
+    )
+    .bind(&f.project)
+    .bind(&f.root_key)
+    .fetch_optional(&o.db)
+    .await?;
+    Ok(json!({
+        "task": task.id, "key": task.key(), "project": f.project, "root": f.root_key,
+        "title": root_title, "state": f.state, "area": f.area, "plan_version": f.plan_version,
+        "draft": f.draft.is_some(), "plan_item": plan_item,
+        "owner": owner.map(|(id, name)| json!({"id": id, "name": name})),
+        "branching": spec.as_ref().map(|s| json!(s.branching)),
+        "waves": spec.as_ref().map(|s| json!(s.waves)).unwrap_or(json!([])),
+        "milestones": spec.as_ref().map(|s| json!(s.milestones)).unwrap_or(json!([])),
+        "members": members.iter().map(|(k, wave, state, mine, why, task_id, key_no, status, by, title, jira)| json!({
+            "key": k, "wave": wave, "state": state, "mine": mine, "why": why, "title": title,
+            "jira_status": jira, "by": by,
+            "task": task_id.as_ref().map(|t| json!({"id": t, "key": key_no.map(crate::model::task_key), "status": status})),
+            "waits_on": deps.iter().filter(|d| &d.0 == k).map(|d| json!({"key": d.1, "why": d.2, "outside": d.3})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "outside": outside.iter().map(|(k, who, why, title, cat)| json!({
+            "key": k, "who": who, "why": why, "title": title, "done": cat.as_deref() == Some("done"),
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 /// The feature owner's own tools.

@@ -11668,6 +11668,123 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await;
     assert!(o.task(&task_id).await.unwrap().unwrap().plan_approved);
 
+    // 3b. Its tickets go on the roadmap in its plan's order: the first wave's on this sprint,
+    //     released (nothing blocks it), the second's on the next, held behind its blockers (the
+    //     first ticket and someone else's). Neither is ever the roadmap's own suggestion.
+    crate::roadmap::tick(o).await.unwrap();
+    let placed: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "select jira_key, state, origin, task_id from roadmap_items
+          where feature_task = $1 order by jira_key",
+    )
+    .bind(&task_id)
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    let (first, second) = (&placed[0], &placed[1]);
+    assert_eq!(first.0, mine1);
+    assert!(
+        matches!(first.1.as_str(), "approved" | "started"),
+        "the first wave is released: {placed:?}"
+    );
+    assert_eq!((second.0.as_str(), second.1.as_str()), (mine2, "held"));
+    assert_eq!(second.2.as_deref(), Some("feature"));
+    let member_state: String = sqlx::query_scalar(
+        "select state from feature_members where feature_task = $1 and jira_key = $2",
+    )
+    .bind(&task_id)
+    .bind(mine2)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(member_state, "held");
+    // Started in its window: its task is told whose feature it is part of.
+    if let Some(t) = &first.3 {
+        let t = o.task(t).await.unwrap().unwrap();
+        assert!(
+            t.brief.contains("is part of the feature") && t.brief.contains(ROOT),
+            "{}",
+            t.brief
+        );
+        tasks::owner_stop(o, &t.id).await.unwrap();
+    }
+    // The orchestrator may not start a feature's ticket on its own.
+    let e = call_as(
+        o,
+        crate::model::BRAIN_AGENT,
+        crate::model::BRAIN_TASK,
+        "create_task",
+        json!({"project": "demo", "title": "x", "brief": "x", "ticket": mine2}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("belongs to feature"), "{e}");
+    // Nor may the owner plan one by hand: the feature places it, in its plan's order.
+    let sprint_now = crate::roadmap::current_sprint(o).await.unwrap();
+    let (status, refused) = api_post_status(
+        o,
+        "/api/roadmap",
+        json!({"op": "plan", "body": {"tickets": [{"project": "demo", "key": mine2}],
+                                      "sprint": sprint_now.id}}),
+    )
+    .await;
+    assert_ne!(status, 200, "{refused}");
+    assert!(
+        refused.to_string().contains("part of a feature"),
+        "{refused}"
+    );
+    // Its blockers finish (the first ticket and someone else's, done in Jira): the second is
+    // released, and the first, done before it started, comes off the roadmap.
+    sqlx::query("update jira_issues set status_category = 'done' where jira_key = any($1)")
+        .bind(vec![mine1, theirs])
+        .execute(db)
+        .await
+        .unwrap();
+    crate::roadmap::tick(o).await.unwrap();
+    let states: Vec<(String, String)> = sqlx::query_as(
+        "select jira_key, state from feature_members where feature_task = $1 order by jira_key",
+    )
+    .bind(&task_id)
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        states,
+        vec![
+            (mine1.to_owned(), "done".to_owned()),
+            (mine2.to_owned(), "released".to_owned())
+        ]
+    );
+    let second_row: String = sqlx::query_scalar(
+        "select state from roadmap_items where feature_task = $1 and jira_key = $2",
+    )
+    .bind(&task_id)
+    .bind(mine2)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(second_row, "approved");
+    if first.3.is_none() {
+        let first_row: String = sqlx::query_scalar(
+            "select state from roadmap_items where feature_task = $1 and jira_key = $2",
+        )
+        .bind(&task_id)
+        .bind(mine1)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(
+            first_row, "skipped",
+            "nothing starts for a ticket already done"
+        );
+    }
+    // The feature's page reads it all.
+    let page = api_get(o, &format!("/api/features/{task_id}")).await;
+    assert_eq!(page["members"].as_array().unwrap().len(), 2, "{page}");
+    assert_eq!(page["outside"][0]["key"], theirs);
+    let cards = api_get(o, "/api/features?project=demo").await;
+    assert_eq!(cards["features"][0]["task"], task_id.as_str(), "{cards}");
+
     // 4. The orchestrator sees the feature, may not run one, and proposes others to the owner,
     //    who alone may start them.
     let listed = call_as(
