@@ -2,6 +2,8 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { HoverCard } from '@/components/ui/hover-card'
+import { IconButton } from '@/components/ui/icon-button'
+import { Copy01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { Row, Stack, Text } from '@/components/fx/layout'
 import { TaskLink, useTaskPeek } from '../../peek'
 import * as api from '../../api'
@@ -19,6 +21,8 @@ import { VIEW_PARAM } from './attachment-viewer'
  * page, a ticket in Jira in a tab of its own — and Ctrl+click opens it in a new tab, as any link
  * does. A code that names nothing stays text: a word shaped like a key (UTF-8, SHA-256) is asked
  * about and, naming no ticket, left as it is.
+ *
+ * Its card has a button that copies the code itself, to send it on (a chat, a ticket, a commit).
  *
  * The codes on a page are looked up together, in one request, and kept a minute; a card opened
  * after that is looked up again (a question gets answered, a check fires).
@@ -158,16 +162,66 @@ function besideOf(card: RefCard): string | null {
 const whenOf = (at: string) =>
   new Date(at).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
+/**
+ * Puts a text on the clipboard. Without the Clipboard API (a page not served securely, a denied
+ * permission) a selected hidden field and the older copy command stand in; `false` if neither did.
+ */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.cssText = 'position:fixed;opacity:0;pointer-events:none'
+    document.body.appendChild(area)
+    area.select()
+    let ok = false
+    try {
+      ok = document.execCommand('copy')
+    } catch {
+      ok = false
+    }
+    area.remove()
+    return ok
+  }
+}
+
+/** Copies the code, and says for a moment that it did (or that it could not). */
+function CopyCode({ code }: { code: string }) {
+  const [said, setSaid] = useState<'copied' | 'failed' | null>(null)
+  useEffect(() => {
+    if (!said) return
+    const t = window.setTimeout(() => setSaid(null), 1400)
+    return () => window.clearTimeout(t)
+  }, [said])
+  const label = said === 'copied' ? 'Copied' : said === 'failed' ? 'Could not copy: select the code instead' : `Copy ${code}`
+  return (
+    <IconButton
+      size="sm"
+      icon={said === 'copied' ? Tick02Icon : Copy01Icon}
+      label={label}
+      className="fx-ref__copy"
+      data-copied={said === 'copied' || undefined}
+      onClick={() => void copyText(code).then((ok) => setSaid(ok ? 'copied' : 'failed'))}
+    />
+  )
+}
+
 function Preview({ card }: { card: RefCard }) {
   return (
     <Stack gap="2" className="fx-ref__card">
-      <Row gap="2">
-        <Badge tone={card.tone} size="sm">
-          {card.code}
-        </Badge>
-        <Text size="1" tone="muted">
-          {KINDS[card.kind] ?? card.kind}
-        </Text>
+      <Row gap="2" justify="between" wrap={false}>
+        <Row gap="2">
+          <Badge tone={card.tone} size="sm">
+            {card.code}
+          </Badge>
+          <Text size="1" tone="muted">
+            {KINDS[card.kind] ?? card.kind}
+          </Text>
+        </Row>
+        <CopyCode code={card.code} />
       </Row>
       <Text size="2" weight="medium" as="div" className="fx-ref__title">
         {card.title}
@@ -293,6 +347,9 @@ const css = /* css */ `
   outline-offset: 1px;
 }
 .fx-ref__card { font-style: normal; white-space: normal; }
+/* Pulled into the card's padding, so the button's square adds no height to the header row. */
+.fx-ref__copy { flex: none; margin: -6px -6px -6px 0; }
+.fx-ref__copy[data-copied] { color: var(--aui-success, #1e8a4f); }
 .fx-ref__title, .fx-ref__detail {
   overflow-wrap: anywhere;
   display: -webkit-box;

@@ -7,6 +7,12 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Copy a code from its card.** The card a code shows on hover (F-, Q-, A- and the other fleet
+  codes, and Jira keys such as BIOINS-4052) has a copy button beside the code, which puts the code
+  itself on the clipboard and shows a tick for a moment.
+
+## v0.2.46 — 2026-12-07
+
 - **Jira tickets are codes too.** A ticket's key written anywhere the fleet's codes are links
   (BIOINS-4052, DAP-12, in a question, its options, a session, the history) is now one: resting the
   pointer on it shows the ticket's title, status, type and assignee from the fleet's copy of Jira,
