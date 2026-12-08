@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use fleet_proto::{Body, ToolResult};
 use serde_json::{Value, json};
@@ -60,17 +60,19 @@ pub(crate) fn shown(p: &Value) -> &Value {
 /// joined with ", ", as Claude's own form sends it.
 ///
 /// From the web each question comes keyed by its place in the list (the page has only the redacted
-/// copy, whose words may differ), or by its own words, with `{"picked": [labels], "text": ...}`, a
-/// list of labels, or one string (a label, or an answer of one's own). A label is matched against
-/// the real options and then the shown ones, so a pick of a redacted label still names the real
-/// option. Triage and Telegram answer a single question with a choice or a text.
+/// copy, whose words may differ), or by its own words, with `{"picked": [...], "text": ...}`, a
+/// list of picks, or one string (a label, or an answer of one's own). The page picks an option by
+/// its place, since two labels can read the same once redacted; a label is matched against the
+/// real options and then the shown ones, so a pick of a redacted label still names the real
+/// option. A single-select question takes one pick. Triage and Telegram answer a single question
+/// with a choice or a text.
 fn question_answers(
     qs: &[Value],
     shown_qs: &Value,
     ans: Answer,
 ) -> Result<(serde_json::Map<String, Value>, String)> {
-    // Per question: its place, the options picked, and the owner's own words.
-    let mut given: Vec<(usize, Vec<String>, String)> = Vec::new();
+    // Per question: its place, the options picked (by their place), and the owner's own words.
+    let mut given: Vec<(usize, Vec<usize>, String)> = Vec::new();
     match ans {
         Answer::Questions(m) => {
             for (key, v) in m {
@@ -79,41 +81,59 @@ fn question_answers(
                     .position(|q| q["question"] == key.as_str())
                     .or_else(|| key.parse::<usize>().ok().filter(|i| *i < qs.len()))
                     .with_context(|| format!("there is no question {}", clip(&key, 60)))?;
-                let labels = |v: &Value| -> Vec<String> {
+                ensure!(
+                    !given.iter().any(|(at, ..)| *at == i),
+                    "{} is answered twice",
+                    clip(&key, 60)
+                );
+                // An option by its place (what the page sends: two labels can read the same once
+                // redacted), or by its label.
+                let one = |x: &Value| -> Result<usize> {
+                    match x {
+                        Value::Number(n) => n
+                            .as_u64()
+                            .map(|j| j as usize)
+                            .filter(|j| qs[i]["options"].get(*j).is_some())
+                            .with_context(|| format!("there is no option {n}")),
+                        Value::String(s) => option_of(qs, shown_qs, i, s)
+                            .with_context(|| format!("there is no option {}", clip(s, 60))),
+                        _ => bail!("an option is its place or its label"),
+                    }
+                };
+                let many = |v: &Value| -> Result<Vec<usize>> {
                     match v {
-                        Value::String(s) => vec![s.clone()],
-                        Value::Array(a) => a
-                            .iter()
-                            .filter_map(|x| x.as_str().map(str::to_owned))
-                            .collect(),
-                        _ => vec![],
+                        Value::Array(a) => a.iter().map(one).collect(),
+                        Value::Null => Ok(vec![]),
+                        x => Ok(vec![one(x)?]),
                     }
                 };
                 let (picked, text) = match &v {
                     Value::Object(o) => (
-                        labels(&o.get("picked").cloned().unwrap_or(Value::Null)),
+                        many(o.get("picked").unwrap_or(&Value::Null))?,
                         o.get("text")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
                     ),
-                    Value::Array(_) => (labels(&v), String::new()),
+                    Value::Array(_) => (many(&v)?, String::new()),
                     // One string: a label if it is one, else the owner's own answer.
-                    Value::String(s) if option_of(qs, shown_qs, i, s).is_some() => {
-                        (vec![s.clone()], String::new())
-                    }
-                    Value::String(s) => (vec![], s.clone()),
+                    Value::String(s) => match option_of(qs, shown_qs, i, s) {
+                        Some(j) => (vec![j], String::new()),
+                        None => (vec![], s.clone()),
+                    },
                     _ => bail!("answer {} with options or words", clip(&key, 60)),
                 };
+                ensure!(
+                    picked.len() <= 1 || qs[i]["multiSelect"] == true,
+                    "{} takes one option",
+                    clip(&key, 60)
+                );
                 given.push((i, picked, text));
             }
         }
         Answer::Choice(c) if qs.len() == 1 => {
-            let label = qs[0]["options"][c]["label"]
-                .as_str()
-                .context("no such option")?
-                .to_owned();
-            given.push((0, vec![label], String::new()));
+            ensure!(qs[0]["options"].get(c).is_some(), "no such option");
+            given.push((0, vec![c], String::new()));
         }
         Answer::Text(t) if qs.len() == 1 => given.push((0, vec![], t)),
         _ => bail!("answer the questions on the web page"),
@@ -124,9 +144,7 @@ fn question_answers(
         let text = text.trim();
         let mut real = Vec::new();
         let mut seen = Vec::new();
-        for label in &picked {
-            let j = option_of(qs, shown_qs, i, label)
-                .with_context(|| format!("there is no option {}", clip(label, 60)))?;
+        for j in picked {
             let real_label = qs[i]["options"][j]["label"].as_str().unwrap_or_default();
             real.push(real_label.to_owned());
             seen.push(
@@ -1815,10 +1833,22 @@ mod tests {
         assert_eq!(a["Gate with token abc?"], "Design MR");
         assert_eq!(a["Which parts?"], "A8");
 
-        // Nothing given, an option that is not there, a question that is not there.
+        // As the page sends a pick: by its place, so two labels redacted alike stay apart.
+        let (a, summary) = web(json!({"0": {"picked": [1], "text": ""},
+                                       "1": {"picked": [0, 1], "text": "both"}}))
+        .unwrap();
+        assert_eq!(a["Gate with token abc?"], "Wait for abc");
+        assert_eq!(a["Which parts?"], "A5, A8 — both");
+        assert!(!summary.contains("abc"), "{summary}");
+
+        // Nothing given, an option or a question that is not there, two picks for a question
+        // that takes one, the same question twice.
         assert!(web(json!({"0": {"picked": [], "text": ""}})).is_err());
         assert!(web(json!({"0": {"picked": ["Start now"]}})).is_err());
+        assert!(web(json!({"0": {"picked": [5]}})).is_err());
         assert!(web(json!({"7": "Design MR"})).is_err());
+        assert!(web(json!({"0": {"picked": [0, 1]}})).is_err());
+        assert!(web(json!({"0": "Design MR", "Gate with token abc?": "Design MR"})).is_err());
     }
 
     #[test]

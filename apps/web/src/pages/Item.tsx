@@ -97,12 +97,12 @@ function FeaturePlan({ snap }: { snap: FeaturePlanSnap }) {
 
 /// One question's answer: the options picked and the owner's own words, either or both (a pick
 /// with details).
-type Given = { picked: string[]; text: string }
+type Given = { picked: number[]; text: string }
 
 /// Answers to an `AskUserQuestion`, keyed the way the server wants them: the item's id, then the
 /// question's place in the list (this page has only the redacted copy, whose words may differ
-/// from Claude's), then what was given. The server maps the labels back itself, so nothing here
-/// needs to know the real options.
+/// from Claude's), then what was given, an option by its place (two can read the same once redacted).
+/// The server maps them to the real options itself, so nothing here needs to know those.
 type Answers = Record<number, Record<string, Given>>
 
 function Questions({ item, answers, set }: { item: ItemT; answers: Answers; set: (a: Answers) => void }) {
@@ -116,8 +116,8 @@ function Questions({ item, answers, set }: { item: ItemT; answers: Answers; set:
         const given = answers[item.id]?.[qi] ?? { picked: [], text: '' }
         const picked = given.picked
         const put = (next: Given) => set({ ...answers, [item.id]: { ...(answers[item.id] ?? {}), [qi]: next } })
-        const pick = (label: string, on: boolean) =>
-          put({ ...given, picked: multi ? (on ? [...picked, label] : picked.filter((p) => p !== label)) : [label] })
+        const pick = (at: number, on: boolean) =>
+          put({ ...given, picked: multi ? (on ? [...picked, at] : picked.filter((p) => p !== at)) : [at] })
         return (
           <Card key={qi}>
             <CardHeader title={<RefText text={text} />} titleAs="h3" />
@@ -131,18 +131,18 @@ function Questions({ item, answers, set }: { item: ItemT; answers: Answers; set:
                         variant="card"
                         label={str(o.label)}
                         description={str(o.description) ? <RefText text={str(o.description)} /> : undefined}
-                        checked={picked.includes(str(o.label))}
-                        onChange={(e) => pick(str(o.label), e.currentTarget.checked)}
+                        checked={picked.includes(oi)}
+                        onChange={(e) => pick(oi, e.currentTarget.checked)}
                       />
                     ))}
                   </Stack>
                 ) : (
                   <RadioGroup
                     name={`q-${item.id}-${qi}`}
-                    value={picked[0] ?? ''}
-                    onChange={(v) => pick(v, true)}
-                    options={options.map((o) => ({
-                      value: str(o.label),
+                    value={picked.length > 0 ? String(picked[0]) : ''}
+                    onChange={(v) => pick(Number(v), true)}
+                    options={options.map((o, oi) => ({
+                      value: String(oi),
                       label: str(o.label),
                       // The tickets and codes an option names open from here, as anywhere else.
                       description: str(o.description) ? <RefText text={str(o.description)} /> : undefined,
@@ -227,7 +227,14 @@ export default function Item() {
     setBusy(op)
     setError(null)
     try {
-      const questions = Object.keys(answers).length > 0 ? { questions: answers } : {}
+      // A question touched and left blank (an option picked, then cleared) is not sent: it is not
+      // answered, and an empty answer would refuse the whole submission, a plan's approval with it.
+      const kept = Object.fromEntries(
+        Object.entries(answers)
+          .map(([id, qs]) => [id, Object.fromEntries(Object.entries(qs).filter(([, g]) => g.picked.length > 0 || g.text.trim()))])
+          .filter(([, qs]) => Object.keys(qs).length > 0),
+      )
+      const questions = Object.keys(kept).length > 0 ? { questions: kept } : {}
       const r = await api.act<{ done: string[] }>(path, op, { ...body, ...questions })
       setDone(r.done)
     } catch (e) {

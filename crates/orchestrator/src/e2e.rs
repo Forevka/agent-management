@@ -16455,7 +16455,7 @@ async fn lifecycle() {
         &o,
         &format!("/api/items/{}", q.id),
         json!({"op": "questions", "body": {"questions": {q.id.to_string(): {
-            "0": {"picked": ["Blue"], "text": "a deep one"}
+            "0": {"picked": [1], "text": "a deep one"}
         }}}}),
     )
     .await;
