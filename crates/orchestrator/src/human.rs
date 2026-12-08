@@ -50,6 +50,127 @@ pub(crate) fn shown(p: &Value) -> &Value {
     }
 }
 
+/// The answers to an `AskUserQuestion`, as Claude takes them (`answers`: the question's own words
+/// to one string), and the same in the words people are shown, for the item's outcome.
+///
+/// Each question is answered by options picked, by the owner's own words, or by both: a pick with
+/// details. Claude's own form offers "Other" for an answer of one's own, and an answer that is not
+/// one of the labels is how it reads that, so the details go in the same string after the labels
+/// (`Label — details`), the one form every CLI release reads. A multi-select pick is the labels
+/// joined with ", ", as Claude's own form sends it.
+///
+/// From the web each question comes keyed by its place in the list (the page has only the redacted
+/// copy, whose words may differ), or by its own words, with `{"picked": [labels], "text": ...}`, a
+/// list of labels, or one string (a label, or an answer of one's own). A label is matched against
+/// the real options and then the shown ones, so a pick of a redacted label still names the real
+/// option. Triage and Telegram answer a single question with a choice or a text.
+fn question_answers(
+    qs: &[Value],
+    shown_qs: &Value,
+    ans: Answer,
+) -> Result<(serde_json::Map<String, Value>, String)> {
+    // Per question: its place, the options picked, and the owner's own words.
+    let mut given: Vec<(usize, Vec<String>, String)> = Vec::new();
+    match ans {
+        Answer::Questions(m) => {
+            for (key, v) in m {
+                let i = qs
+                    .iter()
+                    .position(|q| q["question"] == key.as_str())
+                    .or_else(|| key.parse::<usize>().ok().filter(|i| *i < qs.len()))
+                    .with_context(|| format!("there is no question {}", clip(&key, 60)))?;
+                let labels = |v: &Value| -> Vec<String> {
+                    match v {
+                        Value::String(s) => vec![s.clone()],
+                        Value::Array(a) => a
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect(),
+                        _ => vec![],
+                    }
+                };
+                let (picked, text) = match &v {
+                    Value::Object(o) => (
+                        labels(&o.get("picked").cloned().unwrap_or(Value::Null)),
+                        o.get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ),
+                    Value::Array(_) => (labels(&v), String::new()),
+                    // One string: a label if it is one, else the owner's own answer.
+                    Value::String(s) if option_of(qs, shown_qs, i, s).is_some() => {
+                        (vec![s.clone()], String::new())
+                    }
+                    Value::String(s) => (vec![], s.clone()),
+                    _ => bail!("answer {} with options or words", clip(&key, 60)),
+                };
+                given.push((i, picked, text));
+            }
+        }
+        Answer::Choice(c) if qs.len() == 1 => {
+            let label = qs[0]["options"][c]["label"]
+                .as_str()
+                .context("no such option")?
+                .to_owned();
+            given.push((0, vec![label], String::new()));
+        }
+        Answer::Text(t) if qs.len() == 1 => given.push((0, vec![], t)),
+        _ => bail!("answer the questions on the web page"),
+    }
+    let mut answers = serde_json::Map::new();
+    let mut summary = Vec::new();
+    for (i, picked, text) in given {
+        let text = text.trim();
+        let mut real = Vec::new();
+        let mut seen = Vec::new();
+        for label in &picked {
+            let j = option_of(qs, shown_qs, i, label)
+                .with_context(|| format!("there is no option {}", clip(label, 60)))?;
+            let real_label = qs[i]["options"][j]["label"].as_str().unwrap_or_default();
+            real.push(real_label.to_owned());
+            seen.push(
+                shown_qs[i]["options"][j]["label"]
+                    .as_str()
+                    .unwrap_or(real_label)
+                    .to_owned(),
+            );
+        }
+        let compose = |labels: &[String]| match (labels.is_empty(), text.is_empty()) {
+            (true, _) => text.to_owned(),
+            (false, true) => labels.join(", "),
+            (false, false) => format!("{} — {text}", labels.join(", ")),
+        };
+        let answer = compose(&real);
+        if answer.is_empty() {
+            // Left blank: not answered, rather than answered with nothing.
+            continue;
+        }
+        answers.insert(
+            qs[i]["question"].as_str().unwrap_or_default().to_owned(),
+            Value::String(answer),
+        );
+        let question = shown_qs[i]["question"].as_str().unwrap_or("?");
+        summary.push(format!("{}: {}", clip(question, 60), compose(&seen)));
+    }
+    if answers.is_empty() {
+        bail!("pick an option or write an answer");
+    }
+    Ok((answers, summary.join("; ")))
+}
+
+/// The place of the option labelled `label` in question `i`: by its real label, else by the label
+/// people were shown (redacted).
+fn option_of(qs: &[Value], shown_qs: &Value, i: usize, label: &str) -> Option<usize> {
+    let real = qs[i]["options"].as_array()?;
+    real.iter().position(|o| o["label"] == label).or_else(|| {
+        shown_qs[i]["options"]
+            .as_array()?
+            .iter()
+            .position(|o| o["label"] == label)
+    })
+}
+
 /// What the owner is shown of an item, with everything the page needs at the top level.
 ///
 /// The kinds that come from a Claude tool call keep the call under `input`, and the owner's copy
@@ -942,30 +1063,10 @@ async fn apply(
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let answers = match ans {
-                Answer::Questions(m) => m,
-                Answer::Choice(i) if qs.len() == 1 => {
-                    let label = qs[0]["options"][i]["label"]
-                        .as_str()
-                        .context("no such option")?
-                        .to_owned();
-                    let mut m = serde_json::Map::new();
-                    m.insert(
-                        qs[0]["question"].as_str().unwrap_or_default().to_owned(),
-                        Value::String(label),
-                    );
-                    m
-                }
-                Answer::Text(t) if qs.len() == 1 => {
-                    let mut m = serde_json::Map::new();
-                    m.insert(
-                        qs[0]["question"].as_str().unwrap_or_default().to_owned(),
-                        Value::String(t),
-                    );
-                    m
-                }
-                _ => bail!("answer the questions on the web page"),
-            };
+            // Claude gets the answers keyed by its own words; people see the redacted copy: each
+            // question, and each chosen option, as `shown` has it (the owner's own words as is).
+            let shown_qs = shown(p)["questions"].clone();
+            let (answers, summary) = question_answers(&qs, &shown_qs, ans)?;
             let mut updated = p["input"].clone();
             updated["answers"] = Value::Object(answers.clone());
             reply_permission(
@@ -973,28 +1074,6 @@ async fn apply(
                 row,
                 json!({"behavior": "allow", "updatedInput": updated}),
             )?;
-            // Claude gets the answers keyed by its own words; people see the redacted copy: each
-            // question, and each chosen option, as `shown` has it (the owner's own text as is).
-            let shown_qs = &shown(p)["questions"];
-            let summary = answers
-                .iter()
-                .map(|(k, v)| {
-                    let v = v.as_str().unwrap_or_default();
-                    let i = qs.iter().position(|q| q["question"] == k.as_str());
-                    let question = i
-                        .and_then(|i| shown_qs[i]["question"].as_str())
-                        .unwrap_or("?");
-                    let answer = i
-                        .and_then(|i| {
-                            let options = qs[i]["options"].as_array()?;
-                            let j = options.iter().position(|o| o["label"] == v)?;
-                            shown_qs[i]["options"][j]["label"].as_str()
-                        })
-                        .unwrap_or(v);
-                    format!("{}: {}", clip(question, 60), answer)
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
             Ok((summary, Value::Object(answers)))
         }
         ("permission", Answer::Allow) => {
@@ -1681,6 +1760,66 @@ pub fn is_waiting(task: &TaskRow) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A question is answered by an option, the owner's own words, or an option with details;
+    /// Claude gets one string per question keyed by its own words, people the shown labels.
+    #[test]
+    fn a_question_takes_an_option_words_or_both() {
+        let qs = vec![
+            json!({"question": "Gate with token abc?", "multiSelect": false,
+                   "options": [{"label": "Design MR"}, {"label": "Wait for abc"}]}),
+            json!({"question": "Which parts?", "multiSelect": true,
+                   "options": [{"label": "A5"}, {"label": "A8"}]}),
+        ];
+        // The page's copy, with a secret redacted from the first question and an option.
+        let shown_qs = json!([
+            {"question": "Gate with token [secret]?",
+             "options": [{"label": "Design MR"}, {"label": "Wait for [secret]"}]},
+            {"question": "Which parts?", "options": [{"label": "A5"}, {"label": "A8"}]},
+        ]);
+        let web = |v: Value| {
+            question_answers(
+                &qs,
+                &shown_qs,
+                Answer::Questions(v.as_object().unwrap().clone()),
+            )
+        };
+
+        // An option with details, keyed by place; a redacted label still names the real option.
+        let (a, summary) = web(json!({
+            "0": {"picked": ["Wait for [secret]"], "text": " until Friday "},
+            "1": {"picked": ["A5", "A8"], "text": ""},
+        }))
+        .unwrap();
+        assert_eq!(a["Gate with token abc?"], "Wait for abc — until Friday");
+        assert_eq!(a["Which parts?"], "A5, A8");
+        assert!(
+            summary.contains("Wait for [secret] — until Friday"),
+            "{summary}"
+        );
+        assert!(
+            !summary.contains("abc"),
+            "people never see the secret: {summary}"
+        );
+
+        // Words alone are Claude's "Other"; a question left blank is left out.
+        let (a, _) = web(json!({"0": {"picked": [], "text": "Ask Olha first"},
+                                "1": {"picked": [], "text": "  "}}))
+        .unwrap();
+        assert_eq!(a["Gate with token abc?"], "Ask Olha first");
+        assert!(a.get("Which parts?").is_none());
+
+        // The older shapes still read: by its own words, a label or a list of them.
+        let (a, _) =
+            web(json!({"Gate with token abc?": "Design MR", "Which parts?": ["A8"]})).unwrap();
+        assert_eq!(a["Gate with token abc?"], "Design MR");
+        assert_eq!(a["Which parts?"], "A8");
+
+        // Nothing given, an option that is not there, a question that is not there.
+        assert!(web(json!({"0": {"picked": [], "text": ""}})).is_err());
+        assert!(web(json!({"0": {"picked": ["Start now"]}})).is_err());
+        assert!(web(json!({"7": "Design MR"})).is_err());
+    }
 
     #[test]
     fn same_question_is_a_rewording_not_another_question() {

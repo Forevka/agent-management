@@ -3731,6 +3731,10 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         .await
         .is_err()
     );
+    let pressed_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()")
+        .fetch_one(db)
+        .await
+        .unwrap();
     let said = crate::triage::press(o, &format!("c|{card}|0"))
         .await
         .unwrap();
@@ -3740,6 +3744,19 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         assert_eq!(r.state, "answered");
         assert_eq!(r.answer.unwrap().0["by"], "owner", "the owner's press");
     }
+    // The answers resume the agent, which finishes its task and closes its open questions: the
+    // request below comes after that, or the finish can land on it and close it (a race the
+    // finish won now and then).
+    wait_for("the agent to finish with the card's answers", || async {
+        let (finished, running): (Option<chrono::DateTime<chrono::Utc>>, bool) =
+            sqlx::query_as("select finished_at, running from tasks where id = $1")
+                .bind(&worker.id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        (!running && finished.is_some_and(|f| f > pressed_at)).then_some(())
+    })
+    .await;
     assert!(
         crate::triage::press(o, &format!("c|{card}|1"))
             .await
@@ -16432,11 +16449,20 @@ async fn lifecycle() {
         "the item API carries the questions: {q_api:#}"
     );
     assert_eq!(q_api["payload"]["tool_name"], "AskUserQuestion");
-    let mut answers = serde_json::Map::new();
-    answers.insert("Which color?".into(), json!("Blue"));
-    owner_answer(&o, q.id, Answer::Questions(answers))
-        .await
-        .unwrap();
+    // As the page sends it: the question by its place, an option picked and details of the
+    // owner's own, which reach Claude as one answer, the option's words first.
+    let done = api_post(
+        &o,
+        &format!("/api/items/{}", q.id),
+        json!({"op": "questions", "body": {"questions": {q.id.to_string(): {
+            "0": {"picked": ["Blue"], "text": "a deep one"}
+        }}}}),
+    )
+    .await;
+    assert!(
+        done.to_string().contains("Which color?: Blue — a deep one"),
+        "{done}"
+    );
 
     // 2. Plan approval.
     let plan = wait_for("plan item", || open_item(&db, &task.id, "plan")).await;
@@ -16597,7 +16623,10 @@ async fn lifecycle() {
         "plan",
         "new tasks start in plan mode"
     );
-    assert_eq!(find("answers")["answers"]["Which color?"], "Blue");
+    assert_eq!(
+        find("answers")["answers"]["Which color?"],
+        "Blue — a deep one"
+    );
     assert_eq!(find("plan_decision")["decision"]["behavior"], "allow");
     assert_eq!(
         find("control_seen")["request"]["mode"],

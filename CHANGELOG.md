@@ -7,6 +7,15 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Answer a question in your own words, or add details to an option.** Every question on its
+  page (an agent's `AskUserQuestion`, such as a feature owner's, and an `ask`) has a text box
+  under its options: written alone it is your answer (Claude's "Other"); with an option picked it
+  goes with it as details, and the agent reads `Option — your words`. A picked option can be
+  cleared to answer in words alone. This also fixes the web form for `AskUserQuestion`, which
+  sent each pick as a list where Claude expects a string.
+
+## v0.2.47 — 2026-12-08
+
 - **Copy a code from its card.** The card a code shows on hover (F-, Q-, A- and the other fleet
   codes, and Jira keys such as BIOINS-4052) has a copy button beside the code, which puts the code
   itself on the clipboard and shows a tick for a moment.

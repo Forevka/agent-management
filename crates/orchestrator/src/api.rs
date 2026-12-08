@@ -1445,8 +1445,9 @@ async fn item_answer(
     if let Some(map) = a.body["questions"].as_object() {
         for (qid, answers) in map {
             let qid: i64 = qid.parse().context("question id")?;
-            // Keyed by the question's own text, as `Answer::Questions` expects, so the server
-            // maps the owner's picks back to the real option labels.
+            // Each question by its place in the list (or its own words), with the options picked
+            // and the owner's own words; `human::question_answers` maps the picks back to the
+            // real option labels.
             let picked = answers.as_object().cloned().unwrap_or_default();
             done.push(human::answer(&o, qid, Answer::Questions(picked), human::By::Owner).await?);
         }
@@ -1457,7 +1458,15 @@ async fn item_answer(
             s(&a.body, "feedback").context("write feedback to request changes")?,
         )),
         ("ask", "answer") => Some(match (s(&a.body, "text"), a.body["choice"].as_u64()) {
-            (Some(t), _) => Answer::Text(t),
+            // An option with details of the owner's own: one answer, the option's words first,
+            // as an `AskUserQuestion` pick with details reads (`human::question_answers`).
+            (Some(t), Some(c)) => {
+                let label = it.payload.0["options"][c as usize]
+                    .as_str()
+                    .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "no such option".into()))?;
+                Answer::Text(format!("{label} — {}", t.trim()))
+            }
+            (Some(t), None) => Answer::Text(t),
             (None, Some(c)) => Answer::Choice(c as usize),
             _ => {
                 return Err(ApiError(
