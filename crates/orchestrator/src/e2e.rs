@@ -9740,13 +9740,18 @@ async fn clone_waits_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         },
     )
     .await;
-    assert!(
-        task_notes(db, &waiting.id, "note")
-            .await
-            .iter()
-            .any(|n| n.contains("cloning it failed on e2e-node-3") && n.contains("Retry")),
-        "the task's page says the clone failed and how to retry"
-    );
+    // The note is posted after the task is queued again, so it is waited for, not read once.
+    wait_for(
+        "the task's page says the clone failed and how to retry",
+        || async {
+            task_notes(db, &waiting.id, "note")
+                .await
+                .iter()
+                .any(|n| n.contains("cloning it failed on e2e-node-3") && n.contains("Retry"))
+                .then_some(())
+        },
+    )
+    .await;
     let page = api_get(o, &format!("/api/nodes/{node}")).await;
     let doomed = page["assignments"]
         .as_array()
