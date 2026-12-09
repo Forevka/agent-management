@@ -5191,12 +5191,26 @@ async fn external_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat
         .unwrap_err();
     assert!(e.to_string().contains("finished task"), "{e}");
 
-    // A merge request out and no agent on it: on review, though nobody said so.
+    // A merge request linked and nobody following it (no wakeup for its next check): a task that
+    // reviewed someone else's MR and let go, not one out for review.
     sqlx::query("insert into task_links (task_id, kind, ref, added_by) values ('demo-IDLE', 'mr', '!77', $1)")
         .bind(&agent)
         .execute(db)
         .await
         .unwrap();
+    let (_, idle) = board().await;
+    assert_eq!(idle["external"], Value::Null, "{idle}");
+    // Followed (a wakeup armed for its next check) and no agent on it: on review, though nobody
+    // said so.
+    sqlx::query(
+        "insert into wakeups (task_id, note, kind, fires_at, created_by, expires_at)
+         values ('demo-IDLE', 'check !77', 'timer', now() + interval '1 day', $1,
+                 now() + interval '2 days')",
+    )
+    .bind(&agent)
+    .execute(db)
+    .await
+    .unwrap();
     let (_, idle) = board().await;
     let x = &idle["external"];
     assert_eq!(
@@ -16937,6 +16951,20 @@ async fn lifecycle() {
             .cloned()
     })
     .await;
+    // It reopens the finished task, and the agent is told to finish it again, once (F-2516).
+    let heard: Vec<String> = sqlx::query_scalar(
+        "select data from task_events where task_id = $1 and kind = 'in' and data like '%one more coat%'",
+    )
+    .bind(&task.id)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(
+        heard
+            .iter()
+            .any(|d| d.matches(tasks::REOPENED_NOTE).count() == 1),
+        "{heard:?}"
+    );
     let task = o.task(&task.id).await.unwrap().unwrap();
     assert_eq!(task.session_id, follow_session, "same Claude session");
     assert_ne!(task.run_id, first_run, "new run");

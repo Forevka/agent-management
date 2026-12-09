@@ -1709,6 +1709,30 @@ async fn deliver_locked(
     } else {
         text
     };
+    // A finished task this text reopens: its agent is told to finish it again, or it is left
+    // open on the owner's board after a turn that only posted (F-2516). Only a task that is done,
+    // so a text handed back and delivered again, to a task running by then, never carries it
+    // twice; and not one that finishes otherwise: the fleet's own sessions, a planner's estimate
+    // (resumed for its review) and a workflow (done between its runs, each ending with
+    // `workflow-finish`).
+    let reopens = task.status == status::DONE
+        && !crate::model::is_builtin_task(&task.id)
+        && !task.is_estimate()
+        && !text.contains(REOPENED_NOTE)
+        && !sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from workflows where task_id = $1)",
+        )
+        .bind(&task.id)
+        .fetch_one(&o.db)
+        .await?;
+    let text = if reopens {
+        format!(
+            "{text}\n\n({REOPENED_NOTE}: once this is done, `fleet agent complete` again with \
+             what it changed.)"
+        )
+    } else {
+        text
+    };
     let send = |task: &TaskRow, text: String| -> Result<bool> {
         let (true, Some(node), Some(run_id)) = (task.running, &task.node_id, &task.run_id) else {
             return Ok(false);
@@ -1775,6 +1799,9 @@ async fn deliver_locked(
         }
     }
 }
+
+/// How the note on a text that reopens a finished task begins (see [`deliver_locked`]).
+pub(crate) const REOPENED_NOTE: &str = "This reopens your finished task";
 
 /// The agent's own questions (`ask`, `--fyi` ones too: the board shows any open item) of this
 /// task still waiting on the owner, oldest first.

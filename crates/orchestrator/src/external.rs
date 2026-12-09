@@ -9,8 +9,9 @@
 //!
 //! Who says so: the task's agent (it knows whom it waits for), the orchestrator for any task, or
 //! the owner from the web. One case needs nobody to say it: a task with a merge or pull request
-//! linked that no agent is working on is out for review, which is how an agent following its MR
-//! spends the time between checks. That one is inferred, and a wait someone set wins over it.
+//! linked that no agent is working on, with a wakeup armed for its next check, is out for review,
+//! which is how an agent following its MR spends the time between checks. That one is inferred,
+//! and a wait someone set wins over it.
 //!
 //! A wait is a statement about now, so it lapses when the task finishes: only one set after the
 //! task last finished counts (`tasks.finished_at`), and only while the task is open. Nothing has
@@ -228,7 +229,10 @@ pub(crate) async fn of_tasks(
     )> = sqlx::query_as(
         // Only an open task waits, and only on what was said since it last finished. The
         // inference is the state an agent following its MR leaves between checks: the task is
-        // still its (`running`), nobody is at work on it, and a review is linked.
+        // still its (`running`), nobody is at work on it, a review is linked, and a wakeup is
+        // armed for the next check. Without the wakeup nobody is following anything: a task that
+        // reviewed someone else's MR and let go after a follow-up without completing is not out
+        // for review (F-2516).
         "select t.id, w.kind, w.note, w.set_by, w.since, t.updated_at,
                 (select string_agg(l.ref, ', ' order by l.id) from task_links l
                   where l.task_id = t.id and l.kind in ('mr', 'pr')),
@@ -241,7 +245,9 @@ pub(crate) async fn of_tasks(
             and (w.kind is not null
                  or (t.status = 'running'
                      and exists (select 1 from task_links l
-                                  where l.task_id = t.id and l.kind in ('mr', 'pr'))))",
+                                  where l.task_id = t.id and l.kind in ('mr', 'pr'))
+                     and exists (select 1 from wakeups k
+                                  where k.task_id = t.id and k.state in ('armed', 'drafting'))))",
     )
     .bind(ids)
     .fetch_all(&o.db)

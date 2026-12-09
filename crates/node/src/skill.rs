@@ -173,8 +173,11 @@ question:
   Questions go through `fleet agent ask`, never a post.
 - `fleet agent complete - <<'EOF'` then the summary, then `EOF`: finish with what changed,
   where (branch/MR, and whether it was merged) and how it was tested. The task's page notes it as done.
-  Your session stays resumable for follow-ups. Work that went out as a merge request completes
-  when it is merged, not when it is opened (see *Following your merge request*).
+  Your session stays resumable for follow-ups. A follow-up (the owner's or the orchestrator's
+  message) reopens a finished task, so once the work it asked for is done, `complete` again with what
+  that follow-up changed. A post alone leaves the task open on the owner's board. Work that went
+  out as a merge request completes when it is merged, not when it is opened (see *Following your
+  merge request*).
 - `fleet agent workflow-finish - [--schedule every:15m|every:30m|every:1h|every:6h|daily:HH:MM] <<'EOF'`
   then a short summary of what this does, then `EOF`: use this **instead of** `complete` when
   your brief asked you to set up a workflow (a standing automation), or the owner asked you to

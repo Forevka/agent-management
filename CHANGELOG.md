@@ -7,6 +7,17 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **A follow-up to a finished task ends with the task finished again.** A message the owner or
+  the orchestrator sends to a done task reopens it. The agent now hears, with the message, to
+  `complete` again once that work is done. Before, an agent that only posted its result left the
+  task open on the board, as F-2516 (a code review) was after its re-review. This doesn't apply
+  to workflows, planners' estimates or the fleet's own sessions. The agents' skill says the same.
+- **External approval shows only a merge request that is really being followed.** A task is
+  inferred to be "On CR" only when an agent following its merge request has a wakeup armed for
+  the next check. A task that reviewed someone else's MR and let go no longer lands there.
+
+## v0.2.49 — 2026-12-09
+
 - **Move a feature's tickets between sprints.** A feature's page (`/features/<task>`) lists its
   tickets wave by wave with the sprint each is due in (this one, the next, or later), where the
   plan and Jira put it, and what it still waits on. A **Move** menu on each ticket, and **Move
