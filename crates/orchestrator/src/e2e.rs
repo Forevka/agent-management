@@ -11818,6 +11818,29 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
             .unwrap()
             .contains(&("demo".to_owned(), mine2.to_owned()))
     );
+    // Planned by hand while off the plan, it is the owner's like any ticket: no longer the
+    // feature's, so the feature never holds it again.
+    api_post(
+        o,
+        "/api/roadmap",
+        json!({"op": "plan", "body": {"tickets": [{"project": "demo", "key": mine2}],
+                                      "sprint": next_now.id}}),
+    )
+    .await;
+    crate::roadmap::tick(o).await.unwrap();
+    let mine_now: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "select state, feature_task, origin from roadmap_items
+          where jira_key = $1 and sprint_id = $2",
+    )
+    .bind(mine2)
+    .bind(next_now.id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        mine_now,
+        ("approved".to_owned(), None, Some("owner".to_owned()))
+    );
     feature_act("restore", None).await;
     assert_eq!(member_state().await, "planned");
     // Started now: on this sprint and released, though what it waits on is not done.

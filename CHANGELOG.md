@@ -13,7 +13,10 @@ below is one release. How to add to this file is in `CLAUDE.md`
   wave** on each wave, puts tickets into this sprint, the next, or a later one, back where the
   plan puts them, **Start now** (released at once, without waiting for its blockers or the wave's
   limit), or **Remove from the plan** (listed under "Off the plan", with Put back). A move made
-  there outranks both the plan and Jira.
+  there outranks both the plan and Jira. A started ticket whose task failed or was stopped can
+  also be removed, so the tickets that wait on it stop waiting. A ticket you took off the plan
+  and then plan by hand on the roadmap becomes an ordinary roadmap ticket; the feature no longer
+  holds it.
 - **A feature follows Jira when Jira is sooner.** A ticket that Jira has in an earlier sprint than
   the feature's plan (for example, moved into the active sprint) moves up in the feature too. A
   later Jira sprint never holds back what the plan has scheduled. A ticket still starts only once

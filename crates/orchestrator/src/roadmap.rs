@@ -959,6 +959,13 @@ pub async fn plan_tickets_pinned(
         )
         .await?;
         if !moved.is_empty() {
+            if matches!(pin, Pin::At(Some(_))) {
+                notes.push(format!(
+                    "a feature's ticket goes where its feature places it in {}, not in the window \
+                     it was dropped on",
+                    target.name()
+                ));
+            }
             let fkey = o.task(&feature).await?.map_or(feature.clone(), |t| t.key());
             notes.push(format!(
                 "{} {} with {} ({fkey}), which starts {} once what {} on is done",
@@ -1176,6 +1183,17 @@ pub(crate) async fn plan_into(
             .bind(kept)
             .bind(at.map(|a| a.0))
             .bind(at.map(|a| a.1))
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Planned by the owner, not a feature (one they took off its plan, say): a row it reused
+        // is no longer that feature's, so the feature neither holds it nor briefs its task.
+        if held_for.is_none() {
+            sqlx::query(
+                "update roadmap_items set feature_task = null, origin = 'owner'
+                  where id = $1 and (feature_task is not null or origin = 'feature')",
+            )
+            .bind(kept)
             .execute(&mut *tx)
             .await?;
         }

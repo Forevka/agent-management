@@ -1126,13 +1126,14 @@ pub(crate) async fn placements(
         bool,
         Option<String>,
         Option<String>,
-        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::NaiveDate>,
         Option<i32>,
         Option<String>,
     );
+    // A Jira sprint's first day in the fleet's time zone, which is what its sprints are dated in.
     let rows: Vec<Row> = sqlx::query_as(
         "select m.jira_key, m.state, m.mine, m.sprint_target, m.sprint_pin, m.start_now,
-                sp.name, sp.state, sp.starts_at, r.sprint_id, r.state
+                sp.name, sp.state, (sp.starts_at at time zone $3)::date, r.sprint_id, r.state
            from feature_members m
            left join jira_issues i on i.project = m.project and i.jira_key = m.jira_key
                                   and i.gone_at is null
@@ -1147,6 +1148,7 @@ pub(crate) async fn placements(
     )
     .bind(feature)
     .bind(vec![current.id, next.id])
+    .bind(&o.cfg.secretary.timezone)
     .fetch_all(&o.db)
     .await?;
     Ok(rows
@@ -1168,7 +1170,7 @@ pub(crate) async fn placements(
                 let plan_due = target.unwrap_or(0) + since;
                 let jira_due = match js_state.as_deref() {
                     Some("active") => Some(0),
-                    Some("future") => js_start.map(|t| sprints_from(current, t.date_naive())),
+                    Some("future") => js_start.map(|d| sprints_from(current, d)),
                     _ => None,
                 };
                 let due = match pin {
@@ -1250,12 +1252,13 @@ pub async fn owner_move(
         .task(id)
         .await?
         .with_context(|| format!("no feature {id}"))?;
-    let f = get(o, &task.id)
-        .await?
-        .with_context(|| format!("{} is not a feature", task.key()))?;
     let said = {
         let lock = o.task_lock("~roadmap");
         let _held = lock.lock().await;
+        // Read under the lock: a tick that held it may have just put the feature to sleep.
+        let f = get(o, &task.id)
+            .await?
+            .with_context(|| format!("{} is not a feature", task.key()))?;
         let current = crate::roadmap::current_sprint(o).await?;
         let (moved, notes) = move_locked(o, &f, keys, mv, actor, &current).await?;
         ensure!(!moved.is_empty(), "{}", notes.join("; "));
@@ -1301,25 +1304,54 @@ pub(crate) async fn move_locked(
     }
     let keys: Vec<String> = keys.iter().map(|k| k.trim().to_uppercase()).collect();
     ensure!(!keys.is_empty(), "name at least one ticket");
-    let rows: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "select jira_key, state from feature_members where feature_task = $1 and jira_key = any($2)",
-    )
-    .bind(&f.task_id)
-    .bind(&keys)
-    .fetch_all(&o.db)
-    .await?
-    .into_iter()
-    .collect();
+    // Each with whether it is the owner's own, and how its task (if it started) ended.
+    let rows: HashMap<String, (String, bool, Option<String>)> =
+        sqlx::query_as::<_, (String, String, bool, Option<String>)>(
+            "select m.jira_key, m.state, m.mine, t.status from feature_members m
+               left join tasks t on t.id = m.task_id
+              where m.feature_task = $1 and m.jira_key = any($2)",
+        )
+        .bind(&f.task_id)
+        .bind(&keys)
+        .fetch_all(&o.db)
+        .await?
+        .into_iter()
+        .map(|(k, s, mine, status)| (k, (s, mine, status)))
+        .collect();
+    // Only a ticket of the plan as it is now goes back on it: one a re-plan left out has no wave.
+    let in_plan: HashSet<String> = f
+        .plan
+        .as_ref()
+        .and_then(|p| serde_json::from_value::<Spec>(p.0.clone()).ok())
+        .map(|s| s.members.into_iter().map(|m| m.key).collect())
+        .unwrap_or_default();
     let (mut ok, mut notes) = (Vec::new(), Vec::new());
     for k in &keys {
-        match (rows.get(k).map(String::as_str), mv) {
-            (None, _) => notes.push(format!("{k} is not one of {}'s tickets", f.root_key)),
-            (Some("dropped"), Move::Restore) => ok.push(k.clone()),
-            (Some(_), Move::Restore) => notes.push(format!("{k} is on the plan already")),
-            (Some("dropped"), _) => notes.push(format!("{k} is off the plan: put it back first")),
-            (Some("started"), _) => notes.push(format!("{k} is being worked on already")),
-            (Some("done"), _) => notes.push(format!("{k} is done")),
-            (Some(_), _) => ok.push(k.clone()),
+        let Some((state, mine, status)) = rows.get(k) else {
+            notes.push(format!("{k} is not one of {}'s tickets", f.root_key));
+            continue;
+        };
+        // A started ticket whose task failed or was stopped holds its dependants back for good:
+        // the owner may take it off the plan.
+        let given_up = matches!(
+            status.as_deref(),
+            Some(crate::model::status::FAILED | crate::model::status::STOPPED)
+        );
+        match (state.as_str(), mv) {
+            _ if !mine => notes.push(format!(
+                "{k} is someone else's ticket, which {} only waits on",
+                f.root_key
+            )),
+            ("dropped", Move::Restore) if in_plan.contains(k) => ok.push(k.clone()),
+            ("dropped", Move::Restore) => {
+                notes.push(format!("{k} is not in {}'s plan any more", f.root_key))
+            }
+            (_, Move::Restore) => notes.push(format!("{k} is on the plan already")),
+            ("dropped", _) => notes.push(format!("{k} is off the plan: put it back first")),
+            ("started", Move::Drop) if given_up => ok.push(k.clone()),
+            ("started", _) => notes.push(format!("{k} is being worked on already")),
+            ("done", _) => notes.push(format!("{k} is done")),
+            _ => ok.push(k.clone()),
         }
     }
     if ok.is_empty() {
@@ -1331,20 +1363,23 @@ pub(crate) async fn move_locked(
         Move::StartNow => (Some(current.starts_on), true),
         Move::Plan | Move::Drop | Move::Restore => (None, false),
     };
-    let state_sql = match mv {
-        Move::Drop => "'dropped'",
-        Move::Restore => "'planned'",
-        _ => "state",
+    // A fixed fragment per move, never anything the request said; the states it may move from are
+    // checked again in the statement.
+    let (state_sql, from): (&str, &[&str]) = match mv {
+        Move::Drop => ("'dropped'", &["planned", "held", "released", "started"]),
+        Move::Restore => ("'planned'", &["dropped"]),
+        _ => ("state", &["planned", "held", "released"]),
     };
     sqlx::query(&format!(
         "update feature_members set sprint_pin = $3, start_now = $4, state = {state_sql},
                 updated_at = now()
-          where feature_task = $1 and jira_key = any($2)"
+          where feature_task = $1 and jira_key = any($2) and state = any($5)"
     ))
     .bind(&f.task_id)
     .bind(&ok)
     .bind(pin)
     .bind(start_now)
+    .bind(from)
     .execute(&mut *tx)
     .await
     .map_err(|e| match &e {
@@ -1354,17 +1389,39 @@ pub(crate) async fn move_locked(
         }
         _ => anyhow::Error::from(e),
     })?;
-    if mv == Move::Drop {
-        // Its place on the roadmap goes too, unless its work began there.
-        sqlx::query(
-            "update roadmap_items set state = 'skipped'
-              where feature_task = $1 and jira_key = any($2) and task_id is null
-                and state in ('held', 'approved')",
-        )
-        .bind(&f.task_id)
-        .bind(&ok)
-        .execute(&mut *tx)
-        .await?;
+    match mv {
+        // Its place on the roadmap goes too, unless its work began there, and is no longer the
+        // feature's: planned again by hand, it is the owner's like any ticket.
+        Move::Drop => {
+            sqlx::query(
+                "update roadmap_items set state = 'skipped', feature_task = null, origin = 'owner'
+                  where feature_task = $1 and jira_key = any($2) and task_id is null
+                    and state in ('held', 'approved')",
+            )
+            .bind(&f.task_id)
+            .bind(&ok)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Moved while released (the owner started it now, then changed their mind): held again,
+        // and released only as its blockers and the wave allow.
+        Move::Sprint(_) | Move::Plan => {
+            sqlx::query(
+                "with back as (
+                     update roadmap_items set state = 'held'
+                      where feature_task = $1 and jira_key = any($2) and state = 'approved'
+                        and task_id is null
+                     returning jira_key)
+                 update feature_members set state = 'held', updated_at = now()
+                  where feature_task = $1 and state = 'released'
+                    and jira_key in (select jira_key from back)",
+            )
+            .bind(&f.task_id)
+            .bind(&ok)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Move::StartNow | Move::Restore => {}
     }
     if woken {
         sqlx::query("update features set state = 'active', updated_at = now() where task_id = $1")
@@ -1586,9 +1643,14 @@ async fn release_one(
     // the next sprint would hold a slot for days without running: held again until its sprint.
     sqlx::query(
         "with back as (
-             update roadmap_items set state = 'held'
-              where feature_task = $1 and sprint_id = $2 and state = 'approved' and task_id is null
-             returning jira_key)
+             update roadmap_items r set state = 'held'
+              where r.feature_task = $1 and r.sprint_id = $2 and r.state = 'approved'
+                and r.task_id is null
+                -- Only a live member's: a row the owner took back for themselves is theirs.
+                and exists (select 1 from feature_members m
+                             where m.feature_task = $1 and m.jira_key = r.jira_key
+                               and m.state in ('held', 'released'))
+             returning r.jira_key)
          update feature_members set state = 'held', updated_at = now()
           where feature_task = $1 and state = 'released' and jira_key in (select jira_key from back)",
     )
@@ -1922,9 +1984,16 @@ pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
         "select m.jira_key, i.summary from feature_members m
            left join jira_issues i on i.project = m.project and i.jira_key = m.jira_key
                                   and i.gone_at is null
-          where m.feature_task = $1 and m.state = 'dropped' order by m.wave, m.position",
+          where m.feature_task = $1 and m.state = 'dropped' and m.jira_key = any($2)
+          order by m.wave, m.position",
     )
     .bind(&task.id)
+    // Only tickets of the plan as it is: one a re-plan left out cannot go back on it.
+    .bind(
+        spec.as_ref()
+            .map(|s| s.members.iter().map(|m| m.key.clone()).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    )
     .fetch_all(&o.db)
     .await?;
     let done_member: HashSet<&str> = members

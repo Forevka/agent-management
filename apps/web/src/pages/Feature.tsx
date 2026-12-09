@@ -229,6 +229,9 @@ export default function Feature() {
 /** A ticket can be moved while it has not started (or finished) yet. */
 const movable = (m: Member) => m.mine && ['planned', 'held', 'released'].includes(m.state)
 
+/** Started, but its task failed or was stopped: it holds what waits on it back until removed. */
+const givenUp = (m: Member) => m.mine && m.state === 'started' && ['failed', 'stopped'].includes(m.task?.status ?? '')
+
 /** `S-2 · 7 Dec – 20 Dec`, or the days alone for a sprint not made yet. */
 const sprintText = (s: SprintT) => (s.name ? `${s.name} · ${s.span}` : s.span)
 
@@ -288,12 +291,26 @@ function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown>
       disabled: one ? one.start_now : false,
       onSelect: () => void act('start_now', keys),
     },
+    // One ticket at a time: a whole wave gone at one slip of the pointer is too much.
+    ...(one
+      ? [
+          {
+            label: 'Remove from the plan',
+            description: 'The feature no longer runs it; you can put it back',
+            danger: true,
+            divider: true,
+            onSelect: () => void act('drop', keys),
+          },
+        ]
+      : []),
+  ]
+  /** A started ticket whose task failed or was stopped: it can only come off the plan. */
+  const giveUp = (m: Member): DropdownMenuItem[] => [
     {
       label: 'Remove from the plan',
-      description: 'The feature no longer runs it',
+      description: 'Its task ended without finishing; what waits on it stops waiting',
       danger: true,
-      divider: true,
-      onSelect: () => void act('drop', keys),
+      onSelect: () => void act('drop', [m.key]),
     },
   ]
   const waves = f.waves.length ? f.waves : [{ id: 'plan', label: '', keys: [], parallel: 1 }]
@@ -365,11 +382,11 @@ function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown>
                       </Text>
                     )}
                   </Stack>
-                  {running && movable(m) && (
+                  {running && (movable(m) || givenUp(m)) && (
                     <DropdownMenu
                       align="end"
                       title={m.key}
-                      items={menu([m.key], m)}
+                      items={movable(m) ? menu([m.key], m) : giveUp(m)}
                       trigger={({ triggerProps }) => (
                         <Button size="sm" variant="ghost" loading={busy} aria-label={`Move ${m.key}`} {...triggerProps}>
                           Move
