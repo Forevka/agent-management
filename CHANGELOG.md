@@ -7,6 +7,28 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **A session that only waits no longer takes a node's slot.** A node's limit (`max agents`)
+  now counts the sessions at work. A session that answered and waits for its next message (an
+  agent waiting on a review, CI, a colleague) doesn't count once it has been quiet for 5
+  minutes, until it works again. When a node needs its place for a new run, the orchestrator
+  closes the session that has been idle longest. That is what the node does on its own after 30
+  minutes, and the next message resumes it. A session that left a background job running, or
+  is still planning, counts and isn't closed. A node that seemed full of waiting agents now
+  takes new work, so a project may grow another agent (up to `FLEET_MAX_AGENTS_PER_PROJECT`)
+  where its tasks used to queue.
+- **A node updates without waiting for idle sessions.** Before, an agent waiting on a review
+  could keep its node on the old release for half an hour. So did every session that needs a
+  node on the orchestrator's release (a feature owner's, triage's, a planner's). Now, when a
+  queued task (a feature owner's, triage's) waits for a node to update, the orchestrator closes
+  that node's idle sessions. A planner's estimate isn't a queued task, so it still waits for
+  the node. A node with a new release ready also closes them itself (from this release on, so
+  from the update after it).
+- **The queue note says when a task waits for a node to update.** A feature owner's task held
+  for a node that hasn't updated yet said "Waiting for a node with project …: assign it". It now
+  says which node it waits for, and that the task starts once that node has updated.
+
+## v0.2.50 — 2026-12-09
+
 - **The feature's case shows each wave's sprint and moves it.** On a feature's page, each wave
   in the case diagram is named with its sprint ("Wave 2 · S-2 · …"). It has a **Move** button
   for its tickets that haven't started. Each ticket not started yet shows its sprint under its

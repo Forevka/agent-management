@@ -558,6 +558,15 @@ async fn dispatch_locked(
         })
         .collect();
     if candidates.is_empty() {
+        // A node that runs the project but is behind this release cannot take a session that
+        // needs it level (a feature owner's, a planner's, triage's): it is updating, which it
+        // does once its sessions are done with their turns, so its idle ones are closed for it.
+        let behind = behind_nodes(task, &nodes);
+        for n in &behind {
+            if let Err(e) = hurry_update(o, n).await {
+                tracing::warn!("closing idle sessions on {} failed: {e:#}", n.name);
+            }
+        }
         // The task waits (with the message kept) until a node with the project connects; the
         // owner is told once per wait, not once per message. A wait starts at the last dispatch
         // (or the task's creation), and the note is marked in the transcript.
@@ -584,10 +593,21 @@ async fn dispatch_locked(
                 .execute(&o.db)
                 .await?;
             }
+            // Telling the owner to assign the project to a node that is only updating would send
+            // them to fix what is not broken.
+            let behind: Vec<&str> = behind.iter().map(|n| n.name.as_str()).collect();
             // A clone that failed holds the project off that node until the owner retries: say
             // so, rather than send them to assign what is assigned.
             let failed = crate::node_projects::failed_on(o, &task.project).await?;
-            Some(if failed.is_empty() {
+            Some(if !behind.is_empty() {
+                format!(
+                    "⏳ Waiting for {} to update to {}: this session runs only on a node level with \
+                     the orchestrator. A node updates once its sessions finish their turns (the idle \
+                     ones are closed for it), and this starts then.",
+                    esc(&behind.join(", ")),
+                    esc(fleet_proto::BUILD_VERSION)
+                )
+            } else if failed.is_empty() {
                 format!(
                     "⏳ Waiting for a node with project <b>{}</b>: assign it to a node on the node's page \
                      in the web UI (with the project's repository URL set, the node clones it), or run \
@@ -775,6 +795,11 @@ async fn dispatch_locked(
             Some("⏳ Queued: the chosen node just left the fleet.".into()),
         )
         .await;
+    }
+    // The node may have had room only by closing sessions that wait idle (see `node_load`). A
+    // failure here costs a slot for a while, never the run.
+    if let Err(e) = make_room(o, node, &task.id).await {
+        tracing::warn!("freeing a slot on {} failed: {e:#}", node.name);
     }
     // The run is now this task's; remember it as history. A run row outlives the task's
     // `run_id`, which only ever holds the current one, so the owner can look back at the
@@ -1036,28 +1061,197 @@ pub(crate) fn stable_reason(reason: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-/// Every node with the number of agent runs it is assigned (from our own bookkeeping, which is
+/// Every node with the number of its agent slots taken (from our own bookkeeping, which is
 /// current even before the node reports back), and the projects it would clone for a task
 /// (`NodeRow::clonable`), which is what lets placement ask `NodeRow::can_run`.
+///
+/// A slot is taken by a live session at work. One that answered and waits for its next message
+/// (an agent waiting on a review, on CI, on a colleague) holds a process and nothing else: it is
+/// not counted, and a dispatch that needs its place closes it ([`make_room`]), as the node itself
+/// would after `FLEET_IDLE_EXIT_MINUTES`. Its next message resumes it.
 pub(crate) async fn node_load(o: &Orchestrator) -> Result<Vec<(NodeRow, i64)>> {
     let nodes: Vec<NodeRow> = sqlx::query_as("select * from nodes")
         .fetch_all(&o.db)
         .await?;
     let mut clonable = crate::node_projects::clonable(o).await?;
+    let live = live_sessions(o, None).await?;
+    let idle = idle_sessions(o, &live).await?;
     let mut out = Vec::with_capacity(nodes.len());
     for mut n in nodes {
         n.clonable = clonable.remove(&n.id).unwrap_or_default();
-        let load: i64 =
-            // The fleet's own sessions (brain, secretary, retrospective) mostly wait; they take
-            // no slot, or a node that hosts them would have fewer for real work.
-            sqlx::query_scalar("select count(*) from tasks where node_id = $1 and running and id <> all($2)")
-                .bind(&n.id)
-                .bind(crate::model::BUILTIN_TASKS)
-                .fetch_one(&o.db)
-                .await?;
+        let load = live
+            .iter()
+            .filter(|s| s.node == n.id && !idle.contains_key(&s.task))
+            .count() as i64;
         out.push((n, load));
     }
     Ok(out)
+}
+
+/// A live session of a task (not the fleet's own), as placement reads it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct Live {
+    task: String,
+    node: String,
+    dispatched: Option<DateTime<Utc>>,
+    run: Option<String>,
+}
+
+/// The live sessions of tasks, on `node` or on every node. The fleet's own sessions (brain,
+/// secretary, retrospective, triage) mostly wait; they take no slot, or a node that hosts them
+/// would have fewer for real work, and they are never closed for one.
+async fn live_sessions(o: &Orchestrator, node: Option<&str>) -> Result<Vec<Live>> {
+    Ok(sqlx::query_as(
+        "select id as task, node_id as node, dispatched_at as dispatched, run_id as run from tasks
+          where running and node_id is not null and ($1::text is null or node_id = $1)
+            and id <> all($2)",
+    )
+    .bind(node)
+    .bind(crate::model::BUILTIN_TASKS)
+    .fetch_all(&o.db)
+    .await?)
+}
+
+/// How long a session must have been quiet after its answer to count as idle. Right after a
+/// `result` Claude may already be on its next turn (a message that came in mid-turn, which it
+/// takes after the answer, or a background job's notice) before it prints a whole line of it;
+/// minutes of nothing is a session that waits.
+const IDLE_AFTER_SECS: f64 = 300.0;
+
+/// True for a session (`k`, a task) that must not be taken for idle although its last turn
+/// ended: its last line in or out is younger than `$2` seconds; its task is planning (closing it
+/// would end the task as stopped); or its current run started a background job that has not said
+/// it ended (Claude's `task_started`, closed by its `task_notification` or a `task_updated` with
+/// a final status). An agent may end its turn while a job runs, and Claude takes its notice as
+/// the next turn. Only the task's latest 2 000 lines are looked through for a job.
+/// Interpolated into a query, never with anything but this text.
+const NOT_IDLE: &str = "(
+    k.status = 'planning'
+    or (select r.at from task_events r where r.task_id = k.id and r.kind in ('in', 'out')
+         order by r.id desc limit 1) > now() - make_interval(secs => $2)
+    or exists (
+    select 1 from task_events s
+     where s.task_id = k.id and s.kind = 'out' and s.at >= k.dispatched_at
+       and s.id >= coalesce((select x.id from task_events x where x.task_id = k.id
+                              order by x.id desc offset 2000 limit 1), 0)
+       and left(s.data, 64) like '{\"type\":\"system\",\"subtype\":\"task!_started\"%' escape '!'
+       and not exists (
+         select 1 from task_events e
+          where e.task_id = k.id and e.kind = 'out' and e.id > s.id
+            and (left(e.data, 64) like '{\"type\":\"system\",\"subtype\":\"task!_notification\"%' escape '!'
+                 or (left(e.data, 64) like '{\"type\":\"system\",\"subtype\":\"task!_updated\"%' escape '!'
+                     and e.data ~ '\"status\":\"(completed|failed|killed|stopped)\"'))
+            and strpos(e.data, '\"task_id\":\"' || substring(s.data from '\"task_id\":\"([^\"]+)\"') || '\"') > 0)))";
+
+/// Which of these live sessions are idle: answered, quiet since for [`IDLE_AFTER_SECS`], with
+/// nothing sent in since and nothing of theirs running in the background. With when each
+/// answered.
+async fn idle_sessions(
+    o: &Orchestrator,
+    live: &[Live],
+) -> Result<std::collections::HashMap<String, DateTime<Utc>>> {
+    let ids: Vec<String> = live.iter().map(|s| s.task.clone()).collect();
+    let turns = crate::stuck::turns(o, &ids).await?;
+    let answered: std::collections::HashMap<String, DateTime<Utc>> = live
+        .iter()
+        .filter_map(
+            |s| match crate::stuck::doing(true, s.dispatched, turns.get(&s.task)) {
+                crate::stuck::Doing::Idle(Some(at)) => Some((s.task.clone(), at)),
+                _ => None,
+            },
+        )
+        .collect();
+    if answered.is_empty() {
+        return Ok(answered);
+    }
+    let busy: Vec<String> = sqlx::query_scalar(&format!(
+        "select k.id from tasks k where k.id = any($1) and {NOT_IDLE}"
+    ))
+    .bind(answered.keys().cloned().collect::<Vec<_>>())
+    .bind(IDLE_AFTER_SECS)
+    .fetch_all(&o.db)
+    .await?;
+    Ok(answered
+        .into_iter()
+        .filter(|(id, _)| !busy.contains(id))
+        .collect())
+}
+
+/// Keeps `node` within its slots now that `task` claimed a run there: idle sessions (see
+/// [`node_load`]) are closed, the longest idle first, until the live sessions fit. Returns the
+/// tasks whose sessions it closed.
+pub(crate) async fn make_room(o: &Orchestrator, node: &NodeRow, task: &str) -> Result<Vec<String>> {
+    let live = live_sessions(o, Some(&node.id)).await?;
+    let over = live.len() as i64 - i64::from(node.max_agents.max(1));
+    if over <= 0 {
+        return Ok(vec![]);
+    }
+    close_idle(o, node, &live, task, Some(over as usize)).await
+}
+
+/// Closes the idle sessions of a node that is behind this release, so that it can update: it
+/// does so only once nothing runs on it, and until it has, it cannot take a session that needs a
+/// node level with the orchestrator (a feature owner's, a planner's, triage's). A node on this
+/// release or newer closes them itself while an update waits; an older one waits for its idle
+/// watchdog. Returns the tasks whose sessions it closed.
+pub(crate) async fn hurry_update(o: &Orchestrator, node: &NodeRow) -> Result<Vec<String>> {
+    let live = live_sessions(o, Some(&node.id)).await?;
+    close_idle(o, node, &live, "", None).await
+}
+
+/// Closes up to `limit` (every one, with `None`) of the idle sessions among `live` on `node`,
+/// the longest idle first, never `except`'s. Closing one is what the node's idle watchdog does:
+/// its input is closed, it exits having lost nothing, and its next message resumes it.
+///
+/// Each is checked again under its task's lock, taken only if free (`try_lock`: the caller may
+/// hold another task's lock and an agent's, and the order is task, then agent), so a message
+/// being delivered to it is never cut off: the stop goes out first, the delivery then finds the
+/// session gone (`Undelivered`) and resumes it. The stop names the run checked, so a run started
+/// since is never the one closed.
+async fn close_idle(
+    o: &Orchestrator,
+    node: &NodeRow,
+    live: &[Live],
+    except: &str,
+    limit: Option<usize>,
+) -> Result<Vec<String>> {
+    let mut idle: Vec<(String, DateTime<Utc>)> = idle_sessions(o, live)
+        .await?
+        .into_iter()
+        .filter(|(id, _)| id != except)
+        .collect();
+    idle.sort_by_key(|(_, at)| *at);
+    let mut closed = vec![];
+    for (id, _) in idle {
+        if limit.is_some_and(|n| closed.len() >= n) {
+            break;
+        }
+        let Some(seen) = live.iter().find(|s| s.task == id) else {
+            continue;
+        };
+        let lock = o.task_lock(&id);
+        let Ok(_held) = lock.try_lock() else {
+            continue;
+        };
+        let Some(t) = o.task(&id).await? else {
+            continue;
+        };
+        let same_run = t.running && t.run_id == seen.run && t.node_id.as_deref() == Some(&node.id);
+        if !same_run
+            || !idle_sessions(o, std::slice::from_ref(seen))
+                .await?
+                .contains_key(&id)
+        {
+            continue;
+        }
+        tracing::info!(task = %id, node = %node.name, "closing an idle session to free its slot");
+        // One that cannot be told keeps its slot a while longer; the others are still closed.
+        match stop_run(o, &t, true) {
+            Ok(()) => closed.push(id),
+            Err(e) => tracing::warn!("closing the idle session of {id} failed: {e:#}"),
+        }
+    }
+    Ok(closed)
 }
 
 /// Marks a run that never started (it could not be prepared, or the node could not start it)
@@ -1357,6 +1551,25 @@ pub(crate) async fn build_spawn(
 /// feature owner's, whose commands an older node's CLI does not have.
 fn needs_current_node(task: &TaskRow) -> bool {
     task.is_estimate() || task.is_feature() || task.id == crate::model::TRIAGE_TASK
+}
+
+/// The online nodes that run `task`'s project and are offered this release (`releases`: an
+/// older release that reads the offer; never a hand build), when only a node level with this
+/// release may take the task: what it waits for, until they update. A node that is not offered
+/// it is not waited for, and its sessions are left alone.
+fn behind_nodes<'a>(task: &TaskRow, nodes: &'a [(NodeRow, i64)]) -> Vec<&'a NodeRow> {
+    if !needs_current_node(task) {
+        return vec![];
+    }
+    nodes
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|n| {
+            n.online
+                && n.can_run(&task.project)
+                && crate::releases::should_offer(fleet_proto::BUILD_VERSION, &n.app_version)
+        })
+        .collect()
 }
 
 /// Whether a Claude command (after its program) has `flag`, alone or as `flag=value`.
@@ -2233,11 +2446,13 @@ pub async fn dispatch_queued(o: &Arc<Orchestrator>) {
         Ok(q) => q,
         Err(e) => return tracing::warn!("listing queued tasks failed: {e:#}"),
     };
+    // Read again only after a dispatch, which is what changes it.
+    let Ok(mut nodes) = node_load(o).await else {
+        return;
+    };
+    // Each behind node's idle sessions are closed once a pass, however many tasks wait for it.
+    let mut hurried: Vec<String> = vec![];
     for task in queued {
-        // Only retry when it can start now, so the topic is not spammed with queue notes.
-        let Ok(nodes) = node_load(o).await else {
-            return;
-        };
         // Asked without `grow`, so this only reports whether an agent is free right now: the
         // dispatch below does the growing. Retrying a task that cannot start would re-post its
         // queue note every round.
@@ -2262,10 +2477,28 @@ pub async fn dispatch_queued(o: &Arc<Orchestrator>) {
                         || (!crate::disk::held(n, &task.project) && !crate::usage::held(n)))
             });
         if !can_run {
+            // A task that waits only for a node to update (see `hurry_update`): that node's idle
+            // sessions are what may still hold it back.
+            for n in behind_nodes(&task, &nodes)
+                .into_iter()
+                .filter(|_| has_agent)
+            {
+                if hurried.contains(&n.id) {
+                    continue;
+                }
+                hurried.push(n.id.clone());
+                if let Err(e) = hurry_update(o, n).await {
+                    tracing::warn!("closing idle sessions on {} failed: {e:#}", n.name);
+                }
+            }
             continue;
         }
         if let Err(e) = dispatch_if_queued(o, &task).await {
             tracing::warn!("dispatching {} failed: {e:#}", task.id);
+        }
+        match node_load(o).await {
+            Ok(n) => nodes = n,
+            Err(_) => return,
         }
     }
 }

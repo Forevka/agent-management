@@ -7,6 +7,7 @@
 //! closed; the orchestrator resumes it (`--resume`) when there is something new for it.
 
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -59,6 +60,9 @@ const PARTIAL_MAX: usize = 16 * 1024;
 /// After a graceful stop, how long Claude may take to finish its turn before it is killed.
 const GRACEFUL_STOP_LIMIT: Duration = Duration::from_secs(600);
 
+/// How long a session must have been quiet after its answer before an update closes it early.
+const IDLE_AFTER: Duration = Duration::from_secs(300);
+
 /// How long a session may sit idle after finishing a turn before the node closes it.
 fn idle_exit() -> Duration {
     let minutes = std::env::var("FLEET_IDLE_EXIT_MINUTES")
@@ -89,12 +93,53 @@ struct Activity {
     last: AtomicU64,
     /// The last thing Claude printed was a turn result, and no new input arrived since.
     idle: AtomicBool,
+    /// Claude's background jobs (`task_started`) that have not said they ended: an agent may end
+    /// its turn while one runs, and Claude takes its notice as the next turn, so a session with
+    /// one is not done with its work even though it answered.
+    background: Mutex<HashSet<String>>,
 }
 
 impl Activity {
     fn touch(&self, idle: bool) {
         self.last.store(now_secs(), Ordering::Relaxed);
         self.idle.store(idle, Ordering::Relaxed);
+    }
+
+    /// Notes a background job starting or ending, from a line Claude printed.
+    fn track_background(&self, line: &str) {
+        if let Some((started, id)) = background_change(line) {
+            let mut open = self.background.lock().unwrap();
+            if started {
+                open.insert(id);
+            } else {
+                open.remove(&id);
+            }
+        }
+    }
+}
+
+/// A background job starting (`true`) or ending (`false`), with its id, when `line` says so:
+/// `task_started`, then `task_notification` (or a `task_updated` with a final status) once it is
+/// over. Only a `system` line is parsed.
+fn background_change(line: &str) -> Option<(bool, String)> {
+    if !line.starts_with("{\"type\":\"system\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let id = v["task_id"].as_str()?.to_owned();
+    match v["subtype"].as_str()? {
+        "task_started" => Some((true, id)),
+        "task_notification" => Some((false, id)),
+        // Claude puts a job's new status in `patch`.
+        "task_updated"
+            if matches!(
+                v["patch"]["status"].as_str().or(v["status"].as_str()),
+                Some("completed" | "failed" | "killed" | "stopped")
+            ) =>
+        {
+            Some((false, id))
+        }
+        _ => None,
     }
 }
 
@@ -124,6 +169,19 @@ impl AgentHandle {
                 .to_string(),
             );
         }
+    }
+
+    /// Whether the session has answered and waits for its next message, quiet for
+    /// [`IDLE_AFTER`], with nothing of its own still running in the background and its input still
+    /// open: closing it loses nothing, since its next message resumes it (what the idle watchdog
+    /// does after `FLEET_IDLE_EXIT_MINUTES`). Right after an answer Claude may already be on its
+    /// next turn (a message that came in mid-turn) before it prints a whole line of it.
+    pub fn is_idle(&self) -> bool {
+        now_secs().saturating_sub(self.activity.last.load(Ordering::Relaxed))
+            >= IDLE_AFTER.as_secs()
+            && self.activity.idle.load(Ordering::Relaxed)
+            && self.activity.background.lock().unwrap().is_empty()
+            && self.stdin.lock().unwrap().is_some()
     }
 
     /// Graceful: close stdin so Claude finishes its turn and exits. Otherwise kill the process
@@ -449,6 +507,7 @@ pub fn start(
     let activity = Arc::new(Activity {
         last: AtomicU64::new(now_secs()),
         idle: AtomicBool::new(false),
+        background: Mutex::new(HashSet::new()),
     });
     let stdout = child.stdout.take().context("no stdout")?;
     let (ev_out, act, red) = (ev.clone(), activity.clone(), redact.clone());
@@ -486,6 +545,7 @@ pub fn start(
             live.reset();
             let turn_ended = is_turn_result(&line);
             act.touch(turn_ended);
+            act.track_background(&line);
             // Whatever the turn wrote to Claude's memory is sent on now, in the background.
             if turn_ended {
                 tokio::spawn(sync_after_turn());
@@ -880,6 +940,35 @@ mod tests {
             secret_files: vec![],
             run_id: "r1".into(),
         }
+    }
+
+    #[test]
+    fn background_jobs_are_told_from_claudes_lines() {
+        // As Claude 2.1.268 prints them.
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"bk9obbx9q","tool_use_id":"toolu_1","description":"Open the MR","is_backgrounded":true,"task_type":"local_bash"}"#;
+        let ended = r#"{"type":"system","subtype":"task_notification","task_id":"bk9obbx9q","tool_use_id":"toolu_1","status":"completed","summary":"Open the MR"}"#;
+        let killed = r#"{"type":"system","subtype":"task_updated","task_id":"b2","patch":{"status":"killed"}}"#;
+        let progress = r#"{"type":"system","subtype":"task_progress","task_id":"b2"}"#;
+        let updated = r#"{"type":"system","subtype":"task_updated","task_id":"b2"}"#;
+        assert_eq!(background_change(started), Some((true, "bk9obbx9q".into())));
+        assert_eq!(background_change(ended), Some((false, "bk9obbx9q".into())));
+        assert_eq!(background_change(killed), Some((false, "b2".into())));
+        assert_eq!(background_change(progress), None);
+        assert_eq!(background_change(updated), None);
+        assert_eq!(
+            background_change(r#"{"type":"result","subtype":"success","task_id":"x"}"#),
+            None
+        );
+
+        let a = Activity {
+            last: AtomicU64::new(0),
+            idle: AtomicBool::new(true),
+            background: Mutex::new(HashSet::new()),
+        };
+        a.track_background(started);
+        assert!(!a.background.lock().unwrap().is_empty());
+        a.track_background(ended);
+        assert!(a.background.lock().unwrap().is_empty());
     }
 
     #[test]

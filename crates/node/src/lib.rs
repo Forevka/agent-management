@@ -423,6 +423,16 @@ impl Node {
                 let _ = std::fs::remove_file(&staged);
                 return Ok(());
             }
+            // A session that answered and waits for its next message (an agent waiting on a
+            // review, say) has no work to lose: it is closed now rather than after the idle
+            // watchdog's half hour, and its next message resumes it on the new release. One that
+            // left something running in the background is waited for like the rest.
+            for h in self.agents.lock().unwrap().values() {
+                if h.is_idle() {
+                    tracing::info!(agent = %h.agent_id, "closing an idle session to update");
+                    h.stop(true);
+                }
+            }
             // A run waiting for its project's clone is about to start, and a clone half done
             // would be left for the next start to clear up: both count. So does a kit being
             // applied: an exit between its renames, or in the middle of `claude plugin install`,

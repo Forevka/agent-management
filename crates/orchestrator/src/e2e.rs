@@ -11233,6 +11233,163 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     );
 }
 
+/// A node's slots are taken by sessions at work. One that answered and waits for its next
+/// message (an agent waiting on a review) holds none, unless it left a background job running,
+/// and a run that needs its place closes it, the longest idle first.
+async fn idle_slots_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
+    let node = "e2e-idle-slots-node";
+    sqlx::query(
+        "insert into nodes (id, name, online, app_version, max_agents) values ($1, $1, true, $2, 2)",
+    )
+    .bind(node)
+    .bind(fleet_proto::BUILD_VERSION)
+    .execute(db)
+    .await
+    .unwrap();
+    let min = |m: i64| chrono::Utc::now() - chrono::Duration::minutes(m);
+    // Each session's run began 30 minutes ago; its lines, oldest first.
+    let session = |id: &'static str, lines: Vec<(&'static str, &'static str, i64)>| async move {
+        let status = if id.contains("planning") {
+            "planning"
+        } else {
+            "running"
+        };
+        sqlx::query(
+            "insert into tasks (id, project, title, brief, status, running, run_id, node_id, dispatched_at)
+             values ($1, 'demo', 'Slots', 'nothing to do', $4, true, $1, $2, $3)",
+        )
+        .bind(id)
+        .bind(node)
+        .bind(min(30))
+        .bind(status)
+        .execute(db)
+        .await
+        .unwrap();
+        for (kind, data, ago) in lines {
+            sqlx::query(
+                "insert into task_events (task_id, kind, data, at) values ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(kind)
+            .bind(data)
+            .bind(min(ago))
+            .execute(db)
+            .await
+            .unwrap();
+        }
+    };
+    // Claude's own lines are compact, as the real CLI writes them (the fake writes them spaced).
+    let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"On it"}]}}"#;
+    let answered = r#"{"type":"result","subtype":"success","result":"Done for now"}"#;
+    let job = r#"{"type":"system","subtype":"task_started","task_id":"bjob1","description":"Watch CI","is_backgrounded":true}"#;
+    let job_done =
+        r#"{"type":"system","subtype":"task_notification","task_id":"bjob1","status":"completed"}"#;
+    session(
+        "slots-working",
+        vec![("in", "Do it", 29), ("out", said, 28)],
+    )
+    .await;
+    session(
+        "slots-idle-long",
+        vec![
+            ("in", "Do it", 29),
+            ("out", said, 28),
+            ("out", answered, 25),
+        ],
+    )
+    .await;
+    session(
+        "slots-idle-short",
+        vec![("in", "Do it", 29), ("out", said, 28), ("out", answered, 8)],
+    )
+    .await;
+    // Answered a minute ago: it may already be on a message that came in mid-turn.
+    session(
+        "slots-just-answered",
+        vec![("in", "Do it", 29), ("out", said, 28), ("out", answered, 1)],
+    )
+    .await;
+    // Planning, between turns: closing it would end the task as stopped.
+    session(
+        "slots-planning",
+        vec![
+            ("in", "Do it", 29),
+            ("out", said, 28),
+            ("out", answered, 20),
+        ],
+    )
+    .await;
+    session(
+        "slots-background",
+        vec![("in", "Do it", 29), ("out", job, 28), ("out", answered, 20)],
+    )
+    .await;
+    session(
+        "slots-background-over",
+        vec![
+            ("in", "Do it", 29),
+            ("out", job, 28),
+            ("out", job_done, 27),
+            ("out", answered, 26),
+        ],
+    )
+    .await;
+
+    let load = tasks::node_load(o).await.unwrap();
+    let (_, taken) = load.iter().find(|(n, _)| n.id == node).unwrap();
+    assert_eq!(
+        *taken, 4,
+        "the sessions at work, with a job in the background, just answered or planning take slots; \
+         the idle ones do not"
+    );
+
+    // A run that needs a place on the full node closes idle sessions until the live ones fit, the
+    // longest idle first: seven live with room for two, but only three are idle.
+    let row = o.node(node).await.unwrap().unwrap();
+    let closed = tasks::make_room(o, &row, "slots-working").await.unwrap();
+    assert_eq!(
+        closed,
+        [
+            "slots-background-over",
+            "slots-idle-long",
+            "slots-idle-short"
+        ],
+        "{closed:?}"
+    );
+    // A node behind this release has every idle session closed, so that it can update.
+    let mut behind = o.node(node).await.unwrap().unwrap();
+    behind.app_version = "v0.0.1".into();
+    assert_eq!(
+        tasks::hurry_update(o, &behind).await.unwrap().len(),
+        3,
+        "every idle session goes"
+    );
+    // With room to spare, nothing is closed.
+    sqlx::query("update nodes set max_agents = 7 where id = $1")
+        .bind(node)
+        .execute(db)
+        .await
+        .unwrap();
+    let row = o.node(node).await.unwrap().unwrap();
+    assert!(
+        tasks::make_room(o, &row, "slots-working")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    sqlx::query("delete from tasks where node_id = $1")
+        .bind(node)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("delete from nodes where id = $1")
+        .bind(node)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 /// A project whose only agent is busy grows another instead of queueing, up to the configured
 /// cap. A new agent has no Telegram bot and the owner is asked for none: only the orchestrator's
 /// bot posts. `Config::test()` allows three agents per project.
@@ -18129,6 +18286,7 @@ async fn lifecycle() {
     //     and the bot each new agent needs is asked of the owner with a button, not a token.
     //     After the retrospective, whose digest reads the day's tasks.
     Box::pin(growth_flow(&o, &db)).await;
+    Box::pin(idle_slots_flow(&o, &db)).await;
 
     // 24b. Planner sessions: a ticket estimated by a sealed read-only session in the project's
     //      checkout, kept out of Telegram and every list of work, and its estimate reviewed by

@@ -10,9 +10,10 @@
 //!    this build's own GitHub repository ([`fleet_proto::release_base_url`]), over https only —
 //!    and refuses it unless the hash matches;
 //! 2. runs the download with `--version` and refuses it unless it says it is that release;
-//! 3. waits until no agent is running here: [`DEADLINE`] at most, or [`OWNER_DEADLINE`] while a
-//!    run is waiting on the owner (a plan or a question), so nobody's pending approval is thrown
-//!    away by an update;
+//! 3. closes the sessions that answered and wait idle for their next message (with no background
+//!    job of theirs still running; their next message resumes them), and waits until no agent is
+//!    running here: [`DEADLINE`] at most, or [`OWNER_DEADLINE`] while a run is waiting on the owner
+//!    (a plan or a question), so nobody's pending approval is thrown away by an update;
 //! 4. renames its own running executable aside — Windows allows renaming a running exe, not
 //!    replacing it — puts the new one in its place, and exits. The supervisor starts the new one.
 //!
