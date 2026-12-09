@@ -1,5 +1,7 @@
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/dropdown-menu-clean'
 import { CaseModel, type CaseMilestone, type CaseStage, type CaseTask } from '@/components/ui/case-model'
 import { ProjectCard, type ProjectOption } from '@/components/ui/project-card'
 import { Page, PageHeader, Row, Section, Stack, Text } from '@/components/fx/layout'
@@ -31,8 +33,21 @@ type Member = {
   jira_status: string | null
   by: string | null
   task: { id: string; key: string | null; status: string | null } | null
-  waits_on: { key: string; why: string; outside: boolean }[]
+  /** `done`: finished, or a fellow ticket taken off the plan: it holds nothing back. */
+  waits_on: { key: string; why: string; outside: boolean; done: boolean }[]
+  /** The sprint it is due in: the owner's move, else the sooner of the plan's and Jira's. */
+  sprint: SprintT | null
+  plan_sprint: SprintT | null
+  /** Its Jira sprint, as Jira's text; `sooner`: it brings the ticket on before the plan would. */
+  jira_sprint: { name: string; state: string; sooner: boolean } | null
+  /** The owner moved it here (its page or the roadmap): that outranks the plan and Jira. */
+  pinned: boolean
+  start_now: boolean
+  /** The fleet sprint whose roadmap it is on, when it is on one. */
+  on_roadmap: string | null
 }
+/** A fleet sprint counted from the current one (0); one past the next has no name yet. */
+type SprintT = { offset: number; name: string | null; span: string }
 type FeatureT = {
   task: string
   key: string
@@ -49,6 +64,10 @@ type FeatureT = {
   waves: { id: string; label: string; keys: string[]; parallel: number; sprint?: string }[]
   milestones: { id: string; label: string; after: string[] }[]
   members: Member[]
+  /** Tickets the owner took off the plan. */
+  removed: { key: string; title: string | null }[]
+  /** The sprints a ticket may be moved to: the current one, the next, and a few after. */
+  sprints: SprintT[]
   outside: { key: string; who: string; why: string; title: string | null; done: boolean }[]
   /** Everything it put to the owner, newest first: what is open, and what was decided. */
   items: Item[]
@@ -198,48 +217,227 @@ export default function Feature() {
                   </Stack>
                 </Section>
               )}
-              <Section title="Its tickets">
-                <Stack gap="2">
-                  {f.members.map((m) => (
-                    <Row key={m.key} gap="3" align="start">
-                      <Text size="2" weight="medium" mono>
-                        {m.key}
-                      </Text>
-                      <Stack gap="1" style={{ flex: 1, minWidth: 0 }}>
-                        <Text size="2" breakAll>
-                          {m.title ?? m.key}
-                        </Text>
-                        <Text size="1" tone="muted" breakAll>
-                          Wave {m.wave + 1} · {STATE_TEXT[m.state] ?? m.state}
-                          {m.task && (
-                            <>
-                              {' · '}
-                              <TaskLink id={m.task.id}>{m.task.key ?? m.task.id}</TaskLink>
-                              {m.task.status ? ` ${m.task.status}` : ''}
-                            </>
-                          )}
-                          {m.waits_on.length > 0 && ` · waits on ${m.waits_on.map((w) => w.key).join(', ')}`}
-                        </Text>
-                        {m.why && (
-                          <Text size="1" tone="muted" breakAll>
-                            <RefText text={m.why} />
-                          </Text>
-                        )}
-                      </Stack>
-                    </Row>
-                  ))}
-                  {!f.members.length && (
-                    <Text size="2" tone="muted">
-                      No tickets yet: they come with its approved plan.
-                    </Text>
-                  )}
-                </Stack>
-              </Section>
+              <TicketPlan f={f} reload={state.reload} />
             </>
           )
         }}
       </Loaded>
     </Page>
+  )
+}
+
+/** A ticket can be moved while it has not started (or finished) yet. */
+const movable = (m: Member) => m.mine && ['planned', 'held', 'released'].includes(m.state)
+
+/** `S-2 · 7 Dec – 20 Dec`, or the days alone for a sprint not made yet. */
+const sprintText = (s: SprintT) => (s.name ? `${s.name} · ${s.span}` : s.span)
+
+/** The current sprint is `info`; a later one is quiet. */
+function SprintBadge({ s }: { s: SprintT }) {
+  return (
+    <Badge tone={s.offset === 0 ? 'info' : 'neutral'} dot={s.offset === 0}>
+      {s.offset === 0 ? 'This sprint' : s.offset === 1 ? 'Next sprint' : `In ${s.offset} sprints`}
+    </Badge>
+  )
+}
+
+/**
+ * The feature's tickets wave by wave, with the sprint each is due in, and the owner's moves: a
+ * wave or one ticket into a sprint (this one, the next, a later one) or back where the plan and
+ * Jira put it, started now whatever it waits on, or taken off the plan. The server decides what
+ * may move; this only offers what it would accept.
+ */
+function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown> | void }) {
+  const [busy, setBusy] = useState(false)
+  const [said, setSaid] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const act = async (op: string, keys: string[], to?: string) => {
+    if (!keys.length) return
+    setBusy(true)
+    setError(null)
+    setSaid(null)
+    try {
+      const r = await api.act<{ done: string }>(`/api/features/${encodeURIComponent(f.task)}`, op, { keys, to })
+      setSaid(r.done)
+      await reload()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const running = f.state === 'active'
+  /** The menu for some tickets: one, or every movable one of a wave. */
+  const menu = (keys: string[], one?: Member): DropdownMenuItem[] => [
+    ...f.sprints.map((s) => ({
+      label: s.offset === 0 ? 'Into this sprint' : s.offset === 1 ? 'Into the next sprint' : `In ${s.offset} sprints`,
+      description: sprintText(s),
+      checked: one ? one.pinned && one.sprint?.offset === s.offset : undefined,
+      onSelect: () => void act('move', keys, s.offset === 0 ? 'current' : s.offset === 1 ? 'next' : `+${s.offset}`),
+    })),
+    {
+      label: 'Back where the plan puts it',
+      description: 'The plan’s sprint, or its Jira sprint when that is sooner',
+      divider: true,
+      disabled: one ? !one.pinned : false,
+      onSelect: () => void act('move', keys, 'plan'),
+    },
+    {
+      label: 'Start now',
+      description: 'In this sprint at once, without waiting for what it waits on',
+      disabled: one ? one.start_now : false,
+      onSelect: () => void act('start_now', keys),
+    },
+    {
+      label: 'Remove from the plan',
+      description: 'The feature no longer runs it',
+      danger: true,
+      divider: true,
+      onSelect: () => void act('drop', keys),
+    },
+  ]
+  const waves = f.waves.length ? f.waves : [{ id: 'plan', label: '', keys: [], parallel: 1 }]
+  return (
+    <Section
+      title="Its tickets"
+      description="The sprint each starts in. Moving one here outranks both the plan and Jira; a ticket still starts only once what it waits on is done, unless you start it now."
+    >
+      <Stack gap="4">
+        {error && <ErrorNote>{error}</ErrorNote>}
+        {said && <Note tone="success">{said}</Note>}
+        {waves.map((w, n) => {
+          const list = f.members.filter((m) => m.wave === n)
+          if (!list.length) return null
+          const free = list.filter(movable).map((m) => m.key)
+          return (
+            <Stack key={w.id} gap="2">
+              <Row gap="2" justify="between">
+                <Row gap="2">
+                  <Text size="2" weight="strong">
+                    Wave {n + 1}
+                    {w.label ? ` · ${w.label}` : ''}
+                  </Text>
+                  <Text size="1" tone="muted">
+                    {w.parallel} at a time
+                  </Text>
+                </Row>
+                {running && free.length > 0 && (
+                  <DropdownMenu
+                    align="end"
+                    title={`Wave ${n + 1}: ${free.length} ${free.length === 1 ? 'ticket' : 'tickets'} not started`}
+                    items={menu(free)}
+                    trigger={({ triggerProps }) => (
+                      <Button size="sm" variant="secondary" loading={busy} {...triggerProps}>
+                        Move wave
+                      </Button>
+                    )}
+                  />
+                )}
+              </Row>
+              {list.map((m) => (
+                <Row key={m.key} gap="3" align="start" wrap={false}>
+                  <Text size="2" weight="medium" mono>
+                    <RefCode code={m.key} />
+                  </Text>
+                  <Stack gap="1" style={{ flex: 1, minWidth: 0 }}>
+                    <Text size="2" breakAll>
+                      {m.title ?? m.key}
+                    </Text>
+                    <Row gap="2">
+                      {m.state !== 'done' && m.state !== 'started' && m.sprint && <SprintBadge s={m.sprint} />}
+                      <Text size="1" tone="muted" breakAll>
+                        {m.state !== 'done' && m.state !== 'started' && m.sprint ? `${sprintText(m.sprint)} · ` : ''}
+                        {m.start_now ? 'starts now, whatever it waits on' : (STATE_TEXT[m.state] ?? m.state)}
+                        {m.pinned && !m.start_now && ' · moved by you'}
+                        {m.task && (
+                          <>
+                            {' · '}
+                            <TaskLink id={m.task.id}>{m.task.key ?? m.task.id}</TaskLink>
+                            {m.task.status ? ` ${m.task.status}` : ''}
+                          </>
+                        )}
+                      </Text>
+                    </Row>
+                    <SprintSources m={m} />
+                    {m.why && (
+                      <Text size="1" tone="muted" breakAll>
+                        <RefText text={m.why} />
+                      </Text>
+                    )}
+                  </Stack>
+                  {running && movable(m) && (
+                    <DropdownMenu
+                      align="end"
+                      title={m.key}
+                      items={menu([m.key], m)}
+                      trigger={({ triggerProps }) => (
+                        <Button size="sm" variant="ghost" loading={busy} aria-label={`Move ${m.key}`} {...triggerProps}>
+                          Move
+                        </Button>
+                      )}
+                    />
+                  )}
+                </Row>
+              ))}
+            </Stack>
+          )
+        })}
+        {!f.members.length && (
+          <Text size="2" tone="muted">
+            No tickets yet: they come with its approved plan.
+          </Text>
+        )}
+        {f.removed.length > 0 && (
+          <Stack gap="2">
+            <Text size="2" weight="strong">
+              Off the plan
+            </Text>
+            {f.removed.map((r) => (
+              <Row key={r.key} gap="3" wrap={false}>
+                <Text size="2" weight="medium" mono>
+                  <RefCode code={r.key} />
+                </Text>
+                <Text size="2" tone="muted" breakAll style={{ flex: 1, minWidth: 0 }}>
+                  {r.title ?? r.key}
+                </Text>
+                {(running || f.state === 'dormant') && (
+                  <Button size="sm" variant="ghost" loading={busy} onClick={() => void act('restore', [r.key])}>
+                    Put back
+                  </Button>
+                )}
+              </Row>
+            ))}
+          </Stack>
+        )}
+      </Stack>
+    </Section>
+  )
+}
+
+/** Where its sprint comes from, and what it still waits on: the plan, Jira, its blockers. */
+function SprintSources({ m }: { m: Member }) {
+  if (m.state === 'done' || m.state === 'started') return null
+  const open = m.waits_on.filter((w) => !w.done)
+  const parts: string[] = []
+  if (m.plan_sprint) parts.push(`plan: ${sprintText(m.plan_sprint)}`)
+  if (m.jira_sprint) parts.push(`Jira: ${m.jira_sprint.name} (${m.jira_sprint.state})${m.jira_sprint.sooner && !m.pinned ? ', sooner, so it counts' : ''}`)
+  if (m.on_roadmap) parts.push(`on the roadmap of ${m.on_roadmap}`)
+  return (
+    <Text size="1" tone="muted" breakAll>
+      {parts.join(' · ')}
+      {open.length > 0 && !m.start_now && (
+        <>
+          {parts.length > 0 && ' · '}
+          waits on{' '}
+          {open.map((w, i) => (
+            <span key={w.key}>
+              {i > 0 && ', '}
+              <RefCode code={w.key} />
+            </span>
+          ))}
+        </>
+      )}
+    </Text>
   )
 }
 

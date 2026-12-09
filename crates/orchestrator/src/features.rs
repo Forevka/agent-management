@@ -1044,6 +1044,344 @@ pub async fn member_keys(o: &Orchestrator) -> Result<HashSet<(String, String)>> 
     Ok(rows.into_iter().collect())
 }
 
+/// Where one of a feature's tickets stands on the fleet's sprints, counted from the current one
+/// (0), the next (1), and so on; before the current one is overdue, so now.
+#[derive(Debug, Clone)]
+pub(crate) struct Placement {
+    pub key: String,
+    pub state: String,
+    pub mine: bool,
+    /// When it is due: the owner's pin when they set one, else the sooner of the plan's sprint and
+    /// its Jira sprint. The plan was made from what each ticket needs, so a later Jira sprint never
+    /// holds it back; an earlier one (the owner pulled it into the active sprint) brings it on.
+    pub due: i32,
+    pub plan_due: i32,
+    pub jira_due: Option<i32>,
+    /// Its Jira sprint's name and state, as the copy has them.
+    pub jira_sprint: Option<(String, String)>,
+    pub pinned: bool,
+    pub start_now: bool,
+    /// The open sprint whose roadmap it is on for this feature (held, approved or started), and
+    /// its state there.
+    pub row: Option<(i32, String)>,
+}
+
+/// How many sprints after the current one `day` falls in (negative: before it).
+fn sprints_from(current: &crate::roadmap::SprintRow, day: chrono::NaiveDate) -> i32 {
+    (day - current.starts_on)
+        .num_days()
+        .div_euclid(current.days()) as i32
+}
+
+/// The first day of the sprint `n` sprints after the current one.
+fn sprint_start(current: &crate::roadmap::SprintRow, n: i32) -> chrono::NaiveDate {
+    current.starts_on + chrono::Duration::days(current.days() * n as i64)
+}
+
+/// The sprint `n` sprints from the current one, as the feature's page names it.
+fn sprint_json(
+    current: &crate::roadmap::SprintRow,
+    next: &crate::roadmap::SprintRow,
+    n: i32,
+) -> Value {
+    let n = n.max(0);
+    let (name, span) = match n {
+        0 => (Some(current.name()), current.span()),
+        1 => (Some(next.name()), next.span()),
+        _ => {
+            // Not made yet: only its days are known.
+            let starts_on = sprint_start(current, n);
+            let s = crate::roadmap::SprintRow {
+                id: 0,
+                starts_on,
+                ends_on: starts_on + chrono::Duration::days(current.days()),
+            };
+            (None, s.span())
+        }
+    };
+    json!({"offset": n, "name": name, "span": span})
+}
+
+/// Where each of a feature's tickets (but those dropped) is due, and where it is placed.
+pub(crate) async fn placements(
+    o: &Orchestrator,
+    feature: &str,
+    current: &crate::roadmap::SprintRow,
+    next: &crate::roadmap::SprintRow,
+) -> Result<Vec<Placement>> {
+    // The plan names its sprints from the one that was current when it was approved.
+    let approved_start: Option<chrono::NaiveDate> =
+        sqlx::query_scalar("select approved_sprint_start from features where task_id = $1")
+            .bind(feature)
+            .fetch_optional(&o.db)
+            .await?
+            .flatten();
+    let since = approved_start.map_or(0, |d| sprints_from(current, d));
+    type Row = (
+        String,
+        String,
+        bool,
+        Option<i32>,
+        Option<chrono::NaiveDate>,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<i32>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "select m.jira_key, m.state, m.mine, m.sprint_target, m.sprint_pin, m.start_now,
+                sp.name, sp.state, sp.starts_at, r.sprint_id, r.state
+           from feature_members m
+           left join jira_issues i on i.project = m.project and i.jira_key = m.jira_key
+                                  and i.gone_at is null
+           left join jira_sprints sp on sp.site = i.site and sp.sprint_id = i.sprint_id
+           left join lateral (select x.sprint_id, x.state from roadmap_items x
+                               where x.feature_task = m.feature_task and x.jira_key = m.jira_key
+                                 and x.sprint_id = any($2)
+                                 and x.state in ('held', 'approved', 'started')
+                               order by x.sprint_id limit 1) r on true
+          where m.feature_task = $1 and m.state <> 'dropped'
+          order by m.wave, m.position",
+    )
+    .bind(feature)
+    .bind(vec![current.id, next.id])
+    .fetch_all(&o.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                key,
+                state,
+                mine,
+                target,
+                pin,
+                start_now,
+                js_name,
+                js_state,
+                js_start,
+                r_id,
+                r_state,
+            )| {
+                let plan_due = target.unwrap_or(0) + since;
+                let jira_due = match js_state.as_deref() {
+                    Some("active") => Some(0),
+                    Some("future") => js_start.map(|t| sprints_from(current, t.date_naive())),
+                    _ => None,
+                };
+                let due = match pin {
+                    Some(p) => sprints_from(current, p),
+                    None => jira_due.map_or(plan_due, |j| j.min(plan_due)),
+                };
+                Placement {
+                    key,
+                    state,
+                    mine,
+                    due,
+                    plan_due,
+                    jira_due,
+                    jira_sprint: js_name.zip(js_state),
+                    pinned: pin.is_some(),
+                    start_now,
+                    row: r_id.zip(r_state),
+                }
+            },
+        )
+        .collect())
+}
+
+/// What the owner does with some of a feature's tickets: on its page, or by planning one from the
+/// roadmap. Theirs alone: an agent, the brain or a ticket's text never reaches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Move {
+    /// Into the fleet sprint this many after the current one (0 the current, 1 the next).
+    Sprint(i32),
+    /// Back where the plan and Jira put it.
+    Plan,
+    /// On the current sprint, released at once, whatever it waits on.
+    StartNow,
+    /// Off the plan: the feature no longer runs it, and the roadmap may again.
+    Drop,
+    /// Back on the plan after a drop.
+    Restore,
+}
+
+impl Move {
+    /// From the page's words: `move` with `to` (`current`, `next`, `+N`, `plan`), `start_now`,
+    /// `drop`, `restore`.
+    pub fn parse(op: &str, to: Option<&str>) -> Result<Move> {
+        Ok(match op {
+            "move" => match to.map(str::trim) {
+                Some("plan") => Move::Plan,
+                Some(s) => Move::Sprint(sprint_offset(s)?),
+                None => bail!("say where to: current, next, +N or plan"),
+            },
+            "start_now" => Move::StartNow,
+            "drop" => Move::Drop,
+            "restore" => Move::Restore,
+            other => bail!("unknown operation {other:?}"),
+        })
+    }
+
+    fn audit(self) -> Value {
+        match self {
+            Move::Sprint(n) => json!(n),
+            Move::Plan => json!("plan"),
+            Move::StartNow => json!("start_now"),
+            Move::Drop => json!("drop"),
+            Move::Restore => json!("restore"),
+        }
+    }
+}
+
+/// The owner's [`Move`] of some of a feature's tickets (the page's `id` is the feature's task or
+/// its F-key). Under the roadmap's lock, so it never runs between a tick reading where a ticket is
+/// and placing it; the roadmap then places and releases them at once.
+pub async fn owner_move(
+    o: &Arc<Orchestrator>,
+    id: &str,
+    keys: &[String],
+    mv: Move,
+    actor: &str,
+) -> Result<String> {
+    let task = o
+        .task(id)
+        .await?
+        .with_context(|| format!("no feature {id}"))?;
+    let f = get(o, &task.id)
+        .await?
+        .with_context(|| format!("{} is not a feature", task.key()))?;
+    let said = {
+        let lock = o.task_lock("~roadmap");
+        let _held = lock.lock().await;
+        let current = crate::roadmap::current_sprint(o).await?;
+        let (moved, notes) = move_locked(o, &f, keys, mv, actor, &current).await?;
+        ensure!(!moved.is_empty(), "{}", notes.join("; "));
+        let what = match mv {
+            Move::Sprint(0) => format!("into the current sprint ({})", current.name()),
+            Move::Sprint(1) => "into the next sprint".to_owned(),
+            Move::Sprint(n) => format!("{n} sprints from now"),
+            Move::Plan => "back where the plan and Jira put them".to_owned(),
+            Move::StartNow => "starting now, whatever they wait on".to_owned(),
+            Move::Drop => "off the feature's plan".to_owned(),
+            Move::Restore => "back on the feature's plan".to_owned(),
+        };
+        let mut said = format!("{}: {what}", moved.join(", "));
+        if !notes.is_empty() {
+            said.push_str(&format!(" ({})", notes.join("; ")));
+        }
+        said
+    };
+    crate::roadmap::tick_soon(o);
+    Ok(said)
+}
+
+/// [`owner_move`] for a caller that holds the roadmap's lock (the roadmap's own planning, which
+/// hands a feature's tickets here rather than refuse them). Returns the keys moved, and what could
+/// not be, in words.
+pub(crate) async fn move_locked(
+    o: &Orchestrator,
+    f: &FeatureRow,
+    keys: &[String],
+    mv: Move,
+    actor: &str,
+    current: &crate::roadmap::SprintRow,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let woken = f.state == "dormant" && mv == Move::Restore;
+    ensure!(
+        f.state == "active" || woken,
+        "{} is {}: only a running feature's tickets move",
+        f.root_key,
+        f.state
+    );
+    if let Move::Sprint(n) = mv {
+        ensure!((0..=12).contains(&n), "a sprint from now to 12 ahead");
+    }
+    let keys: Vec<String> = keys.iter().map(|k| k.trim().to_uppercase()).collect();
+    ensure!(!keys.is_empty(), "name at least one ticket");
+    let rows: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "select jira_key, state from feature_members where feature_task = $1 and jira_key = any($2)",
+    )
+    .bind(&f.task_id)
+    .bind(&keys)
+    .fetch_all(&o.db)
+    .await?
+    .into_iter()
+    .collect();
+    let (mut ok, mut notes) = (Vec::new(), Vec::new());
+    for k in &keys {
+        match (rows.get(k).map(String::as_str), mv) {
+            (None, _) => notes.push(format!("{k} is not one of {}'s tickets", f.root_key)),
+            (Some("dropped"), Move::Restore) => ok.push(k.clone()),
+            (Some(_), Move::Restore) => notes.push(format!("{k} is on the plan already")),
+            (Some("dropped"), _) => notes.push(format!("{k} is off the plan: put it back first")),
+            (Some("started"), _) => notes.push(format!("{k} is being worked on already")),
+            (Some("done"), _) => notes.push(format!("{k} is done")),
+            (Some(_), _) => ok.push(k.clone()),
+        }
+    }
+    if ok.is_empty() {
+        return Ok((ok, notes));
+    }
+    let mut tx = o.db.begin().await?;
+    let (pin, start_now): (Option<chrono::NaiveDate>, bool) = match mv {
+        Move::Sprint(n) => (Some(sprint_start(current, n)), false),
+        Move::StartNow => (Some(current.starts_on), true),
+        Move::Plan | Move::Drop | Move::Restore => (None, false),
+    };
+    let state_sql = match mv {
+        Move::Drop => "'dropped'",
+        Move::Restore => "'planned'",
+        _ => "state",
+    };
+    sqlx::query(&format!(
+        "update feature_members set sprint_pin = $3, start_now = $4, state = {state_sql},
+                updated_at = now()
+          where feature_task = $1 and jira_key = any($2)"
+    ))
+    .bind(&f.task_id)
+    .bind(&ok)
+    .bind(pin)
+    .bind(start_now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| match &e {
+        // Put on another feature's plan since it was dropped from this one.
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            anyhow::anyhow!("a ticket of these belongs to another feature now")
+        }
+        _ => anyhow::Error::from(e),
+    })?;
+    if mv == Move::Drop {
+        // Its place on the roadmap goes too, unless its work began there.
+        sqlx::query(
+            "update roadmap_items set state = 'skipped'
+              where feature_task = $1 and jira_key = any($2) and task_id is null
+                and state in ('held', 'approved')",
+        )
+        .bind(&f.task_id)
+        .bind(&ok)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if woken {
+        sqlx::query("update features set state = 'active', updated_at = now() where task_id = $1")
+            .bind(&f.task_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    o.audit(
+        actor,
+        "feature.move",
+        json!({"feature": f.task_id, "issues": ok, "to": mv.audit()}),
+    )
+    .await;
+    Ok((ok, notes))
+}
+
 /// The active feature a ticket belongs to, if any (its task, and its F-key for the words).
 pub async fn owner_of(o: &Orchestrator, project: &str, key: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
@@ -1062,13 +1400,15 @@ pub async fn owner_of(o: &Orchestrator, project: &str, key: &str) -> Result<Opti
 /// 1. what its tickets' tasks and Jira say: one whose task started is `started`, one whose task
 ///    is done or whose ticket is done in Jira is `done` (and comes off the roadmap if it never
 ///    started there);
-/// 2. tickets whose sprint is the current one or the next go on that sprint's roadmap, `held`;
-///    one left on a sprint that has passed (held, or released and never started) goes on the
-///    current one, held again;
-/// 3. a held ticket whose blockers are all done (its fellow members done, others' tickets done in
-///    Jira) is released (`approved`), in its wave's order, only while the wave has room for
-///    another at once and the feature has fewer at work than the project's agent cap; the roadmap
-///    then places and starts it like any approved ticket.
+/// 2. each ticket's sprint ([`placements`]: the owner's pin, else the sooner of the plan's and its
+///    Jira sprint) decides where it is: on the current sprint's roadmap or the next one's,
+///    `held` (moved from the other, or carried on from one that passed), or, put off past the
+///    next, on none;
+/// 3. a held ticket on the current sprint whose blockers are all done (its fellow members done or
+///    dropped, others' tickets done in Jira) is released (`approved`), in its wave's order, only
+///    while the wave has room for another at once and the feature has fewer at work than the
+///    project's agent cap; one the owner said to start now is released at once. The roadmap then
+///    starts it in its window like any approved ticket.
 ///
 /// A feature whose tickets are all done or dropped is `dormant`: the owner of its area, asleep.
 pub async fn release(o: &Arc<Orchestrator>, current: &crate::roadmap::SprintRow) -> Result<()> {
@@ -1085,23 +1425,15 @@ pub async fn release(o: &Arc<Orchestrator>, current: &crate::roadmap::SprintRow)
     )
     .execute(&o.db)
     .await?;
-    let active: Vec<(
-        String,
-        String,
-        Option<chrono::NaiveDate>,
-        Option<sqlx::types::Json<Value>>,
-    )> = sqlx::query_as(
-        "select task_id, project, approved_sprint_start, plan from features where state = 'active'",
-    )
-    .fetch_all(&o.db)
-    .await?;
-    for (feature, project, approved_start, plan) in active {
+    let active: Vec<(String, String, Option<sqlx::types::Json<Value>>)> =
+        sqlx::query_as("select task_id, project, plan from features where state = 'active'")
+            .fetch_all(&o.db)
+            .await?;
+    for (feature, project, plan) in active {
         let Some(spec) = plan.and_then(|p| serde_json::from_value::<Spec>(p.0).ok()) else {
             continue;
         };
-        if let Err(e) =
-            release_one(o, current, &next, &feature, &project, approved_start, &spec).await
-        {
+        if let Err(e) = release_one(o, current, &next, &feature, &project, &spec).await {
             tracing::warn!("running feature {feature}'s tickets failed: {e:#}");
         }
     }
@@ -1114,7 +1446,6 @@ async fn release_one(
     next: &crate::roadmap::SprintRow,
     feature: &str,
     project: &str,
-    approved_start: Option<chrono::NaiveDate>,
     spec: &Spec,
 ) -> Result<()> {
     let open = [current.id, next.id];
@@ -1150,34 +1481,66 @@ async fn release_one(
     .bind(feature)
     .execute(&o.db)
     .await?;
-    // 2. On the roadmap as their sprints come near; carried on from a sprint that passed.
-    let sprint_days = current.days().max(1);
-    let shift = approved_start
-        .map(|d| ((current.starts_on - d).num_days() / sprint_days) as i32)
-        .unwrap_or(0);
-    let waiting: Vec<(String, Option<i32>, String, bool)> = sqlx::query_as(
-        "select m.jira_key, m.sprint_target, m.state,
-                m.state in ('held', 'released') and not exists (
-                    select 1 from roadmap_items r
-                     where r.feature_task = m.feature_task and r.jira_key = m.jira_key
-                       and r.sprint_id = any($2) and r.state in ('held', 'approved', 'started'))
-           from feature_members m
-          where m.feature_task = $1 and m.mine and m.state in ('planned', 'held', 'released')
-          order by m.wave, m.position",
-    )
-    .bind(feature)
-    .bind(open.as_slice())
-    .fetch_all(&o.db)
-    .await?;
-    let (mut now_list, mut next_list) = (Vec::new(), Vec::new());
-    for (key, target, state, stranded) in &waiting {
-        let due = target.unwrap_or(0) - shift;
-        let planned_only = state == "planned";
-        if *stranded || (planned_only && due <= 0) {
-            now_list.push((project.to_owned(), key.clone()));
-        } else if planned_only && due == 1 {
-            next_list.push((project.to_owned(), key.clone()));
+    // 2. On the roadmap of the sprint each is due in (the owner's pin, else the sooner of the
+    //    plan's and Jira's), as it comes near: moved there from the other open sprint, carried on
+    //    from one that passed, and taken off again when it is put off past the next.
+    let (mut now_list, mut next_list, mut settled, mut later) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for p in placements(o, feature, current, next).await? {
+        if !p.mine || !matches!(p.state.as_str(), "planned" | "held" | "released") {
+            continue;
         }
+        let want = match p.due {
+            ..=0 => Some(current.id),
+            1 => Some(next.id),
+            _ => None,
+        };
+        let on = p.row.as_ref().map(|r| r.0);
+        match want {
+            // Where it should be already (one left `planned` there, after a rollback, is held).
+            Some(id) if on == Some(id) => {
+                if p.state == "planned" {
+                    settled.push(p.key);
+                }
+            }
+            Some(id) if id == current.id => now_list.push((project.to_owned(), p.key)),
+            Some(_) => next_list.push((project.to_owned(), p.key)),
+            // Later than the next sprint: off the roadmap until then. A held one with no row in
+            // the open sprints was stranded on one that passed.
+            None if on.is_some() || p.state != "planned" => later.push(p.key),
+            None => {}
+        }
+    }
+    if !later.is_empty() {
+        let mut tx = o.db.begin().await?;
+        sqlx::query(
+            "update roadmap_items set state = 'skipped'
+              where feature_task = $1 and jira_key = any($2) and task_id is null
+                and state in ('held', 'approved')",
+        )
+        .bind(feature)
+        .bind(&later)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update feature_members set state = 'planned', updated_at = now()
+              where feature_task = $1 and jira_key = any($2) and state in ('held', 'released')",
+        )
+        .bind(feature)
+        .bind(&later)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    if !settled.is_empty() {
+        sqlx::query(
+            "update feature_members set state = 'held', updated_at = now()
+              where feature_task = $1 and jira_key = any($2) and state = 'planned'",
+        )
+        .bind(feature)
+        .bind(&settled)
+        .execute(&o.db)
+        .await?;
     }
     for (list, target) in [(&now_list, current), (&next_list, next)] {
         if list.is_empty() {
@@ -1219,9 +1582,24 @@ async fn release_one(
             tracing::info!("placing {feature}'s tickets: {}", notes.join("; "));
         }
     }
-    // 3. Released as their blockers finish, within each wave's parallelism and the project's cap.
-    let members: Vec<(String, i32, String, Option<String>)> = sqlx::query_as(
-        "select m.jira_key, m.wave, m.state, t.status from feature_members m
+    // Only a ticket on the current sprint is released (below). One an earlier release approved on
+    // the next sprint would hold a slot for days without running: held again until its sprint.
+    sqlx::query(
+        "with back as (
+             update roadmap_items set state = 'held'
+              where feature_task = $1 and sprint_id = $2 and state = 'approved' and task_id is null
+             returning jira_key)
+         update feature_members set state = 'held', updated_at = now()
+          where feature_task = $1 and state = 'released' and jira_key in (select jira_key from back)",
+    )
+    .bind(feature)
+    .bind(next.id)
+    .execute(&o.db)
+    .await?;
+    // 3. Released as their blockers finish, within each wave's parallelism and the project's cap;
+    //    one the owner said to start now, at once.
+    let members: Vec<(String, i32, String, Option<String>, bool)> = sqlx::query_as(
+        "select m.jira_key, m.wave, m.state, t.status, m.start_now from feature_members m
            left join tasks t on t.id = m.task_id
           where m.feature_task = $1 and m.state <> 'dropped' order by m.wave, m.position",
     )
@@ -1230,11 +1608,11 @@ async fn release_one(
     .await?;
     let state_of: HashMap<&str, &str> = members
         .iter()
-        .map(|(k, _, s, _)| (k.as_str(), s.as_str()))
+        .map(|(k, _, s, _, _)| (k.as_str(), s.as_str()))
         .collect();
     // At work: released and not yet started, or started on a task still open. One whose task was
     // stopped or failed holds no slot; what becomes of it is its feature owner's call.
-    let at_work = |m: &&(String, i32, String, Option<String>)| match m.2.as_str() {
+    let at_work = |m: &&(String, i32, String, Option<String>, bool)| match m.2.as_str() {
         "released" => true,
         "started" => !matches!(
             m.3.as_deref(),
@@ -1268,32 +1646,35 @@ async fn release_one(
             if *outside {
                 !outside_done.contains(on)
             } else {
-                state_of.get(on.as_str()).copied() != Some("done")
+                // A fellow ticket taken off the plan (absent here) holds nothing back.
+                state_of.get(on.as_str()).is_some_and(|s| *s != "done")
             }
         })
     };
     let mut total = members.iter().filter(at_work).count() as i64;
     let cap = o.cfg.max_agents_per_project.max(1);
     for (wave_ix, wave) in spec.waves.iter().enumerate() {
-        let in_wave: Vec<&(String, i32, String, Option<String>)> =
+        let in_wave: Vec<&(String, i32, String, Option<String>, bool)> =
             members.iter().filter(|m| m.1 == wave_ix as i32).collect();
         let busy = in_wave.iter().filter(|m| at_work(m)).count() as i64;
         let mut room = (wave.parallel - busy).max(0);
-        for (key, _, state, _) in in_wave {
-            if room == 0 || total >= cap {
-                break;
+        for (key, _, state, _, start_now) in in_wave {
+            if state != "held" {
+                continue;
             }
-            if state != "held" || blocked(key) {
+            // The owner's Start now goes past what it waits on and past the wave's and the
+            // project's limits: they chose to run it, and the node's slots still bound it.
+            if !start_now && (room == 0 || total >= cap || blocked(key)) {
                 continue;
             }
             let mut tx = o.db.begin().await?;
             let released = sqlx::query(
                 "update roadmap_items set state = 'approved', approved_at = coalesce(approved_at, now())
-                  where feature_task = $1 and jira_key = $2 and state = 'held' and sprint_id = any($3)",
+                  where feature_task = $1 and jira_key = $2 and state = 'held' and sprint_id = $3",
             )
             .bind(feature)
             .bind(key)
-            .bind(open.as_slice())
+            .bind(current.id)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -1315,7 +1696,7 @@ async fn release_one(
                 json!({"feature": feature, "issue": key}),
             )
             .await;
-            room -= 1;
+            room = (room - 1).max(0);
             total += 1;
         }
     }
@@ -1529,6 +1910,34 @@ pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
     .bind(&f.root_key)
     .fetch_optional(&o.db)
     .await?;
+    // Which sprint each ticket is in, and the sprints the owner may move one to.
+    let current = crate::roadmap::current_sprint(o).await?;
+    let next = crate::roadmap::next_sprint(o).await?;
+    let placed: HashMap<String, Placement> = placements(o, &task.id, &current, &next)
+        .await?
+        .into_iter()
+        .map(|p| (p.key.clone(), p))
+        .collect();
+    let removed: Vec<(String, Option<String>)> = sqlx::query_as(
+        "select m.jira_key, i.summary from feature_members m
+           left join jira_issues i on i.project = m.project and i.jira_key = m.jira_key
+                                  and i.gone_at is null
+          where m.feature_task = $1 and m.state = 'dropped' order by m.wave, m.position",
+    )
+    .bind(&task.id)
+    .fetch_all(&o.db)
+    .await?;
+    let done_member: HashSet<&str> = members
+        .iter()
+        .filter(|m| m.2 == "done")
+        .map(|m| m.0.as_str())
+        .collect();
+    let done_outside: HashSet<&str> = outside
+        .iter()
+        .filter(|x| x.4.as_deref() == Some("done"))
+        .map(|x| x.0.as_str())
+        .collect();
+    let member_keys: HashSet<&str> = members.iter().map(|m| m.0.as_str()).collect();
     Ok(json!({
         "task": task.id, "key": task.key(), "project": f.project, "root": f.root_key,
         "title": root_title, "state": f.state, "area": f.area, "plan_version": f.plan_version,
@@ -1537,12 +1946,34 @@ pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
         "branching": spec.as_ref().map(|s| json!(s.branching)),
         "waves": spec.as_ref().map(|s| json!(s.waves)).unwrap_or(json!([])),
         "milestones": spec.as_ref().map(|s| json!(s.milestones)).unwrap_or(json!([])),
-        "members": members.iter().map(|(k, wave, state, mine, why, task_id, key_no, status, by, title, jira)| json!({
-            "key": k, "wave": wave, "state": state, "mine": mine, "why": why, "title": title,
-            "jira_status": jira, "by": by,
-            "task": task_id.as_ref().map(|t| json!({"id": t, "key": key_no.map(crate::model::task_key), "status": status})),
-            "waits_on": deps.iter().filter(|d| &d.0 == k).map(|d| json!({"key": d.1, "why": d.2, "outside": d.3})).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
+        "sprints": (0..=4).map(|n| sprint_json(&current, &next, n)).collect::<Vec<_>>(),
+        "members": members.iter().map(|(k, wave, state, mine, why, task_id, key_no, status, by, title, jira)| {
+            let p = placed.get(k);
+            json!({
+                "key": k, "wave": wave, "state": state, "mine": mine, "why": why, "title": title,
+                "jira_status": jira, "by": by,
+                "task": task_id.as_ref().map(|t| json!({"id": t, "key": key_no.map(crate::model::task_key), "status": status})),
+                "waits_on": deps.iter().filter(|d| &d.0 == k).map(|d| json!({
+                    "key": d.1, "why": d.2, "outside": d.3,
+                    // Done, or a fellow ticket taken off the plan: it holds nothing back.
+                    "done": if d.3 { done_outside.contains(d.1.as_str()) }
+                            else { done_member.contains(d.1.as_str()) || !member_keys.contains(d.1.as_str()) },
+                })).collect::<Vec<_>>(),
+                // Where it is due, where the plan and Jira put it, and whether the owner moved it.
+                "sprint": p.map(|p| sprint_json(&current, &next, p.due)),
+                "plan_sprint": p.map(|p| sprint_json(&current, &next, p.plan_due)),
+                "jira_sprint": p.and_then(|p| p.jira_sprint.as_ref()).map(|(name, state)| json!({
+                    "name": name, "state": state,
+                    "sooner": p.is_some_and(|p| p.jira_due.is_some_and(|j| j < p.plan_due)),
+                })),
+                "pinned": p.is_some_and(|p| p.pinned),
+                "start_now": p.is_some_and(|p| p.start_now),
+                "on_roadmap": p.and_then(|p| p.row.as_ref()).map(|(id, _)| {
+                    if *id == current.id { current.name() } else { next.name() }
+                }),
+            })
+        }).collect::<Vec<_>>(),
+        "removed": removed.iter().map(|(k, title)| json!({"key": k, "title": title})).collect::<Vec<_>>(),
         "outside": outside.iter().map(|(k, who, why, title, cat)| json!({
             "key": k, "who": who, "why": why, "title": title, "done": cat.as_deref() == Some("done"),
         })).collect::<Vec<_>>(),

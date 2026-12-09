@@ -6,7 +6,8 @@
 //! future Jira sprints, and keeps them as the current sprint's **items**. The owner also plans
 //! any ticket of the copy by hand into the current sprint or the next ([`plan_tickets`]). Which
 //! fleet sprint a ticket is in is the owner's choice and decides when it may start; its Jira
-//! sprint is only shown.
+//! sprint is only shown (but for a feature's ticket, which comes on when Jira has it sooner than
+//! the feature's plan: see `features::placements`).
 //!
 //! Each day of a sprint is cut into Claude usage windows (`FLEET_ROADMAP_SESSIONS`, five hours
 //! each), and each item carries an estimate of how much of one window it takes. The plan is
@@ -861,7 +862,9 @@ pub async fn add(o: &Arc<Orchestrator>, project: &str, key: &str, actor: &str) -
 /// (`origin`), so a read of Jira never takes it off the plan; one already on the roadmap of the
 /// other open sprint moves here, with its estimate, and one that started stays where it is. The
 /// brain is asked to estimate new ones. Audited. Owner only: nothing an agent or a ticket says can
-/// put work on the roadmap.
+/// put work on the roadmap. A ticket of a running feature is not placed here but moved on its
+/// feature's plan into that sprint ([`crate::features::move_locked`]), so the feature still starts
+/// it in its order.
 pub async fn plan_tickets(
     o: &Arc<Orchestrator>,
     tickets: &[(String, String)],
@@ -927,7 +930,57 @@ pub async fn plan_tickets_pinned(
             );
         }
     }
-    let (planned_keys, notes) = plan_into(o, tickets, &current, &next, &target, pin, None).await?;
+    // A feature's tickets move with their feature: into this sprint on its plan (the owner's pin
+    // there, `features::move_locked`), still started in its order once what they wait on is done.
+    let (mut planned_keys, mut notes) = (Vec::new(), Vec::new());
+    let mut by_feature: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut rest = Vec::new();
+    for (project, key) in tickets {
+        match crate::features::owner_of(o, project, key).await? {
+            Some(feature) => by_feature
+                .entry(feature)
+                .or_default()
+                .push(key.trim().to_uppercase()),
+            None => rest.push((project.clone(), key.clone())),
+        }
+    }
+    let offset = if target.id == current.id { 0 } else { 1 };
+    for (feature, keys) in by_feature {
+        let f = crate::features::get(o, &feature)
+            .await?
+            .with_context(|| format!("feature {feature} is gone"))?;
+        let (moved, said) = crate::features::move_locked(
+            o,
+            &f,
+            &keys,
+            crate::features::Move::Sprint(offset),
+            actor,
+            &current,
+        )
+        .await?;
+        if !moved.is_empty() {
+            let fkey = o.task(&feature).await?.map_or(feature.clone(), |t| t.key());
+            notes.push(format!(
+                "{} {} with {} ({fkey}), which starts {} once what {} on is done",
+                moved.join(", "),
+                if moved.len() == 1 { "goes" } else { "go" },
+                f.root_key,
+                if moved.len() == 1 { "it" } else { "each" },
+                if moved.len() == 1 {
+                    "it waits"
+                } else {
+                    "each waits"
+                },
+            ));
+        }
+        planned_keys.extend(moved);
+        notes.extend(said);
+    }
+    if !rest.is_empty() {
+        let (keys, said) = plan_into(o, &rest, &current, &next, &target, pin, None).await?;
+        planned_keys.extend(keys);
+        notes.extend(said);
+    }
     if planned_keys.is_empty() {
         bail!("{}", notes.join("; "));
     }

@@ -71,7 +71,7 @@ pub fn router() -> Router<O> {
         .route("/api/retro", get(retro).post(retro_act))
         .route("/api/roadmap", get(roadmap).post(roadmap_act))
         .route("/api/features", get(features_list))
-        .route("/api/features/{id}", get(feature_detail))
+        .route("/api/features/{id}", get(feature_detail).post(feature_act))
         .route("/api/roadmap/ticket", get(roadmap_ticket))
         .route("/api/jira", get(jira_issues).post(jira_act))
         .route("/api/jira/issue", get(jira_issue))
@@ -2481,6 +2481,28 @@ async fn feature_detail(State(o): State<O>, h: HeaderMap, Path(id): Path<String>
             .await?;
     v["items"] = items.iter().map(item_json).collect();
     Ok(Json(v))
+}
+
+/// The owner's moves of a feature's tickets (see `features::Move`): `move` with `to` (`current`,
+/// `next`, `+N`, `plan`), `start_now`, `drop` and `restore`, each with `keys` (one ticket, or a
+/// whole wave). Straight through and audited, as the roadmap's own planning is.
+async fn feature_act(
+    State(o): State<O>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(a): Json<Act>,
+) -> Api {
+    guard!(o, h, write);
+    let keys: Vec<String> = a.body["keys"]
+        .as_array()
+        .context("keys is required")?
+        .iter()
+        .filter_map(|k| k.as_str().map(str::to_owned))
+        .collect();
+    let mv = crate::features::Move::parse(&a.op, a.body["to"].as_str())
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let done = crate::features::owner_move(&o, &id, &keys, mv, "owner").await?;
+    Ok(Json(json!({"done": done})))
 }
 
 /// The owner's decisions on the roadmap (see `roadmap`): which tickets go on the plan, where one

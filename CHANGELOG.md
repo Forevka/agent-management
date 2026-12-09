@@ -7,6 +7,29 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Move a feature's tickets between sprints.** A feature's page (`/features/<task>`) lists its
+  tickets wave by wave with the sprint each is due in (this one, the next, or later), where the
+  plan and Jira put it, and what it still waits on. A **Move** menu on each ticket, and **Move
+  wave** on each wave, puts tickets into this sprint, the next, or a later one, back where the
+  plan puts them, **Start now** (released at once, without waiting for its blockers or the wave's
+  limit), or **Remove from the plan** (listed under "Off the plan", with Put back). A move made
+  there outranks both the plan and Jira.
+- **A feature follows Jira when Jira is sooner.** A ticket that Jira has in an earlier sprint than
+  the feature's plan (for example, moved into the active sprint) moves up in the feature too. A
+  later Jira sprint never holds back what the plan has scheduled. A ticket still starts only once
+  what it waits on is done, unless you press Start now.
+- **Planning a feature's ticket from the roadmap works.** It used to fail with "is part of a
+  feature, whose feature owner places it in its plan's order". Now the ticket moves to that sprint
+  on its feature's plan, and the feature still starts it in order.
+- A feature releases a ticket only on the current sprint. A ticket released early on the next
+  sprint took one of the feature's slots for days without running; it now waits, held, until
+  that sprint starts.
+- Migration `0046_feature_member_moves` adds two columns to `feature_members` (`sprint_pin`,
+  `start_now`). Both are nullable or have a default, and no rows change, so the previous release
+  still runs against the new schema.
+
+## v0.2.48 — 2026-12-08
+
 - **Answer a question in your own words, or add details to an option.** Every question on its
   page (an agent's `AskUserQuestion`, such as a feature owner's, and an `ask`) has a text box
   under its options: written alone it is your answer (Claude's "Other"); with an option picked it

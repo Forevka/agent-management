@@ -11736,22 +11736,113 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("belongs to feature"), "{e}");
-    // Nor may the owner plan one by hand: the feature places it, in its plan's order.
+    // The owner plans one into this sprint from the roadmap: it goes with its feature, onto this
+    // sprint's roadmap, still held behind its blockers.
     let sprint_now = crate::roadmap::current_sprint(o).await.unwrap();
-    let (status, refused) = api_post_status(
+    let moved = api_post(
         o,
         "/api/roadmap",
         json!({"op": "plan", "body": {"tickets": [{"project": "demo", "key": mine2}],
                                       "sprint": sprint_now.id}}),
     )
     .await;
-    assert_ne!(status, 200, "{refused}");
-    assert!(
-        refused.to_string().contains("part of a feature"),
-        "{refused}"
+    assert!(moved.to_string().contains("goes with"), "{moved}");
+    crate::roadmap::tick(o).await.unwrap();
+    let open_row = || async {
+        sqlx::query_as::<_, (i32, String)>(
+            "select sprint_id, state from roadmap_items
+              where feature_task = $1 and jira_key = $2 and state in ('held', 'approved', 'started')",
+        )
+        .bind(&task_id)
+        .bind(mine2)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(open_row().await, Some((sprint_now.id, "held".to_owned())));
+    let page = api_get(o, &format!("/api/features/{task_id}")).await;
+    let second = page["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["key"] == mine2)
+        .unwrap()
+        .clone();
+    assert_eq!(second["sprint"]["offset"], 0, "{second}");
+    assert_eq!(second["pinned"], true, "{second}");
+    assert_eq!(second["waits_on"][0]["done"], false, "{second}");
+    let feature_act = |op: &'static str, to: Option<&'static str>| {
+        let path = format!("/api/features/{task_id}");
+        async move {
+            api_post(
+                o,
+                &path,
+                json!({"op": op, "body": {"keys": [mine2], "to": to}}),
+            )
+            .await
+        }
+    };
+    let member_state = || async {
+        sqlx::query_scalar::<_, String>(
+            "select state from feature_members where feature_task = $1 and jira_key = $2",
+        )
+        .bind(&task_id)
+        .bind(mine2)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    // Put off past the next sprint: off the roadmap until its sprint comes near.
+    feature_act("move", Some("+3")).await;
+    crate::roadmap::tick(o).await.unwrap();
+    assert_eq!(open_row().await, None);
+    assert_eq!(member_state().await, "planned");
+    // Back where the plan puts it: the next sprint, held.
+    feature_act("move", Some("plan")).await;
+    crate::roadmap::tick(o).await.unwrap();
+    let next_now = crate::roadmap::next_sprint(o).await.unwrap();
+    assert_eq!(open_row().await, Some((next_now.id, "held".to_owned())));
+    // Off the plan: the roadmap may plan it again; and back on.
+    feature_act("drop", None).await;
+    assert_eq!(member_state().await, "dropped");
+    assert_eq!(
+        open_row().await,
+        None,
+        "its place on the roadmap went with it"
     );
-    // Its blockers finish (the first ticket and someone else's, done in Jira): the second is
-    // released, and the first, done before it started, comes off the roadmap.
+    let page = api_get(o, &format!("/api/features/{task_id}")).await;
+    assert_eq!(page["removed"][0]["key"], mine2, "{page}");
+    assert!(
+        !crate::features::member_keys(o)
+            .await
+            .unwrap()
+            .contains(&("demo".to_owned(), mine2.to_owned()))
+    );
+    feature_act("restore", None).await;
+    assert_eq!(member_state().await, "planned");
+    // Started now: on this sprint and released, though what it waits on is not done.
+    feature_act("start_now", None).await;
+    crate::roadmap::tick(o).await.unwrap();
+    let (sprint, row_state) = open_row().await.expect("on the roadmap");
+    assert_eq!(sprint, sprint_now.id);
+    assert!(
+        matches!(row_state.as_str(), "approved" | "started"),
+        "{row_state}"
+    );
+    // Started in its window: stopped, so its node's slot is free for what follows.
+    let second_task: Option<String> = sqlx::query_scalar(
+        "select task_id from roadmap_items where feature_task = $1 and jira_key = $2 and task_id is not null",
+    )
+    .bind(&task_id)
+    .bind(mine2)
+    .fetch_optional(db)
+    .await
+    .unwrap();
+    if let Some(t) = &second_task {
+        tasks::owner_stop(o, t).await.unwrap();
+    }
+    // Its blockers finish (the first ticket and someone else's, done in Jira): the first, done
+    // before it started, comes off the roadmap.
     sqlx::query("update jira_issues set status_category = 'done' where jira_key = any($1)")
         .bind(vec![mine1, theirs])
         .execute(db)
@@ -11765,22 +11856,12 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .fetch_all(db)
     .await
     .unwrap();
-    assert_eq!(
-        states,
-        vec![
-            (mine1.to_owned(), "done".to_owned()),
-            (mine2.to_owned(), "released".to_owned())
-        ]
+    assert_eq!(states[0], (mine1.to_owned(), "done".to_owned()));
+    assert_eq!(states[1].0, mine2);
+    assert!(
+        matches!(states[1].1.as_str(), "released" | "started"),
+        "{states:?}"
     );
-    let second_row: String = sqlx::query_scalar(
-        "select state from roadmap_items where feature_task = $1 and jira_key = $2",
-    )
-    .bind(&task_id)
-    .bind(mine2)
-    .fetch_one(db)
-    .await
-    .unwrap();
-    assert_eq!(second_row, "approved");
     if first.3.is_none() {
         let first_row: String = sqlx::query_scalar(
             "select state from roadmap_items where feature_task = $1 and jira_key = $2",
