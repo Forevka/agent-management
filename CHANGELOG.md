@@ -7,6 +7,11 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **The feature's case shows each wave's sprint and moves it.** On a feature's page, each wave
+  in the case diagram is named with its sprint ("Wave 2 · S-2 · …"). It has a **Move** button
+  for its tickets that haven't started. Each ticket not started yet shows its sprint under its
+  name. Its card (click the ticket) shows the sprint, where it comes from (the plan, Jira) and a
+  **Move** menu: this sprint, the next, later, back to the plan, Start now, or Remove.
 - **A follow-up to a finished task ends with the task finished again.** A message the owner or
   the orchestrator sends to a done task reopens it. The agent now hears, with the message, to
   `complete` again once that work is done. Before, an agent that only posted its result left the

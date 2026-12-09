@@ -12,7 +12,7 @@ import type { Item } from '../api'
 import { ItemCard, isOpen } from './TaskDetail'
 import { TaskLink } from '../peek'
 import { ErrorNote, Loaded, useApi } from '../ui'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 
 /*
  * A feature (see the orchestrator's `features`): one ticket's work split into tickets, planned and
@@ -94,163 +94,188 @@ const APPROVAL = 'owner-approval'
 export default function Feature() {
   const { id = '' } = useParams()
   const state = useApi<FeatureT>(`/api/features/${encodeURIComponent(id)}`, 15_000)
-  const [error, setError] = useState<string | null>(null)
-
   return (
     <Page wide>
-      <Loaded state={state}>
-        {(f) => {
-          const waveIds = f.waves.map((w) => w.id)
-          const stages: CaseStage[] = f.waves.map((w, n) => ({ id: w.id, label: `Wave ${n + 1}${w.label ? ` · ${w.label}` : ''}` }))
-          if (f.outside.length) stages.push({ id: 'outside', label: 'Waits on others' })
-          // Before a plan is approved there are no waves yet: the plan itself is the case.
-          if (!stages.length) stages.push({ id: 'plan', label: 'Plan' })
-          const tasks: CaseTask[] = [
-            ...f.members.map((m) => ({
-              id: m.key,
-              stage: waveIds[m.wave] ?? stages[0].id,
-              label: m.title ? `${m.key} · ${m.title}` : m.key,
-              kind: 'agent' as const,
-              by: m.by ?? (m.state === 'done' ? 'done' : 'not started'),
-              agentId: m.task?.id ?? m.key,
-              entry: m.waits_on.map((w) => w.key),
-            })),
-            ...f.outside.map((x) => ({
-              id: x.key,
-              stage: 'outside',
-              label: x.title ? `${x.key} · ${x.title}` : x.key,
-              kind: 'person' as const,
-              by: x.who || 'someone else',
-            })),
-          ]
-          if (f.plan_item) {
-            tasks.push({ id: APPROVAL, stage: stages[0].id, label: 'Approve the feature’s plan', kind: 'person', by: 'You' })
-          }
-          const milestones: CaseMilestone[] = f.milestones.map((m) => ({
-            id: `m:${m.id}`,
-            stage: waveIds[Math.max(...m.after.map((k) => f.members.find((x) => x.key === k)?.wave ?? 0), 0)] ?? stages[0].id,
-            label: m.label,
-            entry: m.after,
-          }))
-          const states: Record<string, 'waiting' | 'active' | 'approval' | 'done'> = {}
-          for (const m of f.members) states[m.key] = m.state === 'done' ? 'done' : m.state === 'started' ? 'active' : 'waiting'
-          for (const x of f.outside) states[x.key] = x.done ? 'done' : 'waiting'
-          for (const m of f.milestones) states[`m:${m.id}`] = m.after.every((k) => states[k] === 'done') ? 'done' : 'waiting'
-          if (f.plan_item) states[APPROVAL] = 'approval'
-          const [label, tone] = FEATURE_STATE[f.state] ?? [f.state, 'neutral']
-          const approve = async () => {
-            if (!f.plan_item) return
-            setError(null)
-            try {
-              await api.act(`/api/items/${f.plan_item}`, 'approve', {})
-              await state.reload()
-            } catch (e) {
-              setError(e instanceof Error ? e.message : String(e))
-            }
-          }
-          return (
-            <>
-              <PageHeader
-                title={`Feature ${f.root}${f.title ? ` · ${f.title}` : ''}`}
-                description={f.area || undefined}
-                meta={
-                  <Row gap="2">
-                    <Badge tone={tone} dot>
-                      {label}
-                    </Badge>
-                    <TaskLink id={f.task}>{f.key}</TaskLink>
-                    {f.owner && (
-                      <Text size="1" tone="muted">
-                        owned by {f.owner.name}
-                      </Text>
-                    )}
-                  </Row>
-                }
-              />
-              {error && <ErrorNote>{error}</ErrorNote>}
-              {f.plan_item && (
-                <Note tone="info">
-                  Its plan waits for you: <Link to={`/items/${f.plan_item}`} className="fx-link">read it and approve it</Link>, or approve it on the
-                  case below.
-                </Note>
-              )}
-              {f.state === 'planning' && !f.plan_item && <Note tone="info">The feature owner is working out its plan.</Note>}
-              <CaseModel
-                key={`${f.task}:${f.plan_version}:${f.plan_item ?? ''}`}
-                name={f.root}
-                detail={f.title ?? undefined}
-                stages={stages}
-                tasks={tasks}
-                milestones={milestones}
-                states={states}
-                autoApprove={false}
-                loop={false}
-                onApprove={(id) => id === APPROVAL && void approve()}
-              />
-              {f.branching && (
-                <Text size="2" tone="muted">
-                  {f.branching.strategy === 'feature_branch'
-                    ? `Lands on the feature branch ${f.branching.branch ?? ''}${f.branching.base ? ` from ${f.branching.base}` : ''}`
-                    : 'Each ticket lands as its own merge request'}
-                  {f.branching.why ? `: ${f.branching.why}` : ''}
-                </Text>
-              )}
-              {/* What it asked the owner, as a task's page lists it: what waits, then a record
-                  of what was decided. */}
-              {f.items.filter(isOpen).length > 0 && (
-                <Section title="Waiting on you">
-                  <Stack gap="2">
-                    {f.items.filter(isOpen).map((i) => (
-                      <ItemCard key={i.id} item={i} />
-                    ))}
-                  </Stack>
-                </Section>
-              )}
-              {f.items.filter((i) => !isOpen(i)).length > 0 && (
-                <Section title="Decided">
-                  <Stack gap="2">
-                    {f.items
-                      .filter((i) => !isOpen(i))
-                      .map((i) => (
-                        <ItemCard key={i.id} item={i} answered />
-                      ))}
-                  </Stack>
-                </Section>
-              )}
-              <TicketPlan f={f} reload={state.reload} />
-            </>
-          )
-        }}
-      </Loaded>
+      <Loaded state={state}>{(f) => <FeatureBody f={f} reload={state.reload} />}</Loaded>
     </Page>
   )
 }
 
-/** A ticket can be moved while it has not started (or finished) yet. */
-const movable = (m: Member) => m.mine && ['planned', 'held', 'released'].includes(m.state)
-
-/** Started, but its task failed or was stopped: it holds what waits on it back until removed. */
-const givenUp = (m: Member) => m.mine && m.state === 'started' && ['failed', 'stopped'].includes(m.task?.status ?? '')
-
-/** `S-2 · 7 Dec – 20 Dec`, or the days alone for a sprint not made yet. */
-const sprintText = (s: SprintT) => (s.name ? `${s.name} · ${s.span}` : s.span)
-
-/** The current sprint is `info`; a later one is quiet. */
-function SprintBadge({ s }: { s: SprintT }) {
+function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown> | void }) {
+  const [error, setError] = useState<string | null>(null)
+  const moves = useMoves(f, reload)
+  const waveIds = f.waves.map((w) => w.id)
+  // Each wave's sprint in its name (first, so a long label cuts its own words, not the sprint).
+  const stages: CaseStage[] = f.waves.map((w, n) => {
+    const sprint = waveSprint(f.members.filter((m) => m.wave === n))
+    return { id: w.id, label: `Wave ${n + 1}${sprint ? ` · ${sprint}` : ''}${w.label ? ` · ${w.label}` : ''}` }
+  })
+  // On each wave's corner, the menu that moves every ticket of it not started yet.
+  const stageExtra: Record<string, ReactNode> = {}
+  if (moves.running) {
+    f.waves.forEach((w, n) => {
+      const free = f.members.filter((m) => m.wave === n && movable(m)).map((m) => m.key)
+      if (!free.length) return
+      stageExtra[w.id] = (
+        <DropdownMenu
+          align="end"
+          title={`Wave ${n + 1}: ${free.length} ${free.length === 1 ? 'ticket' : 'tickets'} not started`}
+          items={moves.menu(free)}
+          // The case's own button: Case Model resets every other button inside it.
+          trigger={({ triggerProps }) => (
+            <button type="button" className="ui-csm__btn" disabled={moves.busy} aria-label={`Move wave ${n + 1}`} {...triggerProps}>
+              Move
+            </button>
+          )}
+        />
+      )
+    })
+  }
+  const byKey = new Map(f.members.map((m) => [m.key, m]))
+  if (f.outside.length) stages.push({ id: 'outside', label: 'Waits on others' })
+  // Before a plan is approved there are no waves yet: the plan itself is the case.
+  if (!stages.length) stages.push({ id: 'plan', label: 'Plan' })
+  const tasks: CaseTask[] = [
+    ...f.members.map((m) => ({
+      id: m.key,
+      stage: waveIds[m.wave] ?? stages[0].id,
+      label: m.title ? `${m.key} · ${m.title}` : m.key,
+      kind: 'agent' as const,
+      // Not started yet: the sprint it is due in, where its agent's name goes once it runs.
+      by: m.by ?? (m.state === 'done' ? 'done' : m.sprint ? `${sprintShort(m.sprint)} · not started` : 'not started'),
+      agentId: m.task?.id ?? m.key,
+      entry: m.waits_on.map((w) => w.key),
+    })),
+    ...f.outside.map((x) => ({
+      id: x.key,
+      stage: 'outside',
+      label: x.title ? `${x.key} · ${x.title}` : x.key,
+      kind: 'person' as const,
+      by: x.who || 'someone else',
+    })),
+  ]
+  if (f.plan_item) {
+    tasks.push({ id: APPROVAL, stage: stages[0].id, label: 'Approve the feature’s plan', kind: 'person', by: 'You' })
+  }
+  const milestones: CaseMilestone[] = f.milestones.map((m) => ({
+    id: `m:${m.id}`,
+    stage: waveIds[Math.max(...m.after.map((k) => f.members.find((x) => x.key === k)?.wave ?? 0), 0)] ?? stages[0].id,
+    label: m.label,
+    entry: m.after,
+  }))
+  const states: Record<string, 'waiting' | 'active' | 'approval' | 'done'> = {}
+  for (const m of f.members) states[m.key] = m.state === 'done' ? 'done' : m.state === 'started' ? 'active' : 'waiting'
+  for (const x of f.outside) states[x.key] = x.done ? 'done' : 'waiting'
+  for (const m of f.milestones) states[`m:${m.id}`] = m.after.every((k) => states[k] === 'done') ? 'done' : 'waiting'
+  if (f.plan_item) states[APPROVAL] = 'approval'
+  const [label, tone] = FEATURE_STATE[f.state] ?? [f.state, 'neutral']
+  const approve = async () => {
+    if (!f.plan_item) return
+    setError(null)
+    try {
+      await api.act(`/api/items/${f.plan_item}`, 'approve', {})
+      await reload()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
   return (
-    <Badge tone={s.offset === 0 ? 'info' : 'neutral'} dot={s.offset === 0}>
-      {s.offset === 0 ? 'This sprint' : s.offset === 1 ? 'Next sprint' : `In ${s.offset} sprints`}
-    </Badge>
+    <>
+      <PageHeader
+        title={`Feature ${f.root}${f.title ? ` · ${f.title}` : ''}`}
+        description={f.area || undefined}
+        meta={
+          <Row gap="2">
+            <Badge tone={tone} dot>
+              {label}
+            </Badge>
+            <TaskLink id={f.task}>{f.key}</TaskLink>
+            {f.owner && (
+              <Text size="1" tone="muted">
+                owned by {f.owner.name}
+              </Text>
+            )}
+          </Row>
+        }
+      />
+      {error && <ErrorNote>{error}</ErrorNote>}
+      {/* What the last move did, or why it could not: over the case, where it is pressed most. */}
+      {moves.error && <ErrorNote>{moves.error}</ErrorNote>}
+      {moves.said && <Note tone="success">{moves.said}</Note>}
+      {f.plan_item && (
+        <Note tone="info">
+          Its plan waits for you: <Link to={`/items/${f.plan_item}`} className="fx-link">read it and approve it</Link>, or approve it on the
+          case below.
+        </Note>
+      )}
+      {f.state === 'planning' && !f.plan_item && <Note tone="info">The feature owner is working out its plan.</Note>}
+      <CaseModel
+        key={`${f.task}:${f.plan_version}:${f.plan_item ?? ''}`}
+        name={f.root}
+        detail={f.title ?? undefined}
+        stages={stages}
+        tasks={tasks}
+        milestones={milestones}
+        states={states}
+        autoApprove={false}
+        loop={false}
+        onApprove={(id) => id === APPROVAL && void approve()}
+        stageExtra={stageExtra}
+        cardExtra={(id) => {
+          const m = byKey.get(id)
+          return m ? <TicketCard m={m} moves={moves} /> : null
+        }}
+      />
+      {f.branching && (
+        <Text size="2" tone="muted">
+          {f.branching.strategy === 'feature_branch'
+            ? `Lands on the feature branch ${f.branching.branch ?? ''}${f.branching.base ? ` from ${f.branching.base}` : ''}`
+            : 'Each ticket lands as its own merge request'}
+          {f.branching.why ? `: ${f.branching.why}` : ''}
+        </Text>
+      )}
+      {/* What it asked the owner, as a task's page lists it: what waits, then a record
+          of what was decided. */}
+      {f.items.filter(isOpen).length > 0 && (
+        <Section title="Waiting on you">
+          <Stack gap="2">
+            {f.items.filter(isOpen).map((i) => (
+              <ItemCard key={i.id} item={i} />
+            ))}
+          </Stack>
+        </Section>
+      )}
+      {f.items.filter((i) => !isOpen(i)).length > 0 && (
+        <Section title="Decided">
+          <Stack gap="2">
+            {f.items
+              .filter((i) => !isOpen(i))
+              .map((i) => (
+                <ItemCard key={i.id} item={i} answered />
+              ))}
+          </Stack>
+        </Section>
+      )}
+      <TicketPlan f={f} moves={moves} />
+    </>
   )
 }
 
-/**
- * The feature's tickets wave by wave, with the sprint each is due in, and the owner's moves: a
- * wave or one ticket into a sprint (this one, the next, a later one) or back where the plan and
- * Jira put it, started now whatever it waits on, or taken off the plan. The server decides what
- * may move; this only offers what it would accept.
- */
-function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown> | void }) {
+/** The owner's moves of a feature's tickets, shared by the case and the list below it. */
+type Moves = {
+  busy: boolean
+  said: string | null
+  error: string | null
+  /** Only a running feature's tickets move. */
+  running: boolean
+  act: (op: string, keys: string[], to?: string) => Promise<void>
+  /** The menu for some tickets: one, or every movable one of a wave. */
+  menu: (keys: string[], one?: Member) => DropdownMenuItem[]
+  /** A started ticket whose task failed or was stopped: it can only come off the plan. */
+  giveUp: (m: Member) => DropdownMenuItem[]
+}
+
+function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
   const [busy, setBusy] = useState(false)
   const [said, setSaid] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -269,8 +294,6 @@ function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown>
       setBusy(false)
     }
   }
-  const running = f.state === 'active'
-  /** The menu for some tickets: one, or every movable one of a wave. */
   const menu = (keys: string[], one?: Member): DropdownMenuItem[] => [
     ...f.sprints.map((s) => ({
       label: s.offset === 0 ? 'Into this sprint' : s.offset === 1 ? 'Into the next sprint' : `In ${s.offset} sprints`,
@@ -304,7 +327,6 @@ function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown>
         ]
       : []),
   ]
-  /** A started ticket whose task failed or was stopped: it can only come off the plan. */
   const giveUp = (m: Member): DropdownMenuItem[] => [
     {
       label: 'Remove from the plan',
@@ -313,6 +335,84 @@ function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown>
       onSelect: () => void act('drop', [m.key]),
     },
   ]
+  return { busy, said, error, running: f.state === 'active', act, menu, giveUp }
+}
+
+/** `S-2`, or how far off a sprint not made yet is. */
+const sprintShort = (s: SprintT) => s.name ?? `in ${s.offset} sprints`
+
+/** Where a wave's tickets not done yet run: one sprint, the first to the last, or none. */
+function waveSprint(list: Member[]): string | null {
+  const open = list.filter((m) => m.state !== 'done' && m.sprint)
+  if (!open.length) return list.length && list.every((m) => m.state === 'done') ? 'done' : null
+  const sorted = [...open].sort((a, b) => a.sprint!.offset - b.sprint!.offset)
+  const first = sprintShort(sorted[0].sprint!)
+  const last = sprintShort(sorted[sorted.length - 1].sprint!)
+  return first === last ? first : `${first}–${last}`
+}
+
+/** A ticket's card on the case: its sprint, where that comes from, and its moves. */
+function TicketCard({ m, moves }: { m: Member; moves: Moves }) {
+  const waiting = m.state !== 'done' && m.state !== 'started'
+  const can = moves.running && (movable(m) || givenUp(m))
+  if (!waiting && !can && !m.task) return null
+  return (
+    <Stack gap="2" style={{ padding: '2px 6px 4px' }}>
+      {waiting && m.sprint && (
+        <Row gap="2">
+          <SprintBadge s={m.sprint} />
+          <Text size="1" tone="muted">
+            {sprintText(m.sprint)}
+            {m.start_now ? ' · starts now' : m.pinned ? ' · moved by you' : ''}
+          </Text>
+        </Row>
+      )}
+      <SprintSources m={m} waits={false} />
+      <Row gap="2" justify="between">
+        {m.task ? <TaskLink id={m.task.id}>{m.task.key ?? m.task.id}</TaskLink> : <span />}
+        {can && (
+          <DropdownMenu
+            align="end"
+            title={m.key}
+            items={movable(m) ? moves.menu([m.key], m) : moves.giveUp(m)}
+            trigger={({ triggerProps }) => (
+              <button type="button" className="ui-csm__btn" disabled={moves.busy} aria-label={`Move ${m.key}`} {...triggerProps}>
+                Move
+              </button>
+            )}
+          />
+        )}
+      </Row>
+    </Stack>
+  )
+}
+
+/** A ticket can be moved while it has not started (or finished) yet. */
+const movable = (m: Member) => m.mine && ['planned', 'held', 'released'].includes(m.state)
+
+/** Started, but its task failed or was stopped: it holds what waits on it back until removed. */
+const givenUp = (m: Member) => m.mine && m.state === 'started' && ['failed', 'stopped'].includes(m.task?.status ?? '')
+
+/** `S-2 · 7 Dec – 20 Dec`, or the days alone for a sprint not made yet. */
+const sprintText = (s: SprintT) => (s.name ? `${s.name} · ${s.span}` : s.span)
+
+/** The current sprint is `info`; a later one is quiet. */
+function SprintBadge({ s }: { s: SprintT }) {
+  return (
+    <Badge tone={s.offset === 0 ? 'info' : 'neutral'} dot={s.offset === 0}>
+      {s.offset === 0 ? 'This sprint' : s.offset === 1 ? 'Next sprint' : `In ${s.offset} sprints`}
+    </Badge>
+  )
+}
+
+/**
+ * The feature's tickets wave by wave, with the sprint each is due in, and the owner's moves: a
+ * wave or one ticket into a sprint (this one, the next, a later one) or back where the plan and
+ * Jira put it, started now whatever it waits on, or taken off the plan. The server decides what
+ * may move; this only offers what it would accept.
+ */
+function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
+  const { busy, running, act, menu, giveUp } = moves
   const waves = f.waves.length ? f.waves : [{ id: 'plan', label: '', keys: [], parallel: 1 }]
   return (
     <Section
@@ -320,8 +420,6 @@ function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown>
       description="The sprint each starts in. Moving one here outranks both the plan and Jira; a ticket still starts only once what it waits on is done, unless you start it now."
     >
       <Stack gap="4">
-        {error && <ErrorNote>{error}</ErrorNote>}
-        {said && <Note tone="success">{said}</Note>}
         {waves.map((w, n) => {
           const list = f.members.filter((m) => m.wave === n)
           if (!list.length) return null
@@ -432,8 +530,9 @@ function TicketPlan({ f, reload }: { f: FeatureT; reload: () => Promise<unknown>
 }
 
 /** Where its sprint comes from, and what it still waits on: the plan, Jira, its blockers. */
-function SprintSources({ m }: { m: Member }) {
+function SprintSources({ m, waits = true }: { m: Member; waits?: boolean }) {
   if (m.state === 'done' || m.state === 'started') return null
+  if (!waits && !m.plan_sprint && !m.jira_sprint && !m.on_roadmap) return null
   const open = m.waits_on.filter((w) => !w.done)
   const parts: string[] = []
   if (m.plan_sprint) parts.push(`plan: ${sprintText(m.plan_sprint)}`)
@@ -442,7 +541,7 @@ function SprintSources({ m }: { m: Member }) {
   return (
     <Text size="1" tone="muted" breakAll>
       {parts.join(' · ')}
-      {open.length > 0 && !m.start_now && (
+      {waits && open.length > 0 && !m.start_now && (
         <>
           {parts.length > 0 && ' · '}
           waits on{' '}

@@ -187,9 +187,35 @@ export const PATCHES = {
       '  onPlan?: (taskId: string) => void;\n  className?: string;\n};',
       '  onPlan?: (taskId: string) => void;\n  className?: string;\n' +
         '  /** (fleet patch) A real case: each id\'s state, the clock held still */\n' +
-        '  states?: Record<string, "waiting" | "active" | "approval" | "done">;\n};',
+        '  states?: Record<string, "waiting" | "active" | "approval" | "done">;\n' +
+        '  /** (fleet patch) More on a stage, by its id, at its top right beside its name */\n' +
+        '  stageExtra?: Record<string, ReactNode>;\n' +
+        '  /** (fleet patch) More at the foot of a task\'s card, by the task\'s id */\n' +
+        '  cardExtra?: (taskId: string) => ReactNode;\n};',
     ],
-    ['onApprove, onPlan, className }: CaseModelProps) {', 'onApprove, onPlan, className, states }: CaseModelProps) {'],
+    [
+      'onApprove, onPlan, className }: CaseModelProps) {',
+      'onApprove, onPlan, className, states, stageExtra, cardExtra }: CaseModelProps) {',
+    ],
+    // `stageExtra`: what the page puts on a stage (the fleet: its sprint's actions), at its top
+    // right; the name's tag leaves it room. Nothing changes without the prop.
+    [
+      '                <span className="ui-csm__stage-label" dir="auto" title={s.label?.trim() || undefined}>\n' +
+        '                  {s.label?.trim() || "Stage"}\n' +
+        '                </span>\n',
+      '                <span className="ui-csm__stage-label" dir="auto" title={s.label?.trim() || undefined} style={stageExtra?.[s.id] != null ? { maxWidth: "calc(100% - 84px)" } : undefined}>\n' +
+        '                  {s.label?.trim() || "Stage"}\n' +
+        '                </span>\n' +
+        '                {stageExtra?.[s.id] != null ? (\n' +
+        '                  <span style={{ position: "absolute", top: 7, insetInlineEnd: 8 }}>{stageExtra[s.id]}</span>\n' +
+        '                ) : null}\n',
+    ],
+    // `cardExtra`: what the page adds to a task's card (the fleet: its sprint and moves), under
+    // what affectUI shows there. Inside the card, so a click on it keeps the card open.
+    [
+      '          ) : null}\n        </div>\n      ) : null}\n\n      {/* A milestone\'s card */}',
+      '          ) : null}\n          {cardExtra?.(card.id)}\n        </div>\n      ) : null}\n\n      {/* A milestone\'s card */}',
+    ],
     // Types only (a non-null assertion, no change at run time): the loop's condition already rules
     // out null, which TypeScript does not carry into the update clause under this app's strict
     // settings.
