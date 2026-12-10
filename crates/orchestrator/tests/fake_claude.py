@@ -327,6 +327,29 @@ for line in sys.stdin:
         out({"type": "result", "subtype": "success", "is_error": True,
              "result": "You've hit your limit · resets 3pm", "total_cost_usd": 0.75})
         continue
+    # The compaction flow. `/compact` as Claude 2.1.341 answers it in stream-json: a status line
+    # while it compacts, one with the outcome, the boundary with the sizes before and after, and a
+    # `result` of no turns.
+    if text.startswith("/compact "):
+        out({"type": "system", "subtype": "status", "status": "compacting", "session_id": session})
+        out({"type": "system", "subtype": "status", "status": None, "compact_result": "success",
+             "session_id": session})
+        out({"type": "system", "subtype": "compact_boundary", "session_id": session,
+             "compact_metadata": {"trigger": "manual", "pre_tokens": 750000, "post_tokens": 20000,
+                                  "instructions": text[len("/compact "):]}})
+        out({"type": "result", "subtype": "success", "num_turns": 0, "result": "",
+             "total_cost_usd": 0.0})
+        continue
+    # A session whose context grows past the threshold (its brief, or a message saying so), and
+    # stays small otherwise: what its call on the main thread reports, as Claude's `usage` does.
+    if "compact-probe" in text:
+        ctx = 740000 if (text.startswith("# Task") or "compact-grow" in text) else 30000
+        out({"type": "assistant", "parent_tool_use_id": None, "session_id": session,
+             "message": {"content": [{"type": "text", "text": "noted"}],
+                         "usage": {"input_tokens": 5, "cache_read_input_tokens": ctx,
+                                   "cache_creation_input_tokens": 10000, "output_tokens": 7}}})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+        continue
     # The live session flow's task: it only waits to be written to.
     if text.startswith("# Task") and "live-session" in text:
         out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})

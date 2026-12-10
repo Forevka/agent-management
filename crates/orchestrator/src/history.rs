@@ -571,11 +571,24 @@ async fn build(o: &Orchestrator, task_id: &str, jira: bool) -> Result<Option<Val
             next_run += 1;
         }
         match kind.as_str() {
+            // The orchestrator compacting the session (see `compact`): a turn of its own, which
+            // answers nothing. When it opens a session, the text after it is that session's first.
+            "in" if crate::compact::is_command(data.trim()) => {
+                entries.push(Entry::new(
+                    *at,
+                    "orchestrator",
+                    "The orchestrator compacted the session's context",
+                ));
+                waiting.push_back((Asked::Entry(entries.len() - 1), data.trim()));
+            }
             "in" => {
+                // The note a compacted session's next text carries is the orchestrator's to the
+                // agent; the text after it is what the turn is for.
+                let text = crate::compact::without_note(data);
                 let (brief, msgs) = if first_of_session {
-                    parts(data)
+                    parts(text)
                 } else {
-                    (false, vec![data.trim()])
+                    (false, vec![text.trim()])
                 };
                 first_of_session = false;
                 let mut last: Option<Asked> = None;

@@ -531,15 +531,16 @@ pub async fn progress_of(o: &Orchestrator, ids: &[String]) -> Result<HashMap<Str
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, i64, Option<i64>, i64)> = sqlx::query_as(
+    // Each run's own tokens: a resumed session's totals carry over (`usage::runs_own_sql`).
+    let rows: Vec<(String, i64, Option<i64>, i64)> = sqlx::query_as(&format!(
         "with r as (
            select task_id,
-                  sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)
-                      + coalesce(cache_write_tokens, 0))::bigint as tokens,
+                  sum(coalesce(own_input, 0) + coalesce(own_output, 0)
+                      + coalesce(own_cache_write, 0))::bigint as tokens,
                   coalesce(bool_and(active_ms is not null) filter (where turns is not null), true)
                     as known,
                   coalesce(sum(active_ms), 0)::bigint as active_ms
-             from runs where task_id = any($1) group by task_id),
+             from {runs} r group by task_id),
          w as (
            select task_id, sum(extract(epoch from answered_at - created_at))::bigint as secs
              from human_items
@@ -553,7 +554,8 @@ pub async fn progress_of(o: &Orchestrator, ids: &[String]) -> Result<HashMap<Str
            from unnest($1::text[]) t(id)
            left join r on r.task_id = t.id
            left join w on w.task_id = t.id",
-    )
+        runs = crate::usage::runs_own_sql("r.task_id = any($1)")
+    ))
     .bind(ids)
     .fetch_all(&o.db)
     .await?;
@@ -662,12 +664,13 @@ pub async fn actuals(o: &Orchestrator, task_id: &str) -> Result<Actual> {
         Option<DateTime<Utc>>,
     ) = sqlx::query_as(&format!(
         "select count(*), coalesce(sum(r.turns), 0)::bigint,
-                coalesce(sum(r.cache_read_tokens), 0)::bigint,
+                coalesce(sum(r.own_cache_read), 0)::bigint,
                 coalesce(sum(case when r.turns is null then 0 else {} end), 0)::float8,
                 count(*) filter (where r.turns is not null),
                 min(r.started_at) filter (where r.turns is not null)
-         from runs r where r.task_id = $1",
-        crate::usage::RUN_COST_SQL
+         from {} r",
+        crate::usage::RUN_COST_SQL,
+        crate::usage::runs_own_sql("r.task_id = $1")
     ))
     .bind(task_id)
     .fetch_one(&o.db)

@@ -376,15 +376,17 @@ async fn resume_later(o: &Orchestrator, task: &TaskRow, until: DateTime<Utc>) ->
 /// a new process (verified with 2.1.331: 0.0067, then 0.0113 after a second turn, then 0.0118 on
 /// the first turn after `--resume`). So a run keeps the largest total it has seen, which is its
 /// session's total so far, and a task's cost counts each session once ([`cost_of_tasks`]).
-/// Tokens come from `modelUsage`, the process's running total per model, kept the same way; only
-/// a CLI without it falls back to adding each turn's `usage`. A line without a cost changes no
-/// cost.
+/// Tokens come from `modelUsage`, the session's running total per model, kept the same way and
+/// carried over on a resume like the cost (so a run's own share is [`runs_own_sql`]'s); only a CLI
+/// without it falls back to adding each turn's `usage`. A line without a cost changes no cost.
 /// The cost is at API prices, which on a subscription is a measure of use rather than a bill.
 pub async fn record_turn(o: &Orchestrator, run_id: &str, line: &Value) -> Result<()> {
-    // Tokens: `modelUsage` is the process's running total per model (2.1.268 documents it as
-    // "cumulative across turns ... read the latest result rather than summing across results";
-    // a resumed session starts it fresh), so a run keeps the largest total it has seen, like its
-    // cost. A CLI that sends no `modelUsage` gives the turn's `usage`, added up as before.
+    // Tokens: `modelUsage` is the running total per model (2.1.268 documents it as "cumulative
+    // across turns ... read the latest result rather than summing across results"; 2.1.268
+    // started it afresh in a resumed process, 2.1.341 carries it over), so a run keeps the
+    // largest total it has seen, like its cost, and what it used on its own is worked out when it
+    // is read (`runs_own_sql`). A CLI that sends no `modelUsage` gives the turn's `usage`, added
+    // up as before.
     let totals = line["modelUsage"]
         .as_object()
         .filter(|m| !m.is_empty())
@@ -421,8 +423,8 @@ pub async fn record_turn(o: &Orchestrator, run_id: &str, line: &Value) -> Result
                                      else coalesce(cache_read_tokens, 0) + $5 end,
             cache_write_tokens = case when $8 then greatest(coalesce(cache_write_tokens, 0), $6)
                                       else coalesce(cache_write_tokens, 0) + $6 end,
-            turns = coalesce(turns, 0) + 1,
-            active_ms = coalesce(active_ms, 0) + $7
+            turns = coalesce(turns, 0) + case when $9 then 0 else 1 end,
+            active_ms = coalesce(active_ms, 0) + case when $9 then 0 else $7 end
          where run_id = $1",
     )
     .bind(run_id)
@@ -434,6 +436,9 @@ pub async fn record_turn(o: &Orchestrator, run_id: &str, line: &Value) -> Result
     // The turn's own working time (`duration_ms`), so a run's active time is the sum of its turns.
     .bind(line["duration_ms"].as_i64().unwrap_or(0).max(0))
     .bind(running)
+    // A `result` of no turns is the orchestrator's `/compact` (see `compact`): what it cost is
+    // the run's, but it is no turn of the agent's, nor its working time.
+    .bind(line["num_turns"].as_i64() == Some(0))
     .execute(&o.db)
     .await?;
     Ok(())
@@ -457,18 +462,54 @@ pub fn cost_json(row: Option<&(String, f64, i64, i64)>) -> Value {
     }
 }
 
+/// The runs `filter` selects (SQL over `runs r`, with `$` parameters the caller binds; never
+/// anything but the caller's own text), each with the tokens it used on its own: `own_input`,
+/// `own_output`, `own_cache_read` and `own_cache_write`. A run keeps its session's running totals
+/// (see [`record_turn`]), and Claude carries those over into the process that resumes the session
+/// (2.1.341, checked with the real CLI: cache reads 649, then 4101, then 7983 over three
+/// processes of one turn each; 2.1.268 started them afresh), so a run's own share is its total
+/// less the most an earlier run of the same session had reached, as [`RUN_COST_SQL`] does for the
+/// cost. A total below that was not carried over, and is the run's own. Adding the totals up
+/// instead counted a task resumed nine times about four times over (F-2240). On a CLI that starts
+/// afresh, a later run that uses more than an earlier one reached is counted short by that much,
+/// as its cost is: every node runs a CLI that carries them over.
+///
+/// The runs of one session are one task's, so `filter` taking a task's runs takes every earlier
+/// run its window needs.
+pub fn runs_own_sql(filter: &str) -> String {
+    let own = |c: &str, name: &str| {
+        format!(
+            "case when r.{c} >= coalesce(max(r.{c}) over w, 0)
+                  then r.{c} - coalesce(max(r.{c}) over w, 0) else r.{c} end as own_{name}"
+        )
+    };
+    format!(
+        "(select r.*, {}, {}, {}, {}
+            from runs r where {filter}
+          window w as (partition by coalesce(r.session_id, r.run_id)
+                       order by r.started_at, r.run_id
+                       rows between unbounded preceding and 1 preceding))",
+        own("input_tokens", "input"),
+        own("output_tokens", "output"),
+        own("cache_read_tokens", "cache_read"),
+        own("cache_write_tokens", "cache_write"),
+    )
+}
+
 /// Per task of `ids`: its cost (each run's own share, see [`RUN_COST_SQL`], so a resumed
-/// session is not counted twice), tokens (all four kinds, per turn, so added up) and turns.
+/// session is not counted twice), tokens (all four kinds, each run's own, see [`runs_own_sql`])
+/// and turns.
 pub async fn cost_of_tasks(
     o: &Orchestrator,
     ids: &[String],
 ) -> Result<Vec<(String, f64, i64, i64)>> {
     Ok(sqlx::query_as(&format!(
         "select r.task_id, coalesce(sum({RUN_COST_SQL}), 0)::float8,
-                coalesce(sum(coalesce(r.input_tokens, 0) + coalesce(r.output_tokens, 0)
-                             + coalesce(r.cache_read_tokens, 0) + coalesce(r.cache_write_tokens, 0)), 0)::bigint,
+                coalesce(sum(coalesce(r.own_input, 0) + coalesce(r.own_output, 0)
+                             + coalesce(r.own_cache_read, 0) + coalesce(r.own_cache_write, 0)), 0)::bigint,
                 coalesce(sum(r.turns), 0)::bigint
-         from runs r where r.task_id = any($1) and r.turns is not null group by r.task_id"
+         from {} r where r.turns is not null group by r.task_id",
+        runs_own_sql("r.task_id = any($1)")
     ))
     .bind(ids)
     .fetch_all(&o.db)

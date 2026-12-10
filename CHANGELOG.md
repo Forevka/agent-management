@@ -7,6 +7,31 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Long sessions are compacted.** A task keeps one Claude session from start to finish, and
+  every call re-reads all of it. F-2240's sessions reached 460k–629k tokens of context and were
+  never compacted, so each turn cost more than the last. Now a worker's or a feature owner's
+  session whose context has reached 700k tokens is compacted before its next turn. The
+  orchestrator sends Claude's `/compact`, with what the summary must keep: plan, checklist,
+  decisions, branch and MR, what comes next.
+  - It happens when the session is resumed, and when it is idle and a message arrives. It never
+    happens mid-turn.
+  - The message that follows tells the agent its session was compacted and gives it its brief
+    again. It also says whom to ask when something is unclear rather than guess: its feature
+    owner, for a feature's ticket, and the orchestrator.
+  - The task's page notes each compaction.
+  - A compaction that fails is not retried for 6 hours.
+  - A compaction counts toward the task's cost but not as one of the agent's turns.
+  - Set the threshold with `FLEET_COMPACT_AT_TOKENS` (default `700000`, at least `100000`; `0`
+    turns it off).
+  - Nodes need nothing new.
+- **Token counts no longer count a resumed session several times.** Claude (2.1.34x) carries a
+  session's token totals over when it is resumed, and the fleet added them up per run. A task
+  resumed many times therefore showed several times the tokens it used: about 4× for F-2240.
+  This affected the board card, the task page, and the measured actuals a ticket's estimate is
+  held against. Each run now counts only what it added, as the cost already did.
+
+## v0.2.51 — 2026-12-09
+
 - **A session that only waits no longer takes a node's slot.** A node's limit (`max agents`)
   now counts the sessions at work. A session that answered and waits for its next message (an
   agent waiting on a review, CI, a colleague) doesn't count once it has been quiet for 5

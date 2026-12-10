@@ -11390,6 +11390,307 @@ async fn idle_slots_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .unwrap();
 }
 
+/// A session whose context has grown past `FLEET_COMPACT_AT_TOKENS` is compacted before its next
+/// turn (see `compact`): live and idle, with `/compact` sent ahead of the owner's message; resumed,
+/// with `/compact` as the new process's first message and the text right after it. Either way the
+/// text comes with a note saying so, its brief again and whom to ask; a session that is small
+/// again is left alone. And a resumed session's running totals are counted once.
+async fn compact_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
+    let task = tasks::create_task(
+        o,
+        CreateTask {
+            project: "demo".into(),
+            title: "Long haul".into(),
+            // The fake reports a 750k context for its brief.
+            brief: "compact-probe: a long session.".into(),
+            ticket: None,
+            agent: Some("Alice".into()),
+            new_agent: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    .unwrap();
+    let id = task.id.clone();
+    let ins = || async {
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = $1 and kind = 'in' order by id",
+        )
+        .bind(&id)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let results = || async {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from task_events where task_id = $1 and kind = 'out'
+               and data like '%\"type\": \"result\"%'",
+        )
+        .bind(&id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    wait_for("the long session answers its brief", || async {
+        (results().await == 1).then_some(())
+    })
+    .await;
+    // As if its plan were approved: a session at work, not one planning (which a graceful close
+    // would end as stopped).
+    sqlx::query("update tasks set status = 'running', plan_approved = true where id = $1")
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
+    let send = |text: &'static str| {
+        let uri = format!("/api/tasks/{id}");
+        async move {
+            let r = api_post(o, &uri, json!({"op": "send", "body": {"text": text}})).await;
+            assert_eq!(r["delivered"], "to_run", "{r}");
+        }
+    };
+
+    // Live and idle at 750k: `/compact` goes first, then the owner's message with the note.
+    send("compact-probe follow-up").await;
+    wait_for("the compacted session answers the message", || async {
+        (results().await == 3).then_some(())
+    })
+    .await;
+    let seen = ins().await;
+    let n = seen.len();
+    assert_eq!(seen[n - 2], crate::compact::COMMAND, "{seen:#?}");
+    let note = &seen[n - 1];
+    assert!(
+        note.starts_with("[The orchestrator compacted your session before this message: its context had grown to about 750k tokens"),
+        "{note}"
+    );
+    assert!(
+        note.contains("fleet agent tell orchestrator"),
+        "whom to ask: {note}"
+    );
+    assert!(
+        note.contains("compact-probe: a long session."),
+        "the brief again: {note}"
+    );
+    assert!(
+        note.ends_with("[Message from the human] compact-probe follow-up"),
+        "{note}"
+    );
+    let boundary: i64 = sqlx::query_scalar(
+        "select count(*) from task_events where task_id = $1 and data like '%compact_boundary%'",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(boundary, 1, "the session was compacted, with what to keep");
+    let noted: i64 = sqlx::query_scalar(
+        "select count(*) from task_events where task_id = $1 and kind = 'note' and data like '%compacted before its next turn%'",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(noted, 1, "the task's page says so");
+
+    // Small again: the next message goes as it is.
+    send("compact-probe again").await;
+    wait_for("the small session answers", || async {
+        (results().await == 4).then_some(())
+    })
+    .await;
+    let seen = ins().await;
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some("[Message from the human] compact-probe again"),
+        "{seen:#?}"
+    );
+
+    // It grows again, and its session is closed while idle: the run that resumes it compacts it
+    // first, then takes the message.
+    send("compact-probe compact-grow").await;
+    wait_for("the grown session answers", || async {
+        (results().await == 5).then_some(())
+    })
+    .await;
+    let t = o.task(&id).await.unwrap().unwrap();
+    tasks::stop(o, &t, true).await.unwrap();
+    wait_for("the idle session closes", || async {
+        o.task(&id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+    let runs_before: i64 = sqlx::query_scalar("select count(*) from runs where task_id = $1")
+        .bind(&id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    send("compact-probe after resume").await;
+    wait_for("the resumed session answers the message", || async {
+        (results().await == 7).then_some(())
+    })
+    .await;
+    let runs_after: i64 = sqlx::query_scalar("select count(*) from runs where task_id = $1")
+        .bind(&id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(runs_after, runs_before + 1, "a new run resumed it");
+    let seen = ins().await;
+    let n = seen.len();
+    assert_eq!(seen[n - 2], crate::compact::COMMAND, "{seen:#?}");
+    assert!(
+        seen[n - 1].starts_with("[The orchestrator compacted your session")
+            && seen[n - 1].contains("[Message from the human] compact-probe after resume"),
+        "{}",
+        seen[n - 1]
+    );
+    // Same session, resumed: the boundary of its second compaction is in it.
+    let boundaries: i64 = sqlx::query_scalar(
+        "select count(*) from task_events where task_id = $1 and data like '%compact_boundary%'",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(boundaries, 2);
+
+    // The task's history shows the compactions as the orchestrator's, and the owner's messages as
+    // theirs, without the note.
+    let h = api_get(o, &format!("/api/tasks/{id}/history"))
+        .await
+        .to_string();
+    assert_eq!(
+        h.matches("The orchestrator compacted the session's context")
+            .count(),
+        2,
+        "{h}"
+    );
+    assert!(!h.contains("compacted your session"), "{h}");
+    assert!(h.contains("compact-probe after resume"), "{h}");
+
+    // A `/compact` that left no boundary (it failed: the node keeps no `status` lines) holds off
+    // another for hours, and one of Claude's synthetic messages (a usage limit's, no usage) does
+    // not hide how large the session is. Written as the real CLI writes them.
+    let t = o.task(&id).await.unwrap().unwrap();
+    let sess = t.session_id.clone().unwrap();
+    let line = |kind: &'static str, data: String| {
+        let id = id.clone();
+        async move {
+            sqlx::query("insert into task_events (task_id, kind, data) values ($1, $2, $3)")
+                .bind(&id)
+                .bind(kind)
+                .bind(data)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+    };
+    line(
+        "out",
+        format!(
+            r#"{{"type":"assistant","message":{{"model":"claude-opus-5-5","usage":{{"input_tokens":3,"cache_read_input_tokens":760000,"cache_creation_input_tokens":0}}}},"parent_tool_use_id":null,"session_id":"{sess}"}}"#
+        ),
+    )
+    .await;
+    line(
+        "out",
+        format!(
+            r#"{{"type":"assistant","message":{{"model":"<synthetic>","usage":{{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}},"parent_tool_use_id":null,"session_id":"{sess}"}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        crate::compact::due(o, &t, &sess).await.unwrap(),
+        Some(760_003),
+        "due, the synthetic line notwithstanding"
+    );
+    line("in", crate::compact::COMMAND.to_owned()).await;
+    assert_eq!(
+        crate::compact::due(o, &t, &sess).await.unwrap(),
+        None,
+        "a /compact with no boundary after it is not followed by another"
+    );
+    sqlx::query(
+        "update task_events set at = now() - interval '7 hours'
+          where id = (select max(id) from task_events where task_id = $1 and kind = 'in')",
+    )
+    .bind(&id)
+    .execute(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::compact::due(o, &t, &sess).await.unwrap(),
+        Some(760_003),
+        "hours later it is tried again"
+    );
+
+    let t = o.task(&id).await.unwrap().unwrap();
+    tasks::stop(o, &t, false).await.unwrap();
+    wait_for("the compaction task stops", || async {
+        o.task(&id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+
+    // A resumed session's running totals: each run counts what it added, once (F-2240's ticket
+    // sessions were counted about four times over). Three runs of one session, then a fresh one.
+    let tid = "tokens-carried";
+    sqlx::query(
+        "insert into tasks (id, project, title, brief, status) values ($1, 'demo', 'Tokens', 'x', 'done')",
+    )
+    .bind(tid)
+    .execute(db)
+    .await
+    .unwrap();
+    let min = |m: i64| chrono::Utc::now() - chrono::Duration::minutes(m);
+    for (run, sess, ago, [i, out, cr, cw], cost) in [
+        ("tok-1", "sess-a", 30, [100, 10, 1000, 50], 1.0),
+        ("tok-2", "sess-a", 20, [150, 15, 1600, 70], 1.5),
+        ("tok-3", "sess-a", 10, [160, 20, 1700, 80], 1.7),
+        ("tok-4", "sess-b", 5, [7, 3, 40, 5], 0.1),
+    ] {
+        sqlx::query(
+            "insert into runs (run_id, task_id, project, session_id, status, started_at, ended_at,
+                               input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                               cost_usd, turns, active_ms)
+             values ($1, $2, 'demo', $3, 'ended', $4, $4, $5, $6, $7, $8, $9, 1, 60000)",
+        )
+        .bind(run)
+        .bind(tid)
+        .bind(sess)
+        .bind(min(ago))
+        .bind(i as i64)
+        .bind(out as i64)
+        .bind(cr as i64)
+        .bind(cw as i64)
+        .bind(cost)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    let cost = crate::usage::cost_of_tasks(o, &[tid.to_owned()])
+        .await
+        .unwrap();
+    let (_, usd, tokens, turns) = &cost[0];
+    assert!((usd - 1.8).abs() < 1e-9, "{usd}");
+    // 1160 + 675 (50+5+600+20) + 125 (10+5+100+10) + 55, not the totals' 5010.
+    assert_eq!(*tokens, 2015);
+    assert_eq!(*turns, 4);
+    let progress = crate::estimates::progress_of(o, &[tid.to_owned()])
+        .await
+        .unwrap();
+    // Fresh tokens: input, output and cache writes.
+    assert_eq!(progress[tid].tokens, 160 + 75 + 25 + 15);
+    let actual = crate::estimates::actuals(o, tid).await.unwrap();
+    assert_eq!(actual.cache_read, 1000 + 600 + 100 + 40);
+    assert_eq!(actual.tokens, 275);
+    sqlx::query("delete from tasks where id = $1")
+        .bind(tid)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 /// A project whose only agent is busy grows another instead of queueing, up to the configured
 /// cap. A new agent has no Telegram bot and the owner is asked for none: only the orchestrator's
 /// bot posts. `Config::test()` allows three agents per project.
@@ -18287,6 +18588,7 @@ async fn lifecycle() {
     //     After the retrospective, whose digest reads the day's tasks.
     Box::pin(growth_flow(&o, &db)).await;
     Box::pin(idle_slots_flow(&o, &db)).await;
+    Box::pin(compact_flow(&o, &db)).await;
 
     // 24b. Planner sessions: a ticket estimated by a sealed read-only session in the project's
     //      checkout, kept out of Telegram and every list of work, and its estimate reviewed by

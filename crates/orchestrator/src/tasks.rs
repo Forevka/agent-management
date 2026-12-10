@@ -869,6 +869,18 @@ async fn dispatch_locked(
         .execute(&o.db)
         .await?;
     }
+    // A resumed session grown past `FLEET_COMPACT_AT_TOKENS` is compacted first: the run starts
+    // with `/compact`, and what it was given follows as its next message (see `compact`). A
+    // failure to tell only leaves it as large as it was.
+    let compact = match resume.as_deref() {
+        Some(session) => crate::compact::due(o, task, session)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("reading {}'s context failed: {e:#}", task.id);
+                None
+            }),
+        None => None,
+    };
     let spawn = match build_spawn(o, task, &agent, node, resume, run_id.clone()).await {
         Ok(s) => s,
         Err(e) => {
@@ -902,6 +914,13 @@ async fn dispatch_locked(
             return Ok(Dispatched::Waiting);
         }
     };
+    let mut spawn = spawn;
+    let then = compact.map(|tokens| {
+        (
+            tokens,
+            std::mem::replace(&mut spawn.prompt, crate::compact::COMMAND.to_owned()),
+        )
+    });
     let first_text = spawn.prompt.clone();
     o.server
         .send(node.id.parse()?, Body::SpawnAgent(Box::new(spawn)));
@@ -911,6 +930,25 @@ async fn dispatch_locked(
     // A new run takes its first message as one turn (see `working`): the new text alone, or,
     // with texts that waited before it, several at once.
     o.working.message_sent(&task.id, &run_id);
+    // Compacting, its first message was `/compact`; what it was given goes right after it, and
+    // the node writes it after the prompt (or keeps it for when its clone is ready). Still under
+    // the task's lock, so nothing else reaches the run in between.
+    if let Some((tokens, text)) = then {
+        let text = crate::compact::after(o, task, tokens, &text).await;
+        o.server.send(
+            node.id.parse()?,
+            Body::SendToRun {
+                agent_id: agent.id.clone(),
+                task_id: task.id.clone(),
+                run_id: run_id.clone(),
+                text: text.clone(),
+            },
+        );
+        o.record_in(&task.id, &text).await;
+        o.working.message_sent(&task.id, &run_id);
+        o.note(task, "note", &esc(&crate::compact::page_note(tokens)))
+            .await;
+    }
     let first = if prompt.is_some() && waited == 0 {
         origin.clone()
     } else {
@@ -1975,6 +2013,27 @@ async fn deliver_locked(
         }
         Ok(true)
     };
+    // A live session grown past `FLEET_COMPACT_AT_TOKENS`, idle between turns, is compacted
+    // before the text goes: `/compact`, then the text with a note (see `compact`). Never under a
+    // turn in progress, which the text joins as it is.
+    let compact = crate::compact::due_live(o, &task)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("reading {}'s context failed: {e:#}", task.id);
+            None
+        });
+    if let Some(tokens) = compact
+        && send(&task, crate::compact::COMMAND.to_owned())?
+    {
+        o.record_in(&task.id, crate::compact::COMMAND).await;
+        let text = crate::compact::after(o, &task, tokens, &text).await;
+        // The same run, which `send` just reached: it cannot be refused now.
+        send(&task, text.clone())?;
+        o.record_in(&task.id, &text).await;
+        o.note(&task, "note", &esc(&crate::compact::page_note(tokens)))
+            .await;
+        return Ok(Delivered::ToRun);
+    }
     if send(&task, text.clone())? {
         o.record_in(&task.id, &text).await;
         return Ok(Delivered::ToRun);

@@ -610,6 +610,19 @@ FLEET_RUN_SILENT_WARN_MINUTES=30
 FLEET_RUN_SILENT_STOP_MINUTES=120
 ```
 
+A task keeps one Claude session from start to finish, and every call re-reads
+all of it. A worker's or a feature owner's session whose context has grown to
+700k tokens is compacted before its next turn: when it is resumed, or when it is
+idle and a message arrives, never mid-turn. The orchestrator sends Claude's
+`/compact`. The agent is then told what happened, given its brief again, and
+told to ask its feature owner or the orchestrator about anything the summary
+left unclear. A compaction that fails is not tried again for 6 hours. Change
+the threshold (at least 100000), or turn it off (`0`), in `.env`:
+
+```sh
+FLEET_COMPACT_AT_TOKENS=700000
+```
+
 ### The Jira page
 
 Nothing to set up beyond a Jira key on each project (and its credential folder).

@@ -54,6 +54,9 @@ pub struct Config {
     pub run_silent_warn_minutes: i64,
     /// ...and stopped after this many. `0` never stops one.
     pub run_silent_stop_minutes: i64,
+    /// A worker's or feature owner's session whose context has grown to this many tokens is
+    /// compacted before its next turn (see `compact`). `0` never compacts one.
+    pub compact_at_tokens: i64,
     /// The roadmap: Jira sprints worked through by the fleet (see `roadmap`).
     pub roadmap: RoadmapConfig,
     /// The local copy of every connected Jira (see `jira_sync`).
@@ -614,6 +617,11 @@ impl Config {
                 * 1024,
             run_silent_warn_minutes: env_num("FLEET_RUN_SILENT_WARN_MINUTES", 30).max(0),
             run_silent_stop_minutes: env_num("FLEET_RUN_SILENT_STOP_MINUTES", 120).max(0),
+            // 0 turns it off; anything else is at least `compact::MIN_TOKENS`.
+            compact_at_tokens: match env_num("FLEET_COMPACT_AT_TOKENS", 700_000) {
+                n if n <= 0 => 0,
+                n => n.max(crate::compact::MIN_TOKENS),
+            },
             roadmap: roadmap.clone(),
             jira: JiraConfig::from_env(roadmap.sync_minutes),
             planner,
@@ -661,6 +669,8 @@ impl Config {
             attachment_task_max_bytes: 9 * 1024 * 1024,
             run_silent_warn_minutes: 30,
             run_silent_stop_minutes: 120,
+            // The default: the end-to-end test's scripted session reports a context above it.
+            compact_at_tokens: 700_000,
             roadmap: RoadmapConfig::test(),
             jira: JiraConfig::test(),
             planner: PlannerConfig::test(),

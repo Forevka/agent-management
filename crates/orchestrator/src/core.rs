@@ -24,6 +24,8 @@ pub(crate) const REDELIVERED_TO_RUN: &str = "delivered to a resumed or running s
 pub(crate) const REDELIVERED_QUEUED: &str = "queued for the session's next run";
 pub(crate) const REDELIVERED_KEPT: &str = "kept in the task's queue for its next run";
 pub(crate) const REDELIVERED_PLANNER: &str = "left to the planner, which sends it again";
+pub(crate) const REDELIVERED_COMPACT: &str =
+    "not sent again: the session is compacted, if it still needs it, before its next text";
 
 pub struct Orchestrator {
     pub db: PgPool,
@@ -830,6 +832,35 @@ impl Orchestrator {
                         .bind(&run_id)
                         .execute(&self.db)
                         .await?;
+                    }
+                    // The orchestrator's `/compact`, handed back by a run that was gone: sent again
+                    // as a message it would compact a session nobody checked, or be read as words.
+                    // The text that followed it comes back too, and its delivery compacts the
+                    // session first if it is still due (see `compact`).
+                    if crate::compact::is_command(&text) {
+                        self.record(&task.id, "redelivered", REDELIVERED_COMPACT)
+                            .await?;
+                        return Ok(());
+                    }
+                    // What a compacting run was given goes after its `/compact` prompt, while the
+                    // texts stay in the queue tagged with the run until it starts (see
+                    // `tasks::dispatch_locked`). Handed back by a run that never started (its
+                    // spawn failed), those texts are back in the queue already: delivering this
+                    // again would give them twice, and retry a failing spawn for ever, where a
+                    // failed spawn otherwise waits for the next message.
+                    if crate::compact::carries_note(&text) {
+                        let started: bool = sqlx::query_scalar(
+                            "select session_id is not null from runs where run_id = $1",
+                        )
+                        .bind(&run_id)
+                        .fetch_optional(&self.db)
+                        .await?
+                        .unwrap_or(true);
+                        if !started {
+                            self.record(&task.id, "redelivered", REDELIVERED_KEPT)
+                                .await?;
+                            return Ok(());
+                        }
                     }
                     // A planner's text is rebuilt and sent again by its tick, which checks what
                     // resuming here would not: a node level with this release, its planner free.
