@@ -7,6 +7,38 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **A feature's progress is tracked however its work lands.** F-2240's feature owner built most of
+  its tickets itself on one branch per repo. The fleet knew only tasks, so it still showed those
+  tickets as waiting and would have started them again.
+  - A feature owner marks each ticket it built itself with `fleet agent feature built <KEY>
+    --commit <sha> [--repo] [--branch]`. The fleet then starts no task for it, and the tickets
+    that wait on it go ahead.
+  - A built ticket is done once its Jira ticket is. The orchestrator is told of each mark, so it
+    moves the ticket in Jira as you want.
+  - Only a feature that lands on a branch can mark tickets built (`single_branch` or
+    `feature_branch`), and only on one of the feature's own branches.
+  - A ticket whose task is still at work can't be marked built.
+  - `--undo` takes a mark back.
+  - The feature's page shows where each ticket landed and how far the feature is ("5 of 12
+    landed · 3 built · 2 done"). The board's feature card counts built tickets as landed.
+- **How a feature lands can change while it runs.**
+  - `fleet agent feature branching --strategy per_ticket|feature_branch|single_branch` makes the
+    change, with `--repo-branch repo=branch@base` for a feature in several repos.
+  - `single_branch`: one branch per repo that the feature owner builds the tickets on itself, so
+    the fleet starts no task for them unless you press Start now.
+  - Each change is kept in the plan's history, noted on the feature's page, and told to the tasks
+    of its tickets still at work.
+  - The feature owner makes the change on your word, so tell it (or the orchestrator) when you
+    change the rule. At most 5 changes a day; a new reason alone changes nothing.
+- **Migration 0047** adds the built ticket's details to `feature_members` (nullable columns).
+  - After a rollback, a built ticket stays where it is.
+  - A `single_branch` feature, or one with branches per repo, waits instead of having its tickets
+    started.
+- **Nodes update themselves to this release.** It adds the two `fleet agent feature` commands, so a
+  feature owner needs a node on this release, as it already did.
+
+## v0.2.52 — 2026-12-10
+
 - **Long sessions are compacted.** A task keeps one Claude session from start to finish, and
   every call re-reads all of it. F-2240's sessions reached 460k–629k tokens of context and were
   never compacted, so each turn cost more than the last. Now a worker's or a feature owner's

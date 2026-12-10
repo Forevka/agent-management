@@ -45,6 +45,8 @@ type Member = {
   start_now: boolean
   /** The fleet sprint whose roadmap it is on, when it is on one. */
   on_roadmap: string | null
+  /** Built by the feature owner in the feature's branch: where, and at which commit (its word). */
+  built: { at: string; repo: string | null; branch: string | null; commit: string | null; note: string | null } | null
 }
 /** A fleet sprint counted from the current one (0); one past the next has no name yet. */
 type SprintT = { offset: number; name: string | null; span: string }
@@ -60,7 +62,9 @@ type FeatureT = {
   draft: boolean
   plan_item: number | null
   owner: { id: string; name: string } | null
-  branching: { strategy: string; branch?: string; base?: string; why?: string } | null
+  branching: { strategy: string; branch?: string; base?: string; why?: string; landing: string } | null
+  /** The owner's own tickets by where they stand (`built`: 3, `done`: 2, …). */
+  progress: Record<string, number>
   waves: { id: string; label: string; keys: string[]; parallel: number; sprint?: string }[]
   milestones: { id: string; label: string; after: string[] }[]
   members: Member[]
@@ -78,7 +82,31 @@ const STATE_TEXT: Record<string, string> = {
   held: 'waits for its blockers',
   released: 'released, starts in its window',
   started: 'in progress',
+  built: 'built in the feature branch',
   done: 'done',
+}
+
+/** Its work is in: done, or built in the feature's branch by the feature owner. */
+const landed = (m: { state: string }) => m.state === 'done' || m.state === 'built'
+
+/** `feature/x at 90bed86`, `in api`, as the feature owner said it. */
+function builtText(b: NonNullable<Member['built']>): string {
+  const where = [b.branch, b.repo ? `in ${b.repo}` : null].filter(Boolean).join(' ')
+  const at = b.commit ? ` at ${b.commit.slice(0, 10)}` : ''
+  return `${where}${at}`
+}
+
+/** `5 of 12 landed · 3 built · 2 done · 1 in progress`, for the page's header. */
+function progressText(p: Record<string, number>): string | null {
+  const total = Object.values(p).reduce((a, b) => a + b, 0)
+  if (!total) return null
+  const parts = [
+    p.built ? `${p.built} built` : null,
+    p.done ? `${p.done} done` : null,
+    p.started ? `${p.started} in progress` : null,
+  ].filter(Boolean)
+  const landedN = (p.built ?? 0) + (p.done ?? 0)
+  return [`${landedN} of ${total} landed`, ...parts].join(' · ')
 }
 
 const FEATURE_STATE: Record<string, [string, 'info' | 'success' | 'warning' | 'neutral']> = {
@@ -142,7 +170,15 @@ function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown
       label: m.title ? `${m.key} · ${m.title}` : m.key,
       kind: 'agent' as const,
       // Not started yet: the sprint it is due in, where its agent's name goes once it runs.
-      by: m.by ?? (m.state === 'done' ? 'done' : m.sprint ? `${sprintShort(m.sprint)} · not started` : 'not started'),
+      by:
+        m.by ??
+        (m.state === 'done'
+          ? 'done'
+          : m.state === 'built'
+            ? 'built by the feature owner'
+            : m.sprint
+              ? `${sprintShort(m.sprint)} · not started`
+              : 'not started'),
       agentId: m.task?.id ?? m.key,
       entry: m.waits_on.map((w) => w.key),
     })),
@@ -164,7 +200,8 @@ function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown
     entry: m.after,
   }))
   const states: Record<string, 'waiting' | 'active' | 'approval' | 'done'> = {}
-  for (const m of f.members) states[m.key] = m.state === 'done' ? 'done' : m.state === 'started' ? 'active' : 'waiting'
+  // Built in the feature's branch counts as landed: what waits on it goes ahead.
+  for (const m of f.members) states[m.key] = landed(m) ? 'done' : m.state === 'started' ? 'active' : 'waiting'
   for (const x of f.outside) states[x.key] = x.done ? 'done' : 'waiting'
   for (const m of f.milestones) states[`m:${m.id}`] = m.after.every((k) => states[k] === 'done') ? 'done' : 'waiting'
   if (f.plan_item) states[APPROVAL] = 'approval'
@@ -190,6 +227,11 @@ function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown
               {label}
             </Badge>
             <TaskLink id={f.task}>{f.key}</TaskLink>
+            {progressText(f.progress ?? {}) && (
+              <Text size="1" tone="muted">
+                {progressText(f.progress ?? {})}
+              </Text>
+            )}
             {f.owner && (
               <Text size="1" tone="muted">
                 owned by {f.owner.name}
@@ -228,9 +270,7 @@ function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown
       />
       {f.branching && (
         <Text size="2" tone="muted">
-          {f.branching.strategy === 'feature_branch'
-            ? `Lands on the feature branch ${f.branching.branch ?? ''}${f.branching.base ? ` from ${f.branching.base}` : ''}`
-            : 'Each ticket lands as its own merge request'}
+          {`Lands ${f.branching.landing}`}
           {f.branching.why ? `: ${f.branching.why}` : ''}
         </Text>
       )}
@@ -273,6 +313,8 @@ type Moves = {
   menu: (keys: string[], one?: Member) => DropdownMenuItem[]
   /** A started ticket whose task failed or was stopped: it can only come off the plan. */
   giveUp: (m: Member) => DropdownMenuItem[]
+  /** A ticket built in the feature's branch: it can only come off the plan. */
+  removeBuilt: (m: Member) => DropdownMenuItem[]
 }
 
 function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
@@ -335,7 +377,15 @@ function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
       onSelect: () => void act('drop', [m.key]),
     },
   ]
-  return { busy, said, error, running: f.state === 'active', act, menu, giveUp }
+  const removeBuilt = (m: Member): DropdownMenuItem[] => [
+    {
+      label: 'Remove from the plan',
+      description: 'Built in the feature branch, but the feature should not count it',
+      danger: true,
+      onSelect: () => void act('drop', [m.key]),
+    },
+  ]
+  return { busy, said, error, running: f.state === 'active', act, menu, giveUp, removeBuilt }
 }
 
 /** `S-2`, or how far off a sprint not made yet is. */
@@ -343,8 +393,8 @@ const sprintShort = (s: SprintT) => s.name ?? `in ${s.offset} sprints`
 
 /** Where a wave's tickets not done yet run: one sprint, the first to the last, or none. */
 function waveSprint(list: Member[]): string | null {
-  const open = list.filter((m) => m.state !== 'done' && m.sprint)
-  if (!open.length) return list.length && list.every((m) => m.state === 'done') ? 'done' : null
+  const open = list.filter((m) => !landed(m) && m.sprint)
+  if (!open.length) return list.length && list.every(landed) ? (list.every((m) => m.state === 'done') ? 'done' : 'built') : null
   const sorted = [...open].sort((a, b) => a.sprint!.offset - b.sprint!.offset)
   const first = sprintShort(sorted[0].sprint!)
   const last = sprintShort(sorted[sorted.length - 1].sprint!)
@@ -353,11 +403,16 @@ function waveSprint(list: Member[]): string | null {
 
 /** A ticket's card on the case: its sprint, where that comes from, and its moves. */
 function TicketCard({ m, moves }: { m: Member; moves: Moves }) {
-  const waiting = m.state !== 'done' && m.state !== 'started'
-  const can = moves.running && (movable(m) || givenUp(m))
-  if (!waiting && !can && !m.task) return null
+  const waiting = !landed(m) && m.state !== 'started'
+  const can = moves.running && (movable(m) || givenUp(m) || m.state === 'built')
+  if (!waiting && !can && !m.task && !m.built) return null
   return (
     <Stack gap="2" style={{ padding: '2px 6px 4px' }}>
+      {m.built && (
+        <Text size="1" tone="muted">
+          Built: {builtText(m.built)}
+        </Text>
+      )}
       {waiting && m.sprint && (
         <Row gap="2">
           <SprintBadge s={m.sprint} />
@@ -374,7 +429,7 @@ function TicketCard({ m, moves }: { m: Member; moves: Moves }) {
           <DropdownMenu
             align="end"
             title={m.key}
-            items={movable(m) ? moves.menu([m.key], m) : moves.giveUp(m)}
+            items={movable(m) ? moves.menu([m.key], m) : m.state === 'built' ? moves.removeBuilt(m) : moves.giveUp(m)}
             trigger={({ triggerProps }) => (
               <button type="button" className="ui-csm__btn" disabled={moves.busy} aria-label={`Move ${m.key}`} {...triggerProps}>
                 Move
@@ -459,10 +514,16 @@ function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
                       {m.title ?? m.key}
                     </Text>
                     <Row gap="2">
-                      {m.state !== 'done' && m.state !== 'started' && m.sprint && <SprintBadge s={m.sprint} />}
+                      {!landed(m) && m.state !== 'started' && m.sprint && <SprintBadge s={m.sprint} />}
+                      {m.state === 'built' && (
+                        <Badge tone="success" dot>
+                          Built
+                        </Badge>
+                      )}
                       <Text size="1" tone="muted" breakAll>
-                        {m.state !== 'done' && m.state !== 'started' && m.sprint ? `${sprintText(m.sprint)} · ` : ''}
-                        {m.start_now ? 'starts now, whatever it waits on' : (STATE_TEXT[m.state] ?? m.state)}
+                        {!landed(m) && m.state !== 'started' && m.sprint ? `${sprintText(m.sprint)} · ` : ''}
+                        {m.start_now && !landed(m) ? 'starts now, whatever it waits on' : (STATE_TEXT[m.state] ?? m.state)}
+                        {m.built && ` · ${builtText(m.built)}`}
                         {m.pinned && !m.start_now && ' · moved by you'}
                         {m.task && (
                           <>
@@ -480,11 +541,11 @@ function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
                       </Text>
                     )}
                   </Stack>
-                  {running && (movable(m) || givenUp(m)) && (
+                  {running && (movable(m) || givenUp(m) || m.state === 'built') && (
                     <DropdownMenu
                       align="end"
                       title={m.key}
-                      items={movable(m) ? menu([m.key], m) : giveUp(m)}
+                      items={movable(m) ? menu([m.key], m) : m.state === 'built' ? moves.removeBuilt(m) : giveUp(m)}
                       trigger={({ triggerProps }) => (
                         <Button size="sm" variant="ghost" loading={busy} aria-label={`Move ${m.key}`} {...triggerProps}>
                           Move
@@ -531,7 +592,7 @@ function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
 
 /** Where its sprint comes from, and what it still waits on: the plan, Jira, its blockers. */
 function SprintSources({ m, waits = true }: { m: Member; waits?: boolean }) {
-  if (m.state === 'done' || m.state === 'started') return null
+  if (landed(m) || m.state === 'started') return null
   if (!waits && !m.plan_sprint && !m.jira_sprint && !m.on_roadmap) return null
   const open = m.waits_on.filter((w) => !w.done)
   const parts: string[] = []
@@ -603,7 +664,8 @@ export function FeatureCards({ project }: { project?: string }) {
           <ProjectCard
             key={f.task}
             title={`${f.root} · ${f.title}`}
-            tasks={f.members.map((m) => ({ id: m.key, label: `${m.key} · ${STATE_TEXT[m.state] ?? m.state}`, done: m.state === 'done', assignee: m.by ?? undefined }))}
+            // The ring counts what has landed: done, or built in the feature branch.
+            tasks={f.members.map((m) => ({ id: m.key, label: `${m.key} · ${STATE_TEXT[m.state] ?? m.state}`, done: landed(m), assignee: m.by ?? undefined }))}
             onTasksChange={noop}
             statuses={CARD_STATUSES}
             status={status}

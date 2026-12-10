@@ -12469,6 +12469,256 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     assert!(e.to_string().contains("owner"), "{e}");
     owner_answer(o, card.id, Answer::Dismiss).await.unwrap();
 
+    // 5. How it lands changes while it runs: to one branch per repo that the feature owner builds
+    //    the tickets on itself. Kept with the plan, said on its page; a change with no reason,
+    //    an unknown strategy or a branch strategy with no branch is refused.
+    let owner_agent = task.agent_id.clone().unwrap();
+    let as_owner = |tool: &'static str, args: Value| {
+        let (agent, id) = (owner_agent.clone(), task_id.clone());
+        async move { call_as(o, &agent, &id, tool, args).await }
+    };
+    for (bad, why) in [
+        (
+            json!({"strategy": "single_branch", "branches": ["api=feat/x"]}),
+            "--why",
+        ),
+        (
+            json!({"strategy": "rebase_all", "why": "x"}),
+            "per_ticket, feature_branch or single_branch",
+        ),
+        (
+            json!({"strategy": "single_branch", "why": "x"}),
+            "needs its branch",
+        ),
+        (
+            json!({"strategy": "single_branch", "branch": "a..b", "why": "x"}),
+            "is not a branch name",
+        ),
+    ] {
+        let e = as_owner("feature_branching", bad).await.unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+    }
+    let changed = as_owner(
+        "feature_branching",
+        json!({"strategy": "single_branch",
+               "branches": ["api=feat/claims@development", "core=feature/claims"],
+               "why": "the owner's rule: one branch and one MR per repo"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        changed.result.contains("one branch per repo") && changed.result.contains("starts no task"),
+        "{}",
+        changed.result
+    );
+    let (strategy, history): (String, i64) = sqlx::query_as(
+        "select f.plan->'branching'->>'strategy',
+                (select count(*) from feature_plans p where p.feature_task = f.task_id and p.kind = 'branching')
+           from features f where f.task_id = $1",
+    )
+    .bind(&task_id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!((strategy.as_str(), history), ("single_branch", 1));
+    assert!(said("How it lands changed").await > 0, "said on its page");
+    // A new reason alone changes nothing.
+    let same = as_owner(
+        "feature_branching",
+        json!({"strategy": "single_branch",
+               "branches": ["api=feat/claims@development", "core=feature/claims"],
+               "why": "said again"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(same.result.starts_with("Unchanged"), "{}", same.result);
+
+    // From now on the fleet starts no task for a ticket, though nothing holds it back any more
+    // (its blockers are done): the feature owner builds it. The owner's Start now still starts it.
+    sqlx::query("delete from roadmap_items where feature_task = $1 and jira_key = $2")
+        .bind(&task_id)
+        .bind(mine2)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update feature_members set state = 'planned', start_now = false, sprint_pin = $3,
+                task_id = null
+          where feature_task = $1 and jira_key = $2",
+    )
+    .bind(&task_id)
+    .bind(mine2)
+    .bind(sprint_now.starts_on)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::roadmap::tick(o).await.unwrap();
+    assert_eq!(
+        member_state().await,
+        "held",
+        "built by the feature owner, not started by the fleet"
+    );
+    assert_eq!(open_row().await, Some((sprint_now.id, "held".to_owned())));
+    feature_act("start_now", None).await;
+    crate::roadmap::tick(o).await.unwrap();
+    assert!(
+        matches!(member_state().await.as_str(), "released" | "started"),
+        "{}",
+        member_state().await
+    );
+    let started: Option<String> = sqlx::query_scalar(
+        "select task_id from roadmap_items where feature_task = $1 and jira_key = $2 and task_id is not null",
+    )
+    .bind(&task_id)
+    .bind(mine2)
+    .fetch_optional(db)
+    .await
+    .unwrap();
+    if let Some(t) = &started {
+        // Marking it built waits for its task: one still at work is refused.
+        let e = as_owner(
+            "feature_built",
+            json!({"keys": [mine2], "commit": "90bed86", "repo": "core"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("being worked on"), "{e}");
+        tasks::owner_stop(o, t).await.unwrap();
+    }
+
+    // 6. A ticket it built itself is marked so, with where and at which commit: the fleet starts
+    //    no task for it, its page and status show it, and the owner follows the feature by it.
+    for (bad, why) in [
+        (
+            json!({"keys": [mine2], "commit": "not-a-sha", "repo": "core"}),
+            "--commit",
+        ),
+        (json!({"keys": [mine2], "commit": "90bed86"}), "--branch"),
+        (
+            json!({"keys": [mine1], "commit": "90bed86", "repo": "core"}),
+            "done already",
+        ),
+        (
+            json!({"keys": ["BIOINS-1"], "commit": "90bed86", "repo": "core"}),
+            "not one of",
+        ),
+    ] {
+        let e = as_owner("feature_built", bad).await.unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+    }
+    let marked = as_owner(
+        "feature_built",
+        json!({"keys": [mine2], "commit": "90BED86", "repo": "core", "note": "intake"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        marked.result.contains("Marked built") && marked.result.contains("1 built"),
+        "{}",
+        marked.result
+    );
+    let built: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "select state, built_repo, built_branch, built_commit from feature_members
+          where feature_task = $1 and jira_key = $2",
+    )
+    .bind(&task_id)
+    .bind(mine2)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        built,
+        (
+            "built".to_owned(),
+            Some("core".to_owned()),
+            Some("feature/claims".to_owned()),
+            Some("90bed86".to_owned())
+        ),
+        "the branch of the repository it names"
+    );
+    let waiting_rows: i64 = sqlx::query_scalar(
+        "select count(*) from roadmap_items where feature_task = $1 and jira_key = $2
+           and task_id is null and state in ('held', 'approved')",
+    )
+    .bind(&task_id)
+    .bind(mine2)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(waiting_rows, 0, "nothing waits to start for a built ticket");
+    assert!(
+        crate::features::member_keys(o)
+            .await
+            .unwrap()
+            .contains(&("demo".to_owned(), mine2.to_owned())),
+        "still the feature's: the roadmap never plans it on its own"
+    );
+    let page = api_get(o, &format!("/api/features/{task_id}")).await;
+    let second = page["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["key"] == mine2)
+        .unwrap()
+        .clone();
+    assert_eq!(second["built"]["branch"], "feature/claims", "{second}");
+    assert_eq!(second["built"]["commit"], "90bed86", "{second}");
+    assert_eq!(page["progress"]["built"], 1, "{page}");
+    assert_eq!(page["progress"]["done"], 1, "{page}");
+    assert!(
+        page["branching"]["landing"]
+            .as_str()
+            .unwrap()
+            .contains("feat/claims in api"),
+        "{page}"
+    );
+    let status = as_owner("feature_status", json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status
+            .result
+            .contains("built on feature/claims in core at 90bed86")
+            && status.result.contains("Progress: 1 built, 1 done (of 2)"),
+        "{}",
+        status.result
+    );
+    // A tick leaves it built: its Jira ticket is not done.
+    crate::roadmap::tick(o).await.unwrap();
+    assert_eq!(member_state().await, "built");
+    // Taken back: on the plan again.
+    let undone = as_owner("feature_built", json!({"keys": [mine2], "undo": true}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        undone.result.contains("back on the plan"),
+        "{}",
+        undone.result
+    );
+    assert_ne!(member_state().await, "built");
+    // Built again, and done once its Jira ticket is.
+    as_owner(
+        "feature_built",
+        json!({"keys": [mine2], "commit": "a1b2c3d", "branch": "feat/claims", "repo": "api"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    sqlx::query("update jira_issues set status_category = 'done' where jira_key = $1")
+        .bind(mine2)
+        .execute(db)
+        .await
+        .unwrap();
+    crate::roadmap::tick(o).await.unwrap();
+    assert_eq!(member_state().await, "done");
+    let page = api_get(o, &format!("/api/features/{task_id}")).await;
+    assert_eq!(page["progress"]["done"], 2, "{page}");
+
     // A feature owner never completes: its session stays as long as it is let. The owner stops
     // it here, so its node's slot is free for the flows after this one.
     tasks::owner_stop(o, &task_id).await.unwrap();

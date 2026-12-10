@@ -863,16 +863,59 @@ pub enum FeatureCmd {
     Candidates,
     /// Store your feature's plan, after checking it: JSON ("-" reads it from stdin, in a
     /// heredoc). Shape: {"area", "code_paths", "labels", "branching": {"strategy": per_ticket |
-    /// feature_branch, "branch", "base", "why"}, "members": [{"key", "why"}], "outside": [{"key",
-    /// "who", "why"}], "deps": [{"key", "on", "why"}], "waves": [{"id", "label", "keys",
-    /// "parallel", "sprint": current | next | +N}], "milestones": [{"id", "label", "after"}]}.
-    /// Then present it with ExitPlanMode.
+    /// feature_branch | single_branch, "branch", "base", "branches": [{"repo", "branch",
+    /// "base"}], "why"}, "members": [{"key", "why"}], "outside": [{"key", "who", "why"}], "deps":
+    /// [{"key", "on", "why"}], "waves": [{"id", "label", "keys", "parallel", "sprint": current |
+    /// next | +N}], "milestones": [{"id", "label", "after"}]}. Then present it with ExitPlanMode.
     Plan {
         #[arg(long)]
         spec: String,
     },
-    /// Where your feature stands: its plan and its tickets.
+    /// Where your feature stands: its plan, its progress and its tickets.
     Status,
+    /// Tickets you built yourself in the feature's branch: the fleet then starts no task for
+    /// them, what waits on them goes ahead, and the owner sees where each landed. Mark each as
+    /// soon as its commits are on the branch.
+    Built {
+        /// The tickets (BIOINS-6240 BIOINS-6243).
+        #[arg(required = true)]
+        keys: Vec<String>,
+        /// The commit the work landed in on the branch (its last one).
+        #[arg(long, required_unless_present = "undo")]
+        commit: Option<String>,
+        /// The branch (the feature's own when it names one, or the one of --repo).
+        #[arg(long)]
+        branch: Option<String>,
+        /// The repository, when the feature spans several.
+        #[arg(long)]
+        repo: Option<String>,
+        /// A line about it ("-" reads it from stdin).
+        #[arg(long)]
+        note: Option<String>,
+        /// Not built after all: back on the plan.
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Change how your feature's work lands while it runs: per_ticket (a task and a merge request
+    /// each), feature_branch (a task each, into one branch) or single_branch (one branch per repo
+    /// that you build the tickets on yourself; mark each `built`). Kept with the plan, shown on
+    /// its page and told to its tickets' tasks at work.
+    Branching {
+        #[arg(long)]
+        strategy: String,
+        /// The branch, for one repository.
+        #[arg(long)]
+        branch: Option<String>,
+        /// What it branches from.
+        #[arg(long)]
+        base: Option<String>,
+        /// One per repository: repo=branch, or repo=branch@base.
+        #[arg(long = "repo-branch")]
+        repo_branch: Vec<String>,
+        /// Why it changes: whose decision, what for ("-" reads it from stdin).
+        #[arg(long)]
+        why: String,
+    },
     // Orchestrator only.
     /// The fleet's features.
     List,
@@ -1553,6 +1596,33 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             ("feature_plan", json!({"spec": stdin_if_dash(spec)?}))
         }
         AgentCmd::Feature(FeatureCmd::Status) => ("feature_status", json!({})),
+        AgentCmd::Feature(FeatureCmd::Built {
+            keys,
+            commit,
+            branch,
+            repo,
+            note,
+            undo,
+        }) => (
+            "feature_built",
+            json!({
+                "keys": keys, "commit": commit, "branch": branch, "repo": repo,
+                "note": note.map(stdin_if_dash).transpose()?, "undo": undo,
+            }),
+        ),
+        AgentCmd::Feature(FeatureCmd::Branching {
+            strategy,
+            branch,
+            base,
+            repo_branch,
+            why,
+        }) => (
+            "feature_branching",
+            json!({
+                "strategy": strategy, "branch": branch, "base": base, "branches": repo_branch,
+                "why": stdin_if_dash(why)?,
+            }),
+        ),
         AgentCmd::Feature(FeatureCmd::List) => ("feature_list", json!({})),
         AgentCmd::Feature(FeatureCmd::Show { id }) => ("feature_show", json!({"id": id})),
         AgentCmd::Feature(FeatureCmd::Start { key, project, why }) => (
@@ -2141,7 +2211,13 @@ async fn attach_file(
 fn shown(role: &str, path: &str) -> bool {
     use crate::skill::{FEATURE_ROLE, PLANNER_ROLE, RETRO_ROLE, SECRETARY_ROLE, TRIAGE_ROLE};
     // A feature owner's own, besides a worker's (the orchestrator's `features::TOOLS`).
-    const FEATURE: &[&str] = &["feature candidates", "feature plan", "feature status"];
+    const FEATURE: &[&str] = &[
+        "feature candidates",
+        "feature plan",
+        "feature status",
+        "feature built",
+        "feature branching",
+    ];
     use crate::tools::BRAIN_ROLE;
     // Triage: its own four, and reads to judge by (the orchestrator's `triage::READS`).
     const TRIAGE: &[&str] = &[
@@ -2263,6 +2339,8 @@ fn shown(role: &str, path: &str) -> bool {
         "feature candidates",
         "feature plan",
         "feature status",
+        "feature built",
+        "feature branching",
     ];
     match role {
         SECRETARY_ROLE => READS.contains(&path) || SECRETARY.contains(&path),
@@ -2711,7 +2789,13 @@ mod tests {
     fn feature_commands_are_shown_to_whom_they_serve() {
         let feature = crate::skill::FEATURE_ROLE;
         let brain = crate::tools::BRAIN_ROLE;
-        for own in ["feature candidates", "feature plan", "feature status"] {
+        for own in [
+            "feature candidates",
+            "feature plan",
+            "feature status",
+            "feature built",
+            "feature branching",
+        ] {
             assert!(shown(feature, own), "{own}");
             assert!(!shown(brain, own), "{own}");
             assert!(!shown("implementor", own), "{own}");
@@ -2737,6 +2821,43 @@ mod tests {
             (args["key"].as_str(), args["project"].as_str()),
             (Some("BIOINS-6248"), Some("bioins"))
         );
+        let (tool, args) = call(&[
+            "feature",
+            "built",
+            "BIOINS-6240",
+            "BIOINS-6243",
+            "--commit",
+            "90bed86",
+            "--repo",
+            "trustcore",
+        ]);
+        assert_eq!(tool, "feature_built");
+        assert_eq!(args["keys"], json!(["BIOINS-6240", "BIOINS-6243"]));
+        assert_eq!(
+            (args["commit"].as_str(), args["repo"].as_str()),
+            (Some("90bed86"), Some("trustcore"))
+        );
+        assert_eq!(args["undo"], false);
+        let (_, args) = call(&["feature", "built", "BIOINS-6240", "--undo"]);
+        assert_eq!(args["undo"], true, "no commit needed to undo");
+        let (tool, args) = call(&[
+            "feature",
+            "branching",
+            "--strategy",
+            "single_branch",
+            "--repo-branch",
+            "trustcore=feature/x@development",
+            "--repo-branch",
+            "api=feat/y",
+            "--why",
+            "the owner's rule",
+        ]);
+        assert_eq!(tool, "feature_branching");
+        assert_eq!(
+            args["branches"],
+            json!(["trustcore=feature/x@development", "api=feat/y"])
+        );
+        assert_eq!(args["strategy"], "single_branch");
     }
 
     #[derive(Parser)]
