@@ -157,6 +157,41 @@ pub enum AgentCmd {
     /// Be woken later without keeping this session alive: the orchestrator is the alarm clock.
     #[command(subcommand)]
     Wake(WakeCmd),
+    /// Be woken when a check says so, without being woken to run it: the node runs `--run`
+    /// where you are every `--every`, and wakes you only once the conditions hold (an exit code,
+    /// a regex on the output, a change in it, and/or a condition in words that a small model
+    /// judges), with what the check saw. For anything a command can check: a pipeline, a merge
+    /// request, a deploy, a URL. Cancel it with `wake cancel W-n`.
+    Watch {
+        /// The check, a shell command (bash) run where you are now, with your project's secrets
+        /// (`fleet secret get`/`exec` work). Read-only, quick, and printing what decides it: a
+        /// status, not a log. "-" reads it from stdin.
+        #[arg(long)]
+        run: String,
+        /// What you are waiting for and what to do when you wake ("-" reads it from stdin).
+        #[arg(long)]
+        note: String,
+        /// How often to check: 2m at least, 5m by default.
+        #[arg(long)]
+        every: Option<String>,
+        /// Give up after this long (3h, 1d; a day by default, a week at most): you are then woken
+        /// with what the last check saw.
+        #[arg(long = "for")]
+        for_: Option<String>,
+        /// Wake when the command exits with this code.
+        #[arg(long)]
+        until_exit: Option<i32>,
+        /// Wake when the output matches this regex.
+        #[arg(long)]
+        until_match: Option<String>,
+        /// Wake when the output differs from the last check's.
+        #[arg(long)]
+        on_change: bool,
+        /// A condition in words, for a small model to judge once the others hold ("the pipeline
+        /// finished; if it failed, name the failing jobs"). Its summary is what you get.
+        #[arg(long)]
+        when: Option<String>,
+    },
     /// The project's Jira, through the orchestrator (it holds the credential, you never do).
     #[command(subcommand)]
     Jira(JiraCmd),
@@ -1004,7 +1039,9 @@ pub enum StandingCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum WakeCmd {
-    /// Ask to be woken: --in 30m, --at <time>, --every 30m, or --when "<condition in words>".
+    /// Ask to be woken: --in 30m, --at <time>, --every 1h, or --when "<condition in words>".
+    /// Waiting for something a command can check (a pipeline, a merge request)? Use
+    /// `fleet agent watch` instead: each nap resumes your whole session just to look.
     Set {
         /// What you are waiting for and what to do when you wake ("-" reads it from stdin).
         /// It is handed back to you verbatim, so write it to your own future self.
@@ -1016,7 +1053,7 @@ pub enum WakeCmd {
         /// A time (RFC 3339).
         #[arg(long)]
         at: Option<String>,
-        /// Repeat instead of waking once (at least 5m).
+        /// Repeat instead of waking once (at least 1h).
         #[arg(long)]
         every: Option<String>,
         /// The condition in plain words; the orchestrator writes it for you. Only for what it
@@ -1289,6 +1326,31 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             json!({"note": stdin_if_dash(note)?, "in": in_, "at": at, "every": every,
                    "when": when.map(stdin_if_dash).transpose()?, "until": until}),
         ),
+        AgentCmd::Watch {
+            run,
+            note,
+            every,
+            for_,
+            until_exit,
+            until_match,
+            on_change,
+            when,
+        } => {
+            if run == "-" && note == "-" {
+                bail!("only one of --run and --note can be read from stdin");
+            }
+            // Where the agent is: the check runs there when it is the project's checkout or one
+            // of its worktrees (the node decides).
+            let dir = std::env::current_dir()
+                .ok()
+                .map(|d| d.display().to_string());
+            (
+                "wake_watch",
+                json!({"run": stdin_if_dash(run)?, "note": stdin_if_dash(note)?, "every": every,
+                       "for": for_, "until_exit": until_exit, "until_match": until_match,
+                       "on_change": on_change, "when": when, "dir": dir}),
+            )
+        }
         AgentCmd::Jira(JiraCmd::Issue { issue, project }) => {
             ("jira_issue", json!({"issue": issue, "project": project}))
         }
@@ -2304,6 +2366,7 @@ fn shown(role: &str, path: &str) -> bool {
         "wake set",
         "wake list",
         "wake cancel",
+        "watch",
         "jira issue",
         "jira search",
         "jira sprint",
@@ -2341,6 +2404,8 @@ fn shown(role: &str, path: &str) -> bool {
         "feature status",
         "feature built",
         "feature branching",
+        // It has no checkout to check in (the orchestrator refuses it).
+        "watch",
     ];
     match role {
         SECRETARY_ROLE => READS.contains(&path) || SECRETARY.contains(&path),
@@ -2734,6 +2799,11 @@ mod tests {
             let allowed = fleet_proto::ALLOWED_AS_THEY_ARE.contains(&name.as_str());
             if name == "attach" {
                 assert!(!allowed, "attach reads a local file: Claude Code judges it");
+            } else if name == "watch" {
+                assert!(
+                    !allowed,
+                    "watch stores a command the node runs later: Claude Code judges it"
+                );
             } else {
                 assert!(allowed, "{name} is not in ALLOWED_AS_THEY_ARE");
             }
@@ -3441,6 +3511,31 @@ mod tests {
             call(&["wake", "arm", "W-3", "--script", "true"]),
             ("wake_arm", json!({"id": "W-3", "script": "true"}))
         );
+        let (tool, args) = call(&[
+            "watch",
+            "--run",
+            "glab ci get -p 30288 -F json",
+            "--note",
+            "fix it if red",
+            "--until-match",
+            r#""status":"(success|failed)""#,
+            "--when",
+            "it finished",
+            "--every",
+            "5m",
+        ]);
+        assert_eq!(tool, "wake_watch");
+        assert_eq!(args["run"], json!("glab ci get -p 30288 -F json"));
+        assert_eq!(args["until_match"], json!(r#""status":"(success|failed)""#));
+        assert_eq!(args["on_change"], json!(false));
+        assert_eq!(
+            (args["every"].clone(), args["when"].clone()),
+            (json!("5m"), json!("it finished"))
+        );
+        // Where the agent is goes with it: the node runs the check there.
+        assert!(args["dir"].is_string(), "{args}");
+        let both = T::try_parse_from(["t", "watch", "--run", "-", "--note", "-"]).unwrap();
+        assert!(to_call(both.cmd).is_err(), "one stdin");
         assert_eq!(
             call(&["todo", "update", "T-3", "--status", "done"]),
             ("todo_update", json!({"id": "T-3", "status": "done"}))

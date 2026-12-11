@@ -7,6 +7,40 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **An agent waiting on a pipeline or a merge request is no longer woken just to look.** Agents
+  followed their merge requests on 40-minute timers. Each one resumed a 400-700k-token session to
+  read one pipeline status: BIOINS-6238 armed 44 in two days and used about $140 of usage doing
+  little else.
+  - `fleet agent watch --run "<check>" --every 5m --until-match '<regex>' --note "..."` hands the
+    check to the node. The node runs the command where the agent works, with the project's
+    secrets, every 5 minutes (2 at least), and wakes the agent once, when the conditions hold. It
+    hands the agent what the check saw.
+  - Conditions: `--until-exit <code>`, `--until-match <regex>` and `--on-change` (the output
+    differs from the last check's) cost nothing. `--when "<words>"` asks a small model, once
+    the others hold, whether the condition holds, and gives the agent its summary. The model is
+    one sealed `claude -p` call with no tools, settings or MCP servers. It is Haiku unless you
+    set **`FLEET_WATCH_MODEL`**.
+  - A watch gives up after `--for` (a day by default, a week at most) and wakes the agent with
+    the last result. A check that fails three times in a row wakes the agent to fix it: it cannot
+    run, it times out after a minute, or its judge cannot decide. A node whose Claude command
+    carries flags that would widen the judge (its own `--mcp-config`, `--settings` and so on)
+    judges nothing, as it runs no sealed session.
+  - Checks run only on the node the agent armed the watch on, where its worktree is. While that
+    node is away, the watch waits.
+    `wake list` shows each watch's checks and what the last one saw; `wake cancel W-n` stops one.
+  - `watch` is the one fleet command, besides `attach`, that Claude Code still checks before it
+    runs: it stores a command that runs later, unattended. It is refused while a plan waits for
+    approval, and to the orchestrator.
+  - A plain repeating timer now needs `--every 1h` at least. Timer replies and wake messages point
+    agents to `watch`, and the skill tells them to follow merge requests with watches.
+- **Migration 0048** adds `wakeups.watch` (nullable) and allows the kind `watch`. After a rollback,
+  the older release leaves a watch alone until it expires, then wakes its agent as with any
+  expired wakeup.
+- **Nodes update themselves to this release.** Watches need it: a check goes only to a node on
+  this release.
+
+## v0.2.53 — 2026-12-10
+
 - **A feature's progress is tracked however its work lands.** F-2240's feature owner built most of
   its tickets itself on one branch per repo. The fleet knew only tasks, so it still showed those
   tickets as waiting and would have started them again.

@@ -122,6 +122,27 @@ if OLD_CLI and "--strict-mcp-config" in sys.argv:
     sys.stderr.write("error: unknown option '--strict-mcp-config'\n")
     sys.exit(1)
 
+# A watch's judge (the node's `watch.rs`): one `-p` call with a JSON schema, answered on stdout
+# as the real CLI does (`--output-format json`, the answer in `structured_output`). It refuses a
+# call that is not sealed. Its rule: the condition holds when the check's output says RED.
+if "--json-schema" in sys.argv:
+    sealed = all(a in sys.argv for a in
+                 ("-p", "--tools=", "--setting-sources=", "--strict-mcp-config",
+                  "--no-session-persistence"))
+    prompt = sys.stdin.read()
+    if not sealed or "--mcp-config" in sys.argv:
+        print(json.dumps({"type": "result", "is_error": True, "result": "not sealed: %r" % sys.argv}))
+        sys.exit(1)
+    seen = prompt.split("<output>", 1)[-1].split("</output>", 1)[0].strip()
+    wake = "RED" in seen
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "total_cost_usd": 0.001, "result": "",
+                      "structured_output": {
+                          "wake": wake,
+                          "why": "judged by %s" % arg("--model"),
+                          "summary": ("the check said: %s" % seen.splitlines()[-1]) if wake else ""}}))
+    sys.exit(0)
+
 # The same environment `fleet agent ...` reads in a real session.
 mcp = {"FLEET_IPC_ADDR": os.environ["FLEET_IPC_ADDR"], "FLEET_IPC_TOKEN": os.environ["FLEET_IPC_TOKEN"]}
 host, port = mcp["FLEET_IPC_ADDR"].rsplit(":", 1)

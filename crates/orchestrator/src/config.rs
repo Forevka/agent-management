@@ -57,6 +57,9 @@ pub struct Config {
     /// A worker's or feature owner's session whose context has grown to this many tokens is
     /// compacted before its next turn (see `compact`). `0` never compacts one.
     pub compact_at_tokens: i64,
+    /// The model a node asks whether a watch's condition in words holds (see `wakeups`): a small
+    /// one, as it reads a status line and answers yes or no.
+    pub watch_model: String,
     /// The roadmap: Jira sprints worked through by the fleet (see `roadmap`).
     pub roadmap: RoadmapConfig,
     /// The local copy of every connected Jira (see `jira_sync`).
@@ -622,6 +625,7 @@ impl Config {
                 n if n <= 0 => 0,
                 n => n.max(crate::compact::MIN_TOKENS),
             },
+            watch_model: watch_model()?,
             roadmap: roadmap.clone(),
             jira: JiraConfig::from_env(roadmap.sync_minutes),
             planner,
@@ -671,6 +675,7 @@ impl Config {
             run_silent_stop_minutes: 120,
             // The default: the end-to-end test's scripted session reports a context above it.
             compact_at_tokens: 700_000,
+            watch_model: "claude-haiku-5-5".into(),
             roadmap: RoadmapConfig::test(),
             jira: JiraConfig::test(),
             planner: PlannerConfig::test(),
@@ -716,6 +721,18 @@ fn env_num(name: &str, default: i64) -> i64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// `FLEET_WATCH_MODEL`, Haiku by default: a full id, for the reason `FLEET_MODEL` is one.
+fn watch_model() -> Result<String> {
+    let model = std::env::var("FLEET_WATCH_MODEL")
+        .ok()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "claude-haiku-5-5".into());
+    crate::model::check_model_value("FLEET_WATCH_MODEL", &model)
+        .context("FLEET_WATCH_MODEL must be a Claude model name")?;
+    Ok(model)
 }
 
 #[cfg(test)]

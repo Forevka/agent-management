@@ -19,6 +19,7 @@ pub mod secrets;
 pub mod skill;
 pub mod tools;
 pub mod update;
+pub mod watch;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -158,6 +159,8 @@ impl Node {
         // A run's MCP config (it holds the kit's secrets) is deleted when the run exits; one a
         // crashed node process left behind belongs to no run now, so it goes at start.
         let _ = std::fs::remove_dir_all(data_dir.join("mcp"));
+        // So are the secrets of a watch check a crashed process was running.
+        watch::sweep_secrets(&data_dir);
         let node = Arc::new(Self {
             data_dir,
             exe,
@@ -693,6 +696,7 @@ impl Node {
             Body::WatchTasks(tasks) => {
                 *self.watching.lock().unwrap() = tasks.into_iter().collect();
             }
+            Body::WatchCheck(check) => self.watch_check(*check),
             other => tracing::warn!("unexpected message for a node: {other:?}"),
         }
     }

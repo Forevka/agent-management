@@ -349,7 +349,7 @@ pub struct WakeupRow {
     pub task_id: String,
     /// The agent's own words, handed back when it wakes.
     pub note: String,
-    /// `timer` or `script`.
+    /// `timer`, `script` or `watch`.
     pub kind: String,
     pub fires_at: Option<DateTime<Utc>>,
     /// `None`: one-shot. Otherwise the interval to re-arm with (`30m`).
@@ -366,6 +366,8 @@ pub struct WakeupRow {
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub last_at: Option<DateTime<Utc>>,
+    /// A watch's spec (`wakeups::WatchSpec`): what the node checks, and when it wakes the agent.
+    pub watch: Option<sqlx::types::Json<serde_json::Value>>,
 }
 
 /// A task that was turned into a workflow (see `workflows.rs`): its topic stays open, and this

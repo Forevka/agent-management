@@ -623,6 +623,19 @@ the threshold (at least 100000), or turn it off (`0`), in `.env`:
 FLEET_COMPACT_AT_TOKENS=700000
 ```
 
+An agent waiting on something a command can check, such as a pipeline or a
+merge request, arms a watch (`fleet agent watch`) instead of a timer. Its node
+runs the check where the agent works, every few minutes, and wakes the agent
+only once the conditions hold: an exit code, a regex, a change in the output,
+or a condition in words. A condition in words is judged by a small model in one
+sealed `claude -p` call (no tools, no settings, no MCP servers), on the node's
+Claude account, after the other conditions hold. Checks go only to a node on
+this release with the project checked out. Change the model in `.env`:
+
+```sh
+FLEET_WATCH_MODEL=claude-haiku-5-5
+```
+
 ### The Jira page
 
 Nothing to set up beyond a Jira key on each project (and its credential folder).

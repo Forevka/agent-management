@@ -738,7 +738,7 @@ fn extra_servers(extra: Option<&str>) -> Result<serde_json::Map<String, serde_js
     }
 }
 
-fn resolve_program(program: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_program(program: &str) -> Result<PathBuf> {
     // `which` honours PATHEXT on Windows, so "claude" finds claude.exe or claude.cmd.
     which::which(program).with_context(|| {
         format!("{program:?} not found; set the node's Claude command to a full path")

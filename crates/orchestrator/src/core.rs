@@ -246,6 +246,17 @@ impl Orchestrator {
                 Body::KitStatus(s) => crate::kit::statuses(self, peer, s).await?,
                 Body::AgentEvent(ev) => self.agent_event(peer, ev).await?,
                 Body::RunPartial(p) => crate::live::partial(self, p),
+                // Handled off the event loop: firing a watch delivers to a session, which may
+                // wait on a task's lock.
+                Body::WatchChecked(c) => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        let peer = peer.to_string();
+                        if let Err(e) = crate::wakeups::checked(&this, Some(&peer), *c).await {
+                            tracing::warn!("a watch check's answer failed: {e:#}");
+                        }
+                    });
+                }
                 Body::ToolCall(call) => {
                     let this = self.clone();
                     // Tool calls may wait on Telegram or the database for a while; never block the

@@ -1657,29 +1657,11 @@ fn newest_within(texts: Vec<String>, max: usize) -> Vec<String> {
 /// Flags in a node's Claude command that would widen what a sealed session (the secretary, the
 /// retrospective, a planner) may do. Such a session is refused on that node rather than run with
 /// them (the owner set them for their own agents).
-const WIDENING_FLAGS: [&str; 12] = [
-    "--dangerously-skip-permissions",
-    "--allow-dangerously-skip-permissions",
-    "--add-dir",
-    "--permission-mode",
-    "--allowedTools",
-    "--allowed-tools",
-    "--settings",
-    "--setting-sources",
-    "--tools",
-    "--mcp-config",
-    "--plugin-dir",
-    "--agents",
-];
-
 pub(crate) fn refuse_widening(command: &[String]) -> Result<()> {
-    for arg in command.iter().skip(1) {
-        let flag = arg.split('=').next().unwrap_or(arg);
-        if WIDENING_FLAGS.contains(&flag) {
-            bail!(
-                "the node's Claude command has {flag}, which would widen what a sealed session (the secretary, the retrospective, a planner) may do; run it on a node without it"
-            );
-        }
+    if let Some(flag) = fleet_proto::widening_flag(command) {
+        bail!(
+            "the node's Claude command has {flag}, which would widen what a sealed session (the secretary, the retrospective, a planner) may do; run it on a node without it"
+        );
     }
     Ok(())
 }

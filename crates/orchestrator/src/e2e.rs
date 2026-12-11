@@ -8243,6 +8243,382 @@ fn notify_of_msg(chat: &FakeChat, id: Option<i64>) -> Option<Notify> {
     })
 }
 
+/// Watches (`fleet agent watch`): the node runs the agent's check on each tick the orchestrator
+/// sends, and the agent is woken only once its conditions hold, with what the check saw. A
+/// deterministic condition (a regex) costs no model; a condition in words is judged by a sealed
+/// one-shot call of the configured small model; `--on-change` wakes on a change only; a check
+/// that keeps failing wakes the agent to fix it.
+async fn watch_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
+    let task = tasks::create_task(
+        o,
+        CreateTask {
+            project: "demo".into(),
+            title: "Follow the pipeline".into(),
+            // The fake only answers such a brief and waits to be written to.
+            brief: "live-session: wait for the pipeline.".into(),
+            ticket: None,
+            agent: Some("Alice".into()),
+            new_agent: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    .unwrap();
+    let id = task.id.clone();
+    wait_for("the session answers its brief", || async {
+        let t = o.task(&id).await.unwrap()?;
+        let answered = events(db, &id).await.iter().any(|e| e["type"] == "result");
+        (t.agent_id.is_some() && t.node_id.is_some() && answered).then_some(())
+    })
+    .await;
+    let agent = o.task(&id).await.unwrap().unwrap().agent_id.unwrap();
+    let watch = |args: Value| {
+        let (agent, id) = (agent.clone(), id.clone());
+        async move { call_as(o, &agent, &id, "wake_watch", args).await }
+    };
+    // Files the checks read, at paths bash reads on every platform.
+    let dir = std::env::temp_dir().join(format!("fleet-watch-{}", crate::web::random_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name);
+    let bash_path = |name: &str| file(name).display().to_string().replace('\\', "/");
+    let cat = |name: &str| format!("cat '{}'", bash_path(name));
+
+    // A session still planning runs nothing of its own, and the brain has no checkout.
+    sqlx::query("update tasks set plan_approved = false where id = $1")
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
+    let e = watch(json!({"run": "true", "note": "n", "until_exit": 0}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not approved"), "{e}");
+    sqlx::query("update tasks set status = 'running', plan_approved = true where id = $1")
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
+    let e = call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "wake_watch",
+        json!({"run": "true", "note": "n", "until_exit": 0}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("no checkout"), "{e}");
+    // It must say when to wake, with a pattern that compiles, at a sane pace.
+    for (args, says) in [
+        (json!({"run": "true", "note": "n"}), "say when"),
+        (json!({"run": "true"}), "--note is required"),
+        (json!({"note": "n", "until_exit": 0}), "--run is required"),
+        (
+            json!({"run": "true", "note": "n", "until_match": "("}),
+            "does not compile",
+        ),
+        (
+            json!({"run": "true", "note": "n", "on_change": true, "every": "30s"}),
+            "--every must be",
+        ),
+        (
+            json!({"run": "true", "note": "n", "on_change": true, "for": "30d"}),
+            "a week at most",
+        ),
+    ] {
+        let e = watch(args.clone()).await.unwrap_err().to_string();
+        assert!(e.contains(says), "{args}: {e}");
+    }
+    let row = |wid: i64| async move {
+        sqlx::query_as::<_, crate::model::WakeupRow>("select * from wakeups where id = $1")
+            .bind(wid)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    let due = |wid: i64| async move {
+        sqlx::query("update wakeups set fires_at = now() - interval '1 minute' where id = $1")
+            .bind(wid)
+            .execute(db)
+            .await
+            .unwrap();
+        crate::wakeups::run_due(o).await.unwrap();
+    };
+    let checks_seen = |wid: i64, n: i64| async move {
+        wait_for(&format!("W-{wid}'s check {n} is answered"), || async {
+            let w = row(wid).await;
+            (w.memo.0["answered"].as_str() == Some(format!("{wid}-{n}").as_str())).then_some(w)
+        })
+        .await
+    };
+    let woken_with = |needle: String| {
+        let id = id.clone();
+        async move {
+            // What was sent into the session: the fake echoes only its start.
+            wait_for(&format!("the agent is woken with {needle:?}"), || async {
+                sqlx::query_scalar::<_, String>(
+                    "select data from task_events where task_id = $1 and kind = 'in' order by id",
+                )
+                .bind(&id)
+                .fetch_all(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.contains("What its check saw") && t.contains(&needle))
+            })
+            .await
+        }
+    };
+    let last_id = || async {
+        sqlx::query_scalar::<_, i64>("select max(id) from wakeups where task_id = $1")
+            .bind(&id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+
+    // 1. A regex on the output: the checks run on the node and wake nobody until it matches.
+    std::fs::write(file("pipeline"), r#"{"status":"running"}"#).unwrap();
+    let r = watch(json!({"run": cat("pipeline"), "note": "fix it if red",
+                         "until_match": r#""status":"(success|failed)""#, "every": "2m"}))
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        r.result.contains("The checks themselves never wake you"),
+        "{}",
+        r.result
+    );
+    let w1 = last_id().await;
+    let w = row(w1).await;
+    assert_eq!((w.kind.as_str(), w.state.as_str()), ("watch", "armed"));
+    let results = || async {
+        events(db, &id)
+            .await
+            .iter()
+            .filter(|e| e["type"] == "result")
+            .count()
+    };
+    let heard = results().await;
+    crate::wakeups::run_due(o).await.unwrap();
+    let w = checks_seen(w1, 1).await;
+    assert!(
+        w.memo.0["last"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("running"),
+        "{:?}",
+        w.memo
+    );
+    assert_eq!(w.state, "armed", "not yet");
+    assert!(
+        w.fires_at.unwrap() > chrono::Utc::now(),
+        "the next check waits an interval"
+    );
+    // What it saw is listed for the agent.
+    let list = call_as(o, &agent, &id, "wake_list", json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        list.result.contains("last_check") && list.result.contains("running"),
+        "{}",
+        list.result
+    );
+    std::fs::write(
+        file("pipeline"),
+        r#"{"status":"failed","failed":"test:e2e 2/6"}"#,
+    )
+    .unwrap();
+    due(w1).await;
+    woken_with("test:e2e 2/6".into()).await;
+    let w = row(w1).await;
+    assert_eq!((w.state.as_str(), w.fires), ("fired", 1), "woken once");
+    wait_for("the woken turn ends", || async {
+        (results().await > heard).then_some(())
+    })
+    .await;
+    assert_eq!(
+        results().await,
+        heard + 1,
+        "the checks themselves woke nobody"
+    );
+
+    // 2. A condition in words: the configured small model judges it, in a sealed call.
+    std::fs::write(file("build"), "GREEN").unwrap();
+    watch(json!({"run": cat("build"), "note": "look at the build",
+                 "when": "the build turned red"}))
+    .await
+    .unwrap();
+    let w2 = last_id().await;
+    crate::wakeups::run_due(o).await.unwrap();
+    let w = checks_seen(w2, 1).await;
+    assert_eq!(
+        w.memo.0["last"]["why"],
+        json!("judged by claude-haiku-5-5"),
+        "the judge was asked, with the watch model: {:?}",
+        w.memo
+    );
+    assert_eq!(w.state, "armed");
+    std::fs::write(file("build"), "RED: lint failed").unwrap();
+    due(w2).await;
+    woken_with("the check said: RED: lint failed".into()).await;
+
+    // 3. On a change only: the first check is a baseline, an unchanged one wakes nobody.
+    std::fs::write(file("threads"), "3 threads").unwrap();
+    watch(json!({"run": cat("threads"), "note": "answer the new thread", "on_change": true}))
+        .await
+        .unwrap();
+    let w3 = last_id().await;
+    crate::wakeups::run_due(o).await.unwrap();
+    checks_seen(w3, 1).await;
+    due(w3).await;
+    let w = checks_seen(w3, 2).await;
+    assert_eq!(w.state, "armed", "unchanged");
+    std::fs::write(file("threads"), "4 threads").unwrap();
+    due(w3).await;
+    woken_with("4 threads".into()).await;
+
+    let cancel = |wid: i64| {
+        let (agent, id) = (agent.clone(), id.clone());
+        async move {
+            call_as(
+                o,
+                &agent,
+                &id,
+                "wake_cancel",
+                json!({"id": format!("W-{wid}")}),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    // 3b. The judge is asked only once the deterministic conditions hold: this command exits 0,
+    // so the small model never sees the build that would have made it say yes.
+    watch(json!({"run": cat("build"), "note": "n", "until_exit": 7,
+                 "when": "the build turned red"}))
+    .await
+    .unwrap();
+    let wj = last_id().await;
+    crate::wakeups::run_due(o).await.unwrap();
+    let w = checks_seen(wj, 1).await;
+    assert!(w.memo.0["last"]["why"].is_null(), "no judge: {:?}", w.memo);
+    assert_eq!(w.state, "armed");
+    cancel(wj).await;
+    // 3c. The project's secrets reach the check, and never what it reports.
+    watch(json!({"run": "cat \"$FLEET_SECRETS_DIR\"/*.env", "note": "n", "on_change": true}))
+        .await
+        .unwrap();
+    let ws = last_id().await;
+    crate::wakeups::run_due(o).await.unwrap();
+    let w = checks_seen(ws, 1).await;
+    let seen = w.memo.0["last"]["output"].as_str().unwrap().to_owned();
+    let values = tasks::project_secret_values(o, "demo").await.unwrap();
+    assert!(
+        !values.is_empty() && seen.contains('='),
+        "the check read them: {seen}"
+    );
+    for v in values.iter().filter(|v| v.len() >= 4) {
+        assert!(!seen.contains(v.as_str()), "a secret in the output: {seen}");
+    }
+    cancel(ws).await;
+
+    // 4. A check that cannot run, or whose judge cannot decide, three times in a row wakes the
+    // agent to fix it.
+    let answer = |wid: i64, n: i64, error: Option<&str>, judge: Option<&str>, wake: bool| {
+        fleet_proto::watch::WatchChecked {
+            id: format!("{wid}-{n}"),
+            wakeup_id: wid,
+            error: error.map(str::to_owned),
+            exit_code: error.is_none().then_some(0),
+            timed_out: false,
+            output: "ok".into(),
+            digest: format!("d{n}"),
+            matched: error.is_none(),
+            verdict: judge.map(|e| fleet_proto::watch::WatchVerdict {
+                wake: false,
+                why: String::new(),
+                summary: String::new(),
+                error: Some(e.into()),
+                cost_usd: None,
+            }),
+            wake,
+        }
+    };
+    watch(json!({"run": "true", "note": "n", "until_exit": 0, "every": "1h"}))
+        .await
+        .unwrap();
+    let w4 = last_id().await;
+    sqlx::query("update wakeups set memo = '{\"checks\": 3}' where id = $1")
+        .bind(w4)
+        .execute(db)
+        .await
+        .unwrap();
+    let bash = Some("Git Bash was not found on this node");
+    for a in [
+        answer(w4, 1, bash, None, false),
+        answer(w4, 2, bash, None, false),
+        answer(w4, 3, None, Some("usage limit reached"), false),
+    ] {
+        crate::wakeups::checked(o, None, a).await.unwrap();
+    }
+    assert_eq!(row(w4).await.state, "fired");
+    wait_for("the agent is told its check is broken", || async {
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = $1 and kind = 'in' order by id",
+        )
+        .bind(&id)
+        .fetch_all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.contains("failed 3 times in a row") && t.contains("could not judge"))
+    })
+    .await;
+    // Answers out of order: one older than an answered check, one never sent, and one from a
+    // node the check did not go to change nothing; a slow answer that is still the newest counts.
+    watch(json!({"run": "true", "note": "n", "until_exit": 0, "every": "1h"}))
+        .await
+        .unwrap();
+    let w5 = last_id().await;
+    sqlx::query(
+        "update wakeups set memo = jsonb_build_object('checks', 5, 'answered', $2::text, 'node', 'node-a')
+         where id = $1",
+    )
+    .bind(w5)
+    .bind(format!("{w5}-3"))
+    .execute(db)
+    .await
+    .unwrap();
+    for (peer, n) in [
+        (Some("node-a"), 2),
+        (Some("node-a"), 6),
+        (Some("node-b"), 5),
+    ] {
+        crate::wakeups::checked(o, peer, answer(w5, n, None, None, true))
+            .await
+            .unwrap();
+        assert_eq!(row(w5).await.state, "armed", "{peer:?} {n}: wakes nobody");
+    }
+    crate::wakeups::checked(o, Some("node-a"), answer(w5, 4, None, None, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        row(w5).await.state,
+        "fired",
+        "a slow answer, still the newest, counts"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let t = o.task(&id).await.unwrap().unwrap();
+    tasks::stop(o, &t, false).await.unwrap();
+    wait_for("the watched session ends", || async {
+        o.task(&id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+}
+
 /// Calls a fleet tool as `agent` on `task`, from the node the task runs on.
 async fn call_as(
     o: &Arc<Orchestrator>,
@@ -18773,6 +19149,7 @@ async fn lifecycle() {
     Box::pin(deliverable_flow(&o, &db)).await;
     Box::pin(triage_flow(&o, &db, &chat)).await;
     Box::pin(wakeup_flow(&o, &db)).await;
+    Box::pin(watch_flow(&o, &db)).await;
     Box::pin(agent_chatter_flow(&o, &db, &chat)).await;
     Box::pin(channel_by_name_flow(&o, &db)).await;
     Box::pin(workflow_linked_todo_flow(&o, &db)).await;

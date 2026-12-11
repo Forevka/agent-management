@@ -40,6 +40,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 # Wakeup conditions the brain writes (see `wakeups`): pure Rust, sandboxed, no stdlib I/O, and
 # limited per evaluation. `serde` is for turning stored JSON into script values.
 rhai = { version = "1", features = ["serde"] }
+# A watch's `--until-match`, checked when it is armed (the node matches it; see `wakeups`).
+regex = "1"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]

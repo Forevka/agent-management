@@ -53,6 +53,7 @@ pub mod kit;
 pub mod node;
 pub mod redact;
 pub mod repo;
+pub mod watch;
 
 pub use agent::{
     AgentEvent, AgentEventKind, RunPartial, SecretFile, SpawnAgent, StopAgent, ToolCall, ToolResult,
@@ -205,6 +206,14 @@ pub enum Body {
     /// Node -> orchestrator: what a watched run is writing right now, before Claude's finished
     /// line for it arrives as an [`AgentEventKind::Output`]. Shown, never stored.
     RunPartial(RunPartial),
+
+    // Watches (see [`watch`]). Appended after release v0.2.53: the orchestrator sends
+    // `WatchCheck` only to a node that [`node_is_current`], and a node sends `WatchChecked` only
+    // in answer to one.
+    /// Orchestrator -> node: run one check of an agent's watch now.
+    WatchCheck(Box<watch::WatchCheck>),
+    /// Node -> orchestrator: what that check found, and whether to wake the agent.
+    WatchChecked(Box<watch::WatchChecked>),
 }
 
 /// Which release a node should move to, and where to fetch it.
@@ -304,11 +313,16 @@ pub fn parse_update_hint(reason: &str) -> Option<UpdateAvailable> {
 
 impl Body {
     /// Messages worth nothing to a different peer process than the one they were meant for: what
-    /// a run is writing this second, and which tasks are watched now. Dropped from the outbox when
-    /// the peer restarts (see `fleet_net`'s `adopt_peer`) — which is also what keeps them from
-    /// an older release a rollback puts in its place, which could not decode them.
+    /// a run is writing this second, which tasks are watched now, and a watch's check and its
+    /// answer (the orchestrator sends a fresh check at the next interval, so a lost one costs one
+    /// interval). Dropped from the outbox when the peer restarts (see `fleet_net`'s `adopt_peer`)
+    /// — which is also what keeps them from an older release a rollback puts in its place, which
+    /// could not decode them and would drop the link for good.
     pub fn is_ephemeral(&self) -> bool {
-        matches!(self, Body::RunPartial(_) | Body::WatchTasks(_))
+        matches!(
+            self,
+            Body::RunPartial(_) | Body::WatchTasks(_) | Body::WatchCheck(_) | Body::WatchChecked(_)
+        )
     }
 
     /// Control bodies are never queued for reliable delivery.
@@ -326,6 +340,33 @@ pub enum ProtoError {
     FrameTooLarge(usize),
     #[error("malformed frame: {0}")]
     Codec(#[from] postcard::Error),
+}
+
+/// Flags in a node's own Claude command that would widen a sealed call (the secretary's, the
+/// retrospective's and a planner's sessions, a watch's judge): a node whose command has any of
+/// them runs none of those.
+pub const WIDENING_FLAGS: [&str; 12] = [
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--add-dir",
+    "--permission-mode",
+    "--allowedTools",
+    "--allowed-tools",
+    "--settings",
+    "--setting-sources",
+    "--tools",
+    "--mcp-config",
+    "--plugin-dir",
+    "--agents",
+];
+
+/// The first of [`WIDENING_FLAGS`] in a node's Claude command (its program first, which is not
+/// looked at), if any.
+pub fn widening_flag(command: &[String]) -> Option<&str> {
+    command.iter().skip(1).find_map(|arg| {
+        let flag = arg.split('=').next().unwrap_or(arg);
+        WIDENING_FLAGS.iter().copied().find(|f| *f == flag)
+    })
 }
 
 /// The top-level commands a working session runs without Claude Code's permission check (its

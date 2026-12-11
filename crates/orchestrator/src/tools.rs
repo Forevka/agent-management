@@ -751,6 +751,23 @@ pub async fn handle(
         // Waiting without a session: the orchestrator wakes the task when the time comes (or
         // when the condition the brain wrote for it holds). See `wakeups`.
         "wake_set" => ok(wakeups::set(o, &task.id, &agent.id, &args).await?),
+        // A check the node runs instead of the agent (`fleet agent watch`). It is a command run
+        // later, unattended: Claude Code judged it when the agent armed it (`watch` is not one of
+        // the commands its sessions allow as they are), and a session still planning arms none,
+        // as it runs nothing of its own before its plan is approved. The brain has no checkout
+        // to run one in; the sealed sessions never reach this (their tools are listed).
+        "wake_watch" => {
+            ensure!(
+                !is_brain,
+                "the orchestrator has no checkout to run a check in: tell the agent to watch"
+            );
+            ensure!(
+                task.plan_approved,
+                "your plan is not approved yet: a watch runs a command, which waits until it is. \
+                 Present the plan with ExitPlanMode"
+            );
+            ok(wakeups::watch(o, &task, &agent.id, &args).await?)
+        }
         "wake_list" => ok(wakeups::list(o, (!is_brain).then_some(task.id.as_str())).await?),
         "wake_cancel" => {
             let id = secretary::item_id(&args["id"], "W")?;

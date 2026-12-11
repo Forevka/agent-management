@@ -432,7 +432,7 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
     // spends most of its life this way, and "Idle" would say nobody is on it.
     let wakeups: Vec<(String, Option<chrono::DateTime<chrono::Utc>>, bool)> = sqlx::query_as(
         "select task_id, min(fires_at) filter (where kind = 'timer'),
-                coalesce(bool_or(kind = 'script'), false)
+                coalesce(bool_or(kind in ('script', 'watch')), false)
          from wakeups where task_id = any($1) and state in ('armed', 'drafting')
          group by task_id",
     )
