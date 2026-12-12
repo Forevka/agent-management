@@ -1030,6 +1030,16 @@ fn brief(v: &Value) -> Value {
 /// An issue's links to other issues, each as how this one relates to the other ("blocks", "is
 /// blocked by", "relates to": the link type's own words for that direction), the other's key and
 /// its summary. What a feature owner reads a feature's shape from.
+///
+/// The other issue sits under `outwardIssue` when this issue reads with the type's outward words
+/// ("this issue blocks it"), and under `inwardIssue` when it reads with the inward ones ("this
+/// issue is blocked by it"). Jira's own JQL reads them so: `linkedIssues(BIOINS-6236, "is blocked
+/// by")` is the issue BIOINS-6236 carries under `inwardIssue`. So the names say which end of the
+/// link an issue is, never which words describe it: the issue under `inwardIssue` is the one that
+/// blocks. Creating a link (`POST /issueLink`) uses the names the same way, `{inwardIssue: A,
+/// outwardIssue: B}` being "A blocks B". Taking `outwardIssue` for the issue the outward words
+/// describe stores links backwards, and a reader with the same mistake hides it by showing them as
+/// meant.
 pub fn links_of(v: &Value) -> Vec<(String, String, String)> {
     v["fields"]["issuelinks"]
         .as_array()
@@ -1401,6 +1411,159 @@ mod tests {
         );
         // Another project's tracker is refused before any request is made.
         assert!(j.issue("DAP-80").await.is_err());
+    }
+
+    /// A link as Jira's `issuelinks` carries it: the type with both directions' words, and the
+    /// other issue under `side` ("outwardIssue" or "inwardIssue") with its summary and status.
+    fn link(name: &str, inward: &str, outward: &str, side: &str, key: &str) -> Value {
+        json!({
+            "id": "10001",
+            "type": {"id": "10000", "name": name, "inward": inward, "outward": outward},
+            side: {"id": "20001", "key": key, "fields": {
+                "summary": format!("{key} summary"),
+                "status": {"name": "To Do"},
+                "issuetype": {"name": "Story"},
+            }},
+        })
+    }
+
+    fn blocks(side: &str, key: &str) -> Value {
+        link("Blocks", "is blocked by", "blocks", side, key)
+    }
+
+    fn split(side: &str, key: &str) -> Value {
+        link("Work item split", "split from", "split to", side, key)
+    }
+
+    fn relates(side: &str, key: &str) -> Value {
+        link("Relates", "relates to", "relates to", side, key)
+    }
+
+    /// `links_of` as (how, key) pairs, summaries left out.
+    fn hows(links: Value) -> Vec<(String, String)> {
+        links_of(&json!({"fields": {"issuelinks": links}}))
+            .into_iter()
+            .map(|(how, key, _)| (how, key))
+            .collect()
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(h, k)| (h.to_string(), k.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_link_reads_in_the_direction_its_other_issue_sits_under() {
+        // Blocks, both ways: the other issue under `outwardIssue` is the one this issue blocks.
+        assert_eq!(
+            hows(json!([
+                blocks("outwardIssue", "BIOINS-1"),
+                blocks("inwardIssue", "BIOINS-2")
+            ])),
+            pairs(&[("blocks", "BIOINS-1"), ("is blocked by", "BIOINS-2")])
+        );
+        // A split, both ways.
+        assert_eq!(
+            hows(json!([
+                split("outwardIssue", "BIOINS-3"),
+                split("inwardIssue", "BIOINS-4")
+            ])),
+            pairs(&[("split to", "BIOINS-3"), ("split from", "BIOINS-4")])
+        );
+        // Relates has the same words both ways.
+        assert_eq!(
+            hows(json!([
+                relates("outwardIssue", "BIOINS-5"),
+                relates("inwardIssue", "BIOINS-6")
+            ])),
+            pairs(&[("relates to", "BIOINS-5"), ("relates to", "BIOINS-6")])
+        );
+        // A link with neither side, or an other issue without a key, is left out; one whose type
+        // has no words reads as related.
+        assert_eq!(
+            hows(json!([
+                {"type": {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"}},
+                {"type": {"name": "Blocks"}, "inwardIssue": {"fields": {"summary": "no key"}}},
+                {"type": {"name": "Odd"}, "outwardIssue": {"key": "BIOINS-7"}},
+            ])),
+            pairs(&[("relates to", "BIOINS-7")])
+        );
+        assert!(hows(Value::Null).is_empty());
+    }
+
+    /// Links read as Jira itself reads them, even when they were created backwards: the fleet
+    /// shows what Jira holds, and an issue's direction never depends on what was meant. The
+    /// fixtures rebuild BIOINS links (keys, types and sides) as Jira returns them, and the
+    /// expected words are Jira's own answer for them: `linkedIssues(BIOINS-6236, "is blocked
+    /// by")` is 6237 and 6240, and `linkedIssues(BIOINS-6248, "split from")` is every child.
+    #[test]
+    fn the_bioins_6236_and_6248_links_read_as_jira_reads_them() {
+        assert_eq!(
+            hows(json!([
+                blocks("inwardIssue", "BIOINS-6237"),
+                blocks("inwardIssue", "BIOINS-6240"),
+                split("outwardIssue", "BIOINS-6248"),
+                relates("inwardIssue", "BIOINS-4052"),
+            ])),
+            pairs(&[
+                ("is blocked by", "BIOINS-6237"),
+                ("is blocked by", "BIOINS-6240"),
+                ("split to", "BIOINS-6248"),
+                ("relates to", "BIOINS-4052"),
+            ])
+        );
+        // BIOINS-6248, the other end of every split link, is split from each child. (BIOINS-6237,
+        // the other end of the first blocks link, is the `jira issue` test below.)
+        let children: Vec<String> = (6236..=6247).map(|n| format!("BIOINS-{n}")).collect();
+        let shown = hows(Value::Array(
+            children.iter().map(|k| split("inwardIssue", k)).collect(),
+        ));
+        assert_eq!(shown.len(), children.len());
+        for ((how, key), child) in shown.iter().zip(&children) {
+            assert_eq!((how.as_str(), key), ("split from", child));
+        }
+    }
+
+    /// What `jira issue` hands an agent: the links, in the issue's own direction, with the other
+    /// issue's summary. BIOINS-6237 is the other end of BIOINS-6236's first link above, so it
+    /// blocks 6236. The request must ask for `issuelinks`, or Jira leaves them out and a feature
+    /// owner's candidates lose every link.
+    #[tokio::test]
+    async fn an_issue_carries_its_links_in_its_own_direction() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/BIOINS-6237"))
+            .and(query_param(
+                "fields",
+                "summary,description,status,assignee,reporter,issuetype,priority,labels,parent,duedate,issuelinks,subtasks",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": "BIOINS-6237",
+                "fields": {
+                    "summary": "Claim intake",
+                    "status": {"name": "To Do"},
+                    "issuetype": {"name": "Story"},
+                    "issuelinks": [
+                        blocks("outwardIssue", "BIOINS-6236"),
+                        blocks("inwardIssue", "BIOINS-6239"),
+                        split("outwardIssue", "BIOINS-6248"),
+                    ],
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let j = Jira::for_test(&server.uri(), "BIOINS", None);
+        let out = j.issue("BIOINS-6237").await.unwrap();
+        assert_eq!(
+            out["links"],
+            json!([
+                {"how": "blocks", "key": "BIOINS-6236", "summary": "BIOINS-6236 summary"},
+                {"how": "is blocked by", "key": "BIOINS-6239", "summary": "BIOINS-6239 summary"},
+                {"how": "split to", "key": "BIOINS-6248", "summary": "BIOINS-6248 summary"},
+            ])
+        );
     }
 
     #[tokio::test]
