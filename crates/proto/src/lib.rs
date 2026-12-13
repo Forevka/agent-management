@@ -56,7 +56,8 @@ pub mod repo;
 pub mod watch;
 
 pub use agent::{
-    AgentEvent, AgentEventKind, RunPartial, SecretFile, SpawnAgent, StopAgent, ToolCall, ToolResult,
+    AgentEvent, AgentEventKind, RunAccount, RunPartial, SecretFile, SpawnAgent, StopAgent,
+    ToolCall, ToolResult,
 };
 pub use kit::{
     Kit, KitCapture, KitCaptureRequest, KitContent, KitFile, KitItemStatus, KitMcp, KitPlugin,
@@ -598,6 +599,11 @@ mod tests {
                     name: "jira".into(),
                     content: "JIRA_TOKEN=x\n".into(),
                 }],
+                account: Some(RunAccount::Token {
+                    name: "work".into(),
+                    token: "sk-ant-oat01-x".into(),
+                }),
+                work_dir: Some("C:/Users/me".into()),
             })),
         });
         roundtrip(Envelope {

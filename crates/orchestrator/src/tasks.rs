@@ -1582,6 +1582,9 @@ pub(crate) async fn build_spawn(
         extra_mcp_servers,
         secret_files,
         run_id,
+        // Set by the accounts and joined-session code paths (each gated on `node_is_current`).
+        account: None,
+        work_dir: None,
     })
 }
 /// Whether a task's sessions need a node on this release: a planner's and triage's, whose seal

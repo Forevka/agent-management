@@ -939,6 +939,8 @@ mod tests {
             extra_mcp_servers: Some(r#"{"other":{"type":"http","url":"http://h/mcp"}}"#.into()),
             secret_files: vec![],
             run_id: "r1".into(),
+            account: None,
+            work_dir: None,
         }
     }
 

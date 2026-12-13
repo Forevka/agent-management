@@ -7,6 +7,14 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+## v0.2.55 — 2026-12-12
+
+- Tests only: Jira issue links are pinned to the direction Jira itself reads them. A feature owner
+  had reported `fleet agent jira issue` showing links backwards; the links had been created
+  backwards in Jira, and the fleet's reading was right. Nothing changes in behaviour.
+
+## v0.2.54 — 2026-12-11
+
 - **An agent waiting on a pipeline or a merge request is no longer woken just to look.** Agents
   followed their merge requests on 40-minute timers. Each one resumed a 400-700k-token session to
   read one pipeline status: BIOINS-6238 armed 44 in two days and used about $140 of usage doing

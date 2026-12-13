@@ -34,6 +34,45 @@ pub struct SpawnAgent {
     /// Identifies this particular process run. Every event of the run carries it, so the
     /// orchestrator can ignore late events of a run it has already replaced.
     pub run_id: String,
+    /// The Claude account this run signs in with (the orchestrator's `accounts`): `None` is the
+    /// node's own login, as before. Appended after release v0.2.55; set only for a node that
+    /// `node_is_current` (an older node ignores the trailing bytes, and is never given a run that
+    /// needs an account).
+    pub account: Option<RunAccount>,
+    /// Where the run works when that is not the project's checkout: a joined session handed off
+    /// from a folder of its own (the orchestrator's `sessions`). Appended with `account`, under
+    /// the same gate.
+    pub work_dir: Option<String>,
+}
+
+/// How a run signs in to Claude when it does not use the node's own login.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RunAccount {
+    /// A `claude setup-token` OAuth token (a Pro, Max, Team or Enterprise seat):
+    /// `CLAUDE_CODE_OAUTH_TOKEN`.
+    Token {
+        /// The account's name, for the node's logs and the guard; never the secret.
+        name: String,
+        token: String,
+    },
+    /// An Anthropic API key: `ANTHROPIC_API_KEY`.
+    ApiKey { name: String, key: String },
+}
+
+impl RunAccount {
+    pub fn name(&self) -> &str {
+        match self {
+            RunAccount::Token { name, .. } | RunAccount::ApiKey { name, .. } => name,
+        }
+    }
+
+    /// The secret, so the node can redact it from everything the run prints.
+    pub fn secret(&self) -> &str {
+        match self {
+            RunAccount::Token { token, .. } => token,
+            RunAccount::ApiKey { key, .. } => key,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
