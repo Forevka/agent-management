@@ -14,6 +14,7 @@ import { ArrowLeftIcon, CheckIcon, ExternalIcon } from '@/components/fx/icons'
 import { AttachForm, AttachmentList } from '@/components/fx/attachments'
 import { Note } from '@/components/fx/note'
 import { ProjectTag } from '@/components/fx/project'
+import { AccountTag } from '@/components/fx/account'
 import { EstimateStatus, progressLines } from '@/components/fx/estimate'
 import { ExternalBadge, ExternalEditor, externalSource } from '@/components/fx/external'
 import { TaskHistory, type TaskHistoryData } from '@/components/fx/history'
@@ -662,6 +663,9 @@ export default function TaskDetail() {
                     ],
                     ['Agent', d.task.agent ?? '—'],
                     ['Node', d.task.node ?? '—'],
+                    ...(d.task.account
+                      ? [['Claude account', <AccountTag account={d.task.account} />] as [string, ReactNode]]
+                      : []),
                     [
                       'Runs with',
                       `${d.task.model ?? 'the agent’s model'}${d.task.effort ? ` · ${d.task.effort}` : ''}`,
@@ -834,6 +838,16 @@ export default function TaskDetail() {
                       cell: (r) => (
                         <Text size="1" breakAll>
                           {r.node ?? '—'}
+                        </Text>
+                      ),
+                    },
+                    {
+                      key: 'account',
+                      header: 'Account',
+                      secondary: true,
+                      cell: (r) => (
+                        <Text size="1" tone="muted">
+                          {r.account ?? 'node login'}
                         </Text>
                       ),
                     },

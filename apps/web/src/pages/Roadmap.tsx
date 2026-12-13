@@ -7,6 +7,7 @@ import { DataTable, type DataColumn, type DataRow, type TagTone } from '@/compon
 import { Page, PageHeader, Row, Split, Stack, Text } from '@/components/fx/layout'
 import { Planner, PlannerChip, type PlannerDropTarget, type PlannerIncoming, type PlannerItem } from '@/components/fx/planner'
 import { ProjectDot, useProjectColors } from '@/components/fx/project'
+import { AccountTag } from '@/components/fx/account'
 import { Sheet } from '@/components/fx/sheet'
 import { Facts } from '@/components/fx/table'
 import { JiraDoc, type DocNode } from '@/components/fx/jira-doc'
@@ -69,9 +70,26 @@ function fleetOf(i: JiraIssue): string {
   }
 }
 
+/**
+ * One lane of the roadmap (a Claude account's windows, `roadmap::Lane`): its sessions, its window
+ * length and its clock. An older server has one lane, the board's own.
+ */
+function laneView(d: RoadmapT, lane: number) {
+  const l = d.lanes?.[lane]
+  const sessions = l?.sessions ?? d.sessions
+  return {
+    sessions,
+    window_minutes: l?.window_minutes ?? d.window_minutes,
+    now: l?.now ?? d.now,
+    per: Math.max(1, sessions.length),
+  }
+}
+
 export default function Roadmap() {
   const [params, setParams] = useSearchParams()
   const sprint = params.get('sprint')
+  // Which account's windows the planner shows (`?lane=`), when projects have accounts.
+  const lane = Number(params.get('lane') ?? 0) || 0
   const board = useApi<RoadmapT>(sprint ? `${PATH}?sprint=${encodeURIComponent(sprint)}` : PATH, 60_000)
   const [error, setError] = useState<string | null>(null)
   const [said, setSaid] = useState<string | null>(null)
@@ -151,7 +169,10 @@ export default function Roadmap() {
   const dropOn = (i: JiraIssue, cell: number | null) => {
     const d = board.data
     if (!d) return
-    const per = d.sessions.length
+    // In the windows of the ticket's own lane (its project's account): the shown one when its
+    // project has nothing on the board yet.
+    const own = d.items.find((x) => x.project === i.project)?.lane ?? lane
+    const per = laneView(d, own).per
     // On a window: placed there by hand. On the names: wherever the plan puts it, any pin gone.
     const at = cell === null ? null : { day: Math.floor(cell / per), session: cell % per }
     void act(PATH, 'plan', { tickets: [{ project: i.project, key: i.key }], sprint: d.sprint.id, at })
@@ -275,6 +296,8 @@ export default function Roadmap() {
               <PlannerPane
                 d={d}
                 act={act}
+                lane={Math.min(lane, Math.max(0, (d.lanes?.length ?? 1) - 1))}
+                pickLane={(l) => set('lane', String(l), '0')}
                 pick={(id) => set('sprint', id === d.current ? '' : String(id), '')}
                 incoming={open ? incoming : null}
                 dropRef={open ? dropTarget : undefined}
@@ -347,6 +370,15 @@ function Tickets({
   const askRef = useRef((i: JiraIssue) => act(PATH, 'estimate_request', { project: i.project, key: i.key }))
   askRef.current = (i: JiraIssue) => act(PATH, 'estimate_request', { project: i.project, key: i.key })
 
+  // With projects on Claude accounts of their own, the account whose windows each ticket uses
+  // (its project's primary, `roadmap::Lane`): a chip in its hue, as on the board.
+  const lanes = board?.lanes ?? []
+  const multi = lanes.length > 1
+  const laneOf = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const x of board?.items ?? []) m.set(x.project, x.lane ?? 0)
+    return m
+  }, [board])
   const columns = useMemo<DataColumn[]>(
     () => [
       // The pane is narrow beside the planner: what decides a pick comes first, the rest scrolls.
@@ -354,19 +386,26 @@ function Tickets({
       // The estimate: story points with the whole of it on hover, a spinner and the time since the
       // ask while it is being estimated, or "–" with a button that asks for one.
       { key: 'size', label: 'Size', type: 'text', width: '124px', editable: false, node: true, sortBy: 'points' },
+      ...(multi
+        ? [{ key: 'account', label: 'Account', type: 'text', width: '120px', editable: false, node: true, sortBy: 'account_name' } as DataColumn]
+        : []),
       { key: 'fleet', label: 'Fleet', type: 'tag', width: '128px', editable: false },
       { key: 'status', label: 'Status', type: 'tag', width: '116px', editable: false },
       { key: 'sprint', label: 'Jira sprint', type: 'text', width: '136px', editable: false },
       { key: 'who', label: 'Assignee', type: 'text', width: '124px', editable: false },
       { key: 'key', label: 'Jira', type: 'link', width: '72px', editable: false, display: () => 'Open' },
     ],
-    [],
+    [multi],
   )
   const rows = useMemo<DataRow[]>(
     () =>
-      (d?.issues ?? []).map((i) => ({
+      (d?.issues ?? []).map((i) => {
+        const l = laneOf.has(i.project) ? lanes[laneOf.get(i.project) ?? 0] : undefined
+        return {
         id: `${i.project}:${i.key}`,
         logo: <ProjectDot slug={i.project} />,
+        account_name: l?.label ?? '',
+        account: l ? <AccountTag account={{ name: l.name, label: l.label, color: l.color, fallback: false }} /> : '',
         summary: `${i.key} · ${i.summary}`,
         key: i.url,
         fleet: fleetOf(i),
@@ -382,8 +421,10 @@ function Tickets({
             onRequest={() => askRef.current(i)}
           />
         ),
-      })),
-    [d],
+        }
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [d, laneOf],
   )
   const tones = useMemo(() => {
     const t: Record<string, TagTone> = { ...FLEET_TONE }
@@ -553,20 +594,27 @@ function BulkButton({ children, onClick, primary }: { children: ReactNode; onCli
 function PlannerPane({
   d,
   act,
+  lane,
+  pickLane,
   pick,
   incoming,
   dropRef,
 }: {
   d: RoadmapT
   act: (path: string, op: string, body: unknown) => Promise<boolean>
+  lane: number
+  pickLane: (lane: number) => void
   pick: (id: number) => void
   incoming: PlannerIncoming | null
   dropRef?: RefObject<PlannerDropTarget | null>
 }) {
   const hue = useProjectColors()
-  const per = d.sessions.length
+  const view = laneView(d, lane)
+  const per = view.per
   const cells = d.days.length * per
-  const onBoard = d.items.filter((i) => i.on_board)
+  const lanes = d.lanes ?? []
+  // The shown lane's tickets only: another account's windows are another grid.
+  const onBoard = d.items.filter((i) => i.on_board && (i.lane ?? 0) === lane)
   const sig = JSON.stringify(
     onBoard.map((i) => [i.id, i.planned, i.state, i.task?.status, i.usage, i.pinned, i.title, i.start_error, i.origin, i.url, hue(i.project), i.estimate?.id]),
   )
@@ -591,7 +639,7 @@ function PlannerPane({
   )
   const byId = new Map(d.items.map((i) => [String(i.id), i]))
   // The current sprint's clock; the next one has not begun, an old one is all past.
-  const now = d.sprint.current ? d.now.day * per + d.now.session : d.sprint.next ? null : cells
+  const now = d.sprint.current ? view.now.day * per + view.now.session : d.sprint.next ? null : cells
   const open = d.sprint.current || d.sprint.next
   const unplaced = onBoard.filter((i) => i.state !== 'started' && i.planned.length === 0)
   const label = (s: RoadmapT['sprints'][number]) =>
@@ -602,22 +650,36 @@ function PlannerPane({
       <SectionHead
         title="Planner"
         right={
-          <MenuButton
-            label="Sprint"
-            value={String(d.sprint.id)}
-            onChange={(v) => pick(Number(v))}
-            options={[...d.sprints]
-              .sort((a, b) => b.starts_on.localeCompare(a.starts_on))
-              .map((s) => ({ value: String(s.id), label: label(s) }))}
-          />
+          <Row gap="2">
+            {/* Each Claude account's projects are planned in its own windows (`roadmap::Lane`). */}
+            {lanes.length > 1 && (
+              <MenuButton
+                label="Windows of"
+                value={String(lane)}
+                onChange={(v) => pickLane(Number(v))}
+                options={lanes.map((l, idx) => ({
+                  value: String(idx),
+                  label: `${l.label} (${d.items.filter((i) => i.on_board && (i.lane ?? 0) === idx).length})`,
+                }))}
+              />
+            )}
+            <MenuButton
+              label="Sprint"
+              value={String(d.sprint.id)}
+              onChange={(v) => pick(Number(v))}
+              options={[...d.sprints]
+                .sort((a, b) => b.starts_on.localeCompare(a.starts_on))
+                .map((s) => ({ value: String(s.id), label: label(s) }))}
+            />
+          </Row>
         }
       />
       <Planner
-        key={d.sprint.id}
-        title={`${d.sprint.current ? 'This sprint' : d.sprint.next ? 'Next sprint' : 'Sprint'} ${d.sprint.name}`}
-        note={`${d.sprint.span} · ${Math.round(d.window_minutes / 60)}-hour windows`}
+        key={`${d.sprint.id}:${lane}`}
+        title={`${d.sprint.current ? 'This sprint' : d.sprint.next ? 'Next sprint' : 'Sprint'} ${d.sprint.name}${lanes.length > 1 ? ` · ${lanes[lane]?.label ?? ''}` : ''}`}
+        note={`${d.sprint.span} · ${Math.round(view.window_minutes / 60)}-hour windows`}
         days={d.days}
-        sessions={d.sessions}
+        sessions={view.sessions}
         limit={d.limit}
         now={now}
         items={items}

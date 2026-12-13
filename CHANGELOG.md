@@ -7,6 +7,39 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **A project's work can run under its own Claude account, with a fallback.** A client may require
+  that work on its project uses its subscription.
+  - Integrations → Claude accounts: add a `claude setup-token` token (a Pro, Max, Team or
+    Enterprise seat) or an Anthropic API key. It is sealed by the vault and never shown again.
+    **Test** signs in with it once on a node and says which login Claude used. Personal (each
+    node's own login) is listed too.
+  - A project's settings → Claude accounts: choose its **primary** and an optional **fallback**.
+    Its workers, feature owner and planner sign in with the primary, and with nothing else: every
+    other login the node or its environment has is removed for the run.
+  - When the primary is out of usage, or an API key is out of credit, the work carries on under
+    the fallback at once. It goes back to the primary once its limit resets (the account is chosen
+    again at each run's start). **None of this notifies you.** You hear only when every account a
+    project has is out, and its work then waits, saying for what.
+  - An account that refuses its login (a bad or expired token) is marked refused, and you hear
+    once.
+  - Board cards, the task panel and page, and roadmap rows show which account a task runs under,
+    in the account's colour, with "· fallback" while it runs on the fallback.
+  - The orchestrator, triage, the secretary and the retrospective always use each node's own
+    login. A project under an account of its own is never estimated by the orchestrator (its
+    tickets would be read under your personal login): its planner does it, or you do.
+  - Accounts are yours alone: the orchestrator cannot add, change or read one.
+- **The roadmap plans each account's projects in that account's own usage windows.** An account
+  can have its own window times; the planner shows one account's windows at a time.
+- **Migration 0050** adds `claude_accounts` (seeded with Personal), `projects.claude_account` and
+  `claude_fallback`, and `runs.claude_account`.
+  - After a rollback, the older release runs every project on the nodes' own login.
+  - A node on this release refuses a run of a project that may run only under a client's account
+    (no Personal fallback) and arrives without it, whatever the orchestrator sending it knows.
+- **Not yet checked against a real Team seat:** that a `rate_limit_event` under a token reports that
+  seat's limits, and how an API key with no credit words its error.
+- **Nodes update themselves to this release.** A project's own account needs it: an older node is
+  given only runs on its own login.
+
 ## v0.2.55 — 2026-12-12
 
 - Tests only: Jira issue links are pinned to the direction Jira itself reads them. A feature owner

@@ -24,6 +24,11 @@ pub struct NodeConfig {
     /// Last settings pushed by the orchestrator (how to start Claude).
     #[serde(default)]
     pub settings: Option<NodeSettings>,
+    /// The projects that run only under named Claude accounts (the orchestrator's
+    /// `ProjectAccounts`), kept so the guard holds from the node's start, even under an
+    /// orchestrator that no longer sends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_guard: Vec<fleet_proto::ProjectAccount>,
 }
 
 impl NodeConfig {

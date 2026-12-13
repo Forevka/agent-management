@@ -303,12 +303,14 @@ async fn can_grow(o: &Orchestrator, task: &TaskRow) -> bool {
 /// agent slot, and disk space for the run. Only asked for the owner's tasks (the fleet's own
 /// sessions never grow), so a node held for its disk counts as full.
 async fn project_has_room(o: &Orchestrator, project: &str) -> Result<bool> {
+    // Usable Claude usage is the project's accounts' (see `accounts`): Personal's is the node's.
+    let pa = crate::accounts::for_project(o, project).await?;
     Ok(node_load(o).await?.iter().any(|(n, load)| {
         n.online
             && n.can_run(project)
             && *load < i64::from(n.max_agents.max(1))
             && !crate::disk::held(n, project)
-            && !crate::usage::held(n)
+            && pa.pick(n).is_some()
     }))
 }
 
@@ -647,10 +649,16 @@ async fn dispatch_locked(
     let disk_held = |n: &NodeRow| {
         !crate::model::is_builtin_task(&task.id) && crate::disk::held(n, &task.project)
     };
-    // Likewise a node out of Claude usage: the run would end at its first request. The fleet's
-    // own sessions are not held here either; they fail and say so, which the owner can read.
-    let usage_held =
-        |n: &NodeRow| !crate::model::is_builtin_task(&task.id) && crate::usage::held(n);
+    // Likewise a node where none of the project's Claude accounts can be used now (see
+    // `accounts`: the primary, else the fallback; Personal's usage is the node's): the run would
+    // end at its first request. The fleet's own sessions are not held here either; they fail and
+    // say so, which the owner can read.
+    let accounts = if crate::accounts::applies(task) {
+        Some(crate::accounts::for_project(o, &task.project).await?)
+    } else {
+        None
+    };
+    let usage_held = |n: &NodeRow| accounts.as_ref().is_some_and(|pa| pa.pick(n).is_none());
     let free = |c: &&(NodeRow, i64)| has_slot(c) && !disk_held(&c.0) && !usage_held(&c.0);
     let chosen = match pinned {
         Some(node_id) => candidates
@@ -708,15 +716,24 @@ async fn dispatch_locked(
             && held_for_usage.len() == online
             && held_for_disk.is_empty()
         {
-            let names = held_for_usage
-                .iter()
-                .map(|n| n.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "⏳ Queued: {} reached its Claude usage limit. It starts once the limit resets.",
-                esc(&names)
-            )
+            match accounts.as_ref().filter(|pa| !pa.is_personal_only()) {
+                // A project with accounts of its own waits for one of them.
+                Some(pa) => format!(
+                    "⏳ Queued: waits for {}. It starts once one of them can be used.",
+                    esc(&pa.waiting_text(o).await)
+                ),
+                None => {
+                    let names = held_for_usage
+                        .iter()
+                        .map(|n| n.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "⏳ Queued: {} reached its Claude usage limit. It starts once the limit resets.",
+                        esc(&names)
+                    )
+                }
+            }
         } else if held_for_disk.is_empty() {
             format!(
                 "⏳ Queued: waiting for {} (offline or at capacity).",
@@ -737,6 +754,14 @@ async fn dispatch_locked(
             )
         };
         return queue(o, task, &holder, prompt.as_deref(), origin, Some(note)).await;
+    };
+    // The account this run signs in with, decided now (see `accounts`): the primary when usable
+    // on this node, else the fallback. Read before the claim, so a token the vault cannot open
+    // fails the dispatch rather than a claimed run.
+    let picked = accounts.as_ref().and_then(|pa| pa.pick(node).cloned());
+    let run_account = match &picked {
+        Some(a) => a.run_account(o)?,
+        None => None,
     };
 
     let run_id = crate::web::random_token()[..12].to_owned();
@@ -816,6 +841,12 @@ async fn dispatch_locked(
     .bind(&node.id)
     .execute(&o.db)
     .await?;
+    // Which account it signs in with, and a switch from the previous run's (audited, silent).
+    if let (Some(a), Some(pa)) = (&picked, &accounts)
+        && let Err(e) = crate::accounts::record_run(o, task, &run_id, a, pa).await
+    {
+        tracing::warn!("recording {}'s account failed: {e:#}", task.id);
+    }
     // A task given a free sibling or a newly grown agent has changed hands. Two things have to
     // follow the task, or the handover silently loses work:
     //  - the messages waiting for it, which `queue` addressed to the agent it had then. They are
@@ -915,6 +946,8 @@ async fn dispatch_locked(
         }
     };
     let mut spawn = spawn;
+    // Only a node on this release is ever given an account (`AccountRow::usable_on`).
+    spawn.account = run_account;
     let then = compact.map(|tokens| {
         (
             tokens,
@@ -1777,10 +1810,15 @@ fn redact_free_text(v: &mut Value, values: &[String]) {
     }
 }
 
-/// The decrypted values of the project's bound secret folders.
+/// The decrypted values of the project's bound secret folders, and its Claude accounts' tokens
+/// or keys (see `accounts`): what an agent writes loses all of them.
 pub(crate) async fn project_secret_values(o: &Orchestrator, project: &str) -> Result<Vec<String>> {
     let encrypted: Vec<Vec<u8>> = sqlx::query_scalar(
-        "select i.value from project_secrets ps join secret_items i on i.folder_id = ps.folder_id where ps.project = $1",
+        "select i.value from project_secrets ps join secret_items i on i.folder_id = ps.folder_id where ps.project = $1
+         union all
+         select a.secret from claude_accounts a join projects p
+           on a.id = p.claude_account or a.id = p.claude_fallback
+          where p.slug = $1 and a.secret is not null",
     )
     .bind(project)
     .fetch_all(&o.db)
@@ -2510,6 +2548,11 @@ pub async fn dispatch_queued(o: &Arc<Orchestrator>) {
             .as_ref()
             .and(task.node_id.as_deref())
             .filter(|id| nodes.iter().any(|(n, _)| n.id == *id));
+        let accounts = if crate::accounts::applies(&task) {
+            crate::accounts::for_project(o, &task.project).await.ok()
+        } else {
+            None
+        };
         let can_run = has_agent
             && nodes.iter().any(|(n, load)| {
                 n.online
@@ -2518,7 +2561,8 @@ pub async fn dispatch_queued(o: &Arc<Orchestrator>) {
                     && *load < i64::from(n.max_agents.max(1))
                     && session_node.is_none_or(|id| id == n.id)
                     && (crate::model::is_builtin_task(&task.id)
-                        || (!crate::disk::held(n, &task.project) && !crate::usage::held(n)))
+                        || (!crate::disk::held(n, &task.project)
+                            && accounts.as_ref().is_none_or(|pa| pa.pick(n).is_some())))
             });
         if !can_run {
             // A task that waits only for a node to update (see `hurry_update`): that node's idle

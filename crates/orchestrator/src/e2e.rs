@@ -8619,6 +8619,332 @@ async fn watch_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await;
 }
 
+/// Claude accounts per project (see `accounts`): the owner adds one (the orchestrator may not),
+/// a project's runs sign in with its primary and nothing else, a run cut off by its limit carries
+/// on under the fallback at once and silently, the next run goes back to the primary once it is
+/// usable, both out makes the work wait, and the node refuses a guarded project's run without it.
+async fn accounts_flow(
+    o: &Arc<Orchestrator>,
+    db: &sqlx::PgPool,
+    chat: &FakeChat,
+    data_dir: &std::path::Path,
+) {
+    use crate::{accounts, admin::Actor};
+    // The orchestrator never adds, changes or reads one.
+    let e = accounts::create(
+        o,
+        Actor::Brain,
+        accounts::AccountEdit {
+            name: Some("Work".into()),
+            secret: Some("sk-ant-oat01-x".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("owner's alone"), "{e}");
+    // The owner adds one on the web; its token is never shown again.
+    let r = api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "create", "body": {"name": "Work", "kind": "token",
+               "secret": "sk-ant-oat01-exhausted", "label": "Work", "color": "teal"}}),
+    )
+    .await;
+    let work = r["id"].as_i64().unwrap_or_else(|| panic!("{r}"));
+    let list = api_get(o, "/api/accounts").await;
+    assert!(!list.to_string().contains("sk-ant-oat01"), "{list}");
+    let personal = list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "personal")
+        .and_then(|a| a["id"].as_i64())
+        .unwrap();
+    assert_eq!(
+        list["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == work)
+            .unwrap()["has_secret"],
+        json!(true)
+    );
+    // The secret column is denied to the brain's read (`db_read`).
+    assert!(crate::db_read::DENIED_COLUMNS.contains(&("claude_accounts", "secret")));
+
+    // Work alone: the node is told project demo runs only under it.
+    let r = api_post(
+        o,
+        "/api/projects/demo",
+        json!({"op": "accounts", "body": {"primary": work, "fallback": null}}),
+    )
+    .await;
+    assert!(r["done"].as_str().unwrap().contains("Work"), "{r}");
+    let guard = || {
+        fleet_node::config::NodeConfig::load(data_dir)
+            .map(|c| c.account_guard)
+            .unwrap_or_default()
+    };
+    wait_for("the node is told demo needs Work", || async {
+        guard()
+            .iter()
+            .any(|g| g.project == "demo" && g.allowed == ["Work"])
+            .then_some(())
+    })
+    .await;
+    // With Personal as its fallback, nothing is guarded any more.
+    api_post(
+        o,
+        "/api/projects/demo",
+        json!({"op": "accounts", "body": {"primary": work, "fallback": personal}}),
+    )
+    .await;
+    wait_for("the guard is lifted", || async {
+        (!guard().iter().any(|g| g.project == "demo")).then_some(())
+    })
+    .await;
+    let sent_before = chat.ops.lock().unwrap().len();
+
+    // A run of demo signs in with Work, its token only; Work's limit cuts it off.
+    let task = tasks::create_task(
+        o,
+        CreateTask {
+            project: "demo".into(),
+            title: "Under the client's account".into(),
+            brief: "live-session: account probe".into(),
+            ticket: None,
+            agent: Some("Alice".into()),
+            new_agent: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    .unwrap();
+    let id = task.id.clone();
+    let inits = || async {
+        events(db, &id)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "system" && e["subtype"] == "init")
+            .collect::<Vec<_>>()
+    };
+    wait_for("the first run signs in", || async {
+        inits().await.first().cloned()
+    })
+    .await;
+    assert_eq!(
+        inits().await[0]["auth_env"],
+        json!(["CLAUDE_CODE_OAUTH_TOKEN"]),
+        "the account's token, and no other login"
+    );
+    let limited = wait_for("Work is out of usage", || async {
+        accounts::get(o, work)
+            .await
+            .unwrap()
+            .filter(|a| a.limited())
+    })
+    .await;
+    assert_eq!(limited.limited_why.as_deref(), Some("usage"));
+    let ran: Vec<Option<i64>> = sqlx::query_scalar(
+        "select claude_account from runs where task_id = $1 order by started_at",
+    )
+    .bind(&id)
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(ran, vec![Some(work)]);
+    // It carries on under Personal at once, and nobody is told.
+    let w: crate::model::WakeupRow = wait_for("the cut-off task is to carry on", || async {
+        sqlx::query_as(
+            "select * from wakeups where task_id = $1 and created_by = $2 and state = 'armed'",
+        )
+        .bind(&id)
+        .bind(crate::wakeups::BY_ORCHESTRATOR)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert_eq!(w.note, accounts::SWITCH_NOTE);
+    assert!(
+        w.fires_at.unwrap() < chrono::Utc::now() + chrono::Duration::minutes(2),
+        "at once"
+    );
+    sqlx::query("update wakeups set fires_at = now() - interval '1 minute' where id = $1")
+        .bind(w.id)
+        .execute(db)
+        .await
+        .unwrap();
+    crate::wakeups::run_due(o).await.unwrap();
+    wait_for("the task carries on under Personal", || async {
+        (inits().await.len() == 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        inits().await[1]["auth_env"],
+        json!([]),
+        "the node's own login: no account's"
+    );
+    let ran: Vec<Option<i64>> = sqlx::query_scalar(
+        "select claude_account from runs where task_id = $1 order by started_at",
+    )
+    .bind(&id)
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(ran, vec![Some(work), Some(personal)]);
+    let switched: i64 = sqlx::query_scalar(
+        "select count(*) from audit_log where action = 'claude.account_switch' and detail->>'task' = $1",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(switched, 1, "the switch is audited");
+    let told = chat.ops.lock().unwrap()[sent_before..]
+        .iter()
+        .any(|op| matches!(op, Op::Send { html, .. } if html.contains("usage limit") || html.contains("Claude account")));
+    assert!(!told, "a switch is silent");
+    // The board's chip says it runs under the fallback.
+    let board = api_get(o, "/api/board").await;
+    let card = board["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id.as_str())
+        .unwrap_or_else(|| panic!("{board}"))
+        .clone();
+    assert_eq!(card["account"]["name"], "Personal", "{card}");
+    assert_eq!(card["account"]["fallback"], json!(true), "{card}");
+    let t = o.task(&id).await.unwrap().unwrap();
+    tasks::stop(o, &t, false).await.unwrap();
+    wait_for("the probe's session ends", || async {
+        o.task(&id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+
+    // Work back (the owner replaced its token, and its window reset): the next run is Work's.
+    api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "update", "body": {"id": work, "secret": "sk-ant-oat01-work"}}),
+    )
+    .await;
+    sqlx::query(
+        "update claude_accounts set limited_until = now() - interval '1 minute' where id = $1",
+    )
+    .bind(work)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::usage::release_lapsed(o).await.unwrap();
+    let again = tasks::create_task(
+        o,
+        CreateTask {
+            project: "demo".into(),
+            title: "Back on the primary".into(),
+            brief: "live-session: account probe again".into(),
+            ticket: None,
+            agent: Some("Alice".into()),
+            new_agent: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    .unwrap();
+    let init = wait_for("the next run signs in", || async {
+        events(db, &again.id)
+            .await
+            .into_iter()
+            .find(|e| e["type"] == "system" && e["subtype"] == "init")
+    })
+    .await;
+    assert_eq!(init["auth_env"], json!(["CLAUDE_CODE_OAUTH_TOKEN"]));
+    let card = api_get(o, &format!("/api/tasks/{}", again.id)).await;
+    assert_eq!(card["task"]["account"]["name"], "Work", "{card}");
+    assert_eq!(card["task"]["account"]["fallback"], json!(false), "{card}");
+    let t = o.task(&again.id).await.unwrap().unwrap();
+    tasks::stop(o, &t, false).await.unwrap();
+    wait_for("its session ends", || async {
+        o.task(&again.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+
+    // Both out: the work waits, and says for what.
+    sqlx::query(
+        "update claude_accounts set limited_until = now() + interval '1 hour' where id = $1",
+    )
+    .bind(work)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("update nodes set claude_limited_until = now() + interval '1 hour'")
+        .execute(db)
+        .await
+        .unwrap();
+    let waits = tasks::create_task(
+        o,
+        CreateTask {
+            project: "demo".into(),
+            title: "Waits for an account".into(),
+            brief: "live-session: nothing to run on".into(),
+            ticket: None,
+            agent: Some("Alice".into()),
+            new_agent: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    .unwrap();
+    let note = wait_for("it says what it waits for", || async {
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = $1 and kind = 'note' and data like '%waits for%'",
+        )
+        .bind(&waits.id)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert!(note.contains("Work") && note.contains("Personal"), "{note}");
+    assert!(!o.task(&waits.id).await.unwrap().unwrap().running);
+    // Put back for the rest of the test: the project on the nodes' own login, Work removed.
+    sqlx::query("update nodes set claude_limited_until = null")
+        .execute(db)
+        .await
+        .unwrap();
+    let e = api_post_status(
+        o,
+        "/api/accounts",
+        json!({"op": "delete", "body": {"id": work}}),
+    )
+    .await;
+    assert_eq!(e.0.as_u16(), 400, "in use: {}", e.1);
+    api_post(
+        o,
+        "/api/projects/demo",
+        json!({"op": "accounts", "body": {"primary": personal, "fallback": null}}),
+    )
+    .await;
+    let t = o.task(&waits.id).await.unwrap().unwrap();
+    tasks::stop(o, &t, false).await.unwrap();
+    api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "delete", "body": {"id": work}}),
+    )
+    .await;
+    assert!(accounts::get(o, work).await.unwrap().is_none());
+    wait_for("the last probe is not running", || async {
+        o.task(&waits.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+}
+
 /// Calls a fleet tool as `agent` on `task`, from the node the task runs on.
 async fn call_as(
     o: &Arc<Orchestrator>,
@@ -19150,6 +19476,7 @@ async fn lifecycle() {
     Box::pin(triage_flow(&o, &db, &chat)).await;
     Box::pin(wakeup_flow(&o, &db)).await;
     Box::pin(watch_flow(&o, &db)).await;
+    Box::pin(accounts_flow(&o, &db, &chat, &data_dir)).await;
     Box::pin(agent_chatter_flow(&o, &db, &chat)).await;
     Box::pin(channel_by_name_flow(&o, &db)).await;
     Box::pin(workflow_linked_todo_flow(&o, &db)).await;

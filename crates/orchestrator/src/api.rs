@@ -79,6 +79,7 @@ pub fn router() -> Router<O> {
             "/api/integrations",
             get(integrations).post(integrations_act),
         )
+        .route("/api/accounts", get(accounts).post(accounts_act))
         .route("/api/people", get(people).post(people_act))
         .route("/api/people/{id}", get(person).post(person_act))
         .route("/api/kit", get(kit).post(kit_act))
@@ -462,6 +463,8 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
     let turns = open_turns(&o, &rows).await?;
     // Whom each waits on outside the fleet, for the External approval column.
     let mut waits = crate::external::of_tasks(&o, &ids, &turns).await?;
+    // Which Claude account each runs under (see `accounts`); none while no project has one.
+    let mut chips = crate::accounts::task_chips(&o, &ids).await?;
     let cards: Vec<Value> = rows
         .iter()
         .map(|t| {
@@ -501,6 +504,7 @@ async fn board(State(o): State<O>, h: HeaderMap) -> Api {
             };
             v["ticket"] = tickets.json(&t.id);
             v["external"] = waits.remove(&t.id).unwrap_or(Value::Null);
+            v["account"] = chips.remove(&t.id).unwrap_or(Value::Null);
             v["brief"] = json!(crate::chat::clip(&t.brief, 240));
             // When the state on the card began, so it can count up: the turn its agent is
             // working through, the last answer of an agent in progress that is idle (whether its
@@ -664,6 +668,7 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
             .bind(&id)
             .fetch_all(&o.db)
             .await?;
+    #[allow(clippy::type_complexity)]
     let sessions: Vec<(
         String,
         Option<String>,
@@ -673,9 +678,11 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
         chrono::DateTime<chrono::Utc>,
         Option<chrono::DateTime<chrono::Utc>>,
         Option<f64>,
+        Option<String>,
     )> = sqlx::query_as(&format!(
         "select r.run_id, r.node_id, r.session_id, r.status, r.outcome, r.started_at, r.ended_at,
-                    {}::float8
+                    {}::float8,
+                    (select coalesce(a.label, a.name) from claude_accounts a where a.id = r.claude_account)
              from runs r where r.task_id = $1 order by r.started_at desc",
         crate::usage::RUN_COST_SQL
     ))
@@ -731,6 +738,10 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
         .await?
         .remove(&t.id)
         .unwrap_or(Value::Null);
+    v["account"] = crate::accounts::task_chips(&o, std::slice::from_ref(&t.id))
+        .await?
+        .remove(&t.id)
+        .unwrap_or(Value::Null);
     Ok(Json(json!({
         // What the page offers for "waiting on someone else": the server's list, so the two
         // never disagree about a kind.
@@ -740,6 +751,8 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
         "sessions": sessions.iter().map(|r| json!({
             "run_id": r.0, "node": r.1, "session": r.2, "status": r.3,
             "outcome": r.4, "started_at": r.5, "ended_at": r.6, "cost_usd": r.7,
+            // The Claude account it signed in with (null: the node's own login).
+            "account": r.8,
         })).collect::<Vec<_>>(),
         "items": items.iter().map(item_json).collect::<Vec<_>>(),
     })))
@@ -1625,6 +1638,12 @@ async fn project(State(o): State<O>, h: HeaderMap, Path(slug): Path<String>) -> 
         "open": tasks_json(&o, &open_rows).await?,
         "sessions": sessions,
         "open_tasks": open,
+        // Which Claude accounts its work runs under (see `accounts`), and every account to pick.
+        "claude": {
+            "primary": crate::accounts::for_project(&o, &slug).await?.primary.id,
+            "fallback": crate::accounts::for_project(&o, &slug).await?.fallback.map(|f| f.id),
+            "accounts": crate::accounts::list_json(&o).await?["accounts"],
+        },
     })))
 }
 
@@ -1646,6 +1665,18 @@ async fn project_act(
     if a.op == "repo_url" {
         let done =
             admin::set_repo_url(&o, Actor::Owner, &slug, s(&a.body, "url").as_deref()).await?;
+        return Ok(Json(json!({"done": done})));
+    }
+    // Which Claude accounts its work runs under (see `accounts`): the owner's alone too.
+    if a.op == "accounts" {
+        let done = crate::accounts::set_project(
+            &o,
+            Actor::Owner,
+            &slug,
+            a.body["primary"].as_i64(),
+            a.body["fallback"].as_i64(),
+        )
+        .await?;
         return Ok(Json(json!({"done": done})));
     }
     // Its colour in this UI: the owner's, like the two above.
@@ -2254,6 +2285,59 @@ async fn rules_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api 
 async fn integrations(State(o): State<O>, h: HeaderMap) -> Api {
     guard!(o, h);
     Ok(Json(crate::integrations::json(&o).await?))
+}
+
+/// The Claude accounts (see `accounts`): never a token, only whether one is set.
+async fn accounts(State(o): State<O>, h: HeaderMap) -> Api {
+    guard!(o, h);
+    Ok(Json(crate::accounts::list_json(&o).await?))
+}
+
+/// The owner's changes to the Claude accounts: `create`, `update`, `delete`, and `test`. Not an
+/// `AdminAction`: the brain may propose those, and accounts are the owner's alone.
+async fn accounts_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
+    guard!(o, h, write);
+    let edit = |b: &Value| crate::accounts::AccountEdit {
+        name: s(b, "name"),
+        kind: s(b, "kind"),
+        secret: b["secret"].as_str().map(str::to_owned),
+        label: b["label"].as_str().map(str::to_owned),
+        color: b["color"].as_str().map(str::to_owned),
+        disabled: b["disabled"].as_bool(),
+        sessions: b["sessions"].as_str().map(str::to_owned),
+        window_minutes: b["window_minutes"].as_i64().map(|m| m as i32),
+    };
+    let id = || a.body["id"].as_i64().context("id is required");
+    match a.op.as_str() {
+        "create" => {
+            let row = crate::accounts::create(&o, Actor::Owner, edit(&a.body)).await?;
+            Ok(Json(
+                json!({"done": format!("{} added", row.name), "id": row.id}),
+            ))
+        }
+        "update" => {
+            let done = crate::accounts::update(&o, Actor::Owner, id()?, edit(&a.body)).await?;
+            Ok(Json(json!({"done": done})))
+        }
+        "delete" => {
+            let done = crate::accounts::delete(&o, Actor::Owner, id()?).await?;
+            Ok(Json(json!({"done": done})))
+        }
+        // A failed test is an answer, not an error: the page shows what Claude said.
+        "test" => Ok(Json(
+            match crate::accounts::test(&o, Actor::Owner, id()?, s(&a.body, "node").as_deref())
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => json!({"result": "failed",
+                                  "detail": crate::chat::clip(&format!("{e:#}"), 400)}),
+            },
+        )),
+        other => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("unknown operation {other:?}"),
+        )),
+    }
 }
 
 /// The owner's credentials for an integration: set or remove one key (values are write-only,

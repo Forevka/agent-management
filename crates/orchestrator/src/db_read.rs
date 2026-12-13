@@ -70,6 +70,8 @@ pub const DENIED_TABLES: &[&str] = &[
 pub const DENIED_COLUMNS: &[(&str, &str)] = &[
     // A node's Claude login (an OAuth token or an API key), sealed with the vault.
     ("nodes", "auth_secret"),
+    // A project's Claude account's OAuth token or API key, sealed with the vault (`accounts`).
+    ("claude_accounts", "secret"),
     // A permission prompt's or a plan's call exactly as the agent made it (`input`), and the
     // answer that goes back to Claude with it (`decision.updatedInput`): kept unredacted on
     // purpose, since Claude must get its own call back, so they may hold a secret the agent typed.

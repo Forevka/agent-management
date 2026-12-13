@@ -789,9 +789,19 @@ pub async fn ask(
             tracing::warn!("asking the planners for estimates failed: {e:#}");
             Default::default()
         });
+    // A project under its own Claude account is never read under the brain's (the owner's
+    // personal login, see `accounts`): a ticket of one that no planner took waits for the owner.
+    let mut owned: Vec<(String, String)> = Vec::new();
+    for t in &tickets {
+        if !planned.contains(t) && crate::accounts::client_owned(o, &t.0).await? {
+            owned.push(t.clone());
+        }
+    }
     for (project, key) in &tickets {
         let of = if planned.contains(&(project.clone(), key.clone())) {
             "planner"
+        } else if owned.contains(&(project.clone(), key.clone())) {
+            "owner"
         } else {
             "brain"
         };
@@ -816,7 +826,10 @@ pub async fn ask(
         .execute(&o.db)
         .await?;
     }
-    let brain: Vec<&(String, String)> = tickets.iter().filter(|t| !planned.contains(*t)).collect();
+    let brain: Vec<&(String, String)> = tickets
+        .iter()
+        .filter(|t| !planned.contains(*t) && !owned.contains(*t))
+        .collect();
     if !brain.is_empty() {
         let projects: Vec<&str> = brain.iter().map(|t| t.0.as_str()).collect();
         let keys: Vec<&str> = brain.iter().map(|t| t.1.as_str()).collect();
@@ -932,7 +945,7 @@ pub async fn sweep(o: &std::sync::Arc<Orchestrator>) -> Result<()> {
     .await?;
     let late: Vec<(String, String, i32)> = sqlx::query_as(
         "select project, jira_key, attempts from estimate_requests
-          where state = 'asked' and (asked_of = 'planner' or not $3)
+          where state = 'asked' and asked_of <> 'owner' and (asked_of = 'planner' or not $3)
             and asked_at < now() - make_interval(mins => case when asked_of = 'planner'
                                                                then $1 else $2 end)
           order by asked_at limit 100",

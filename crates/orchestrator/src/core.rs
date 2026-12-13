@@ -246,6 +246,7 @@ impl Orchestrator {
                 Body::KitStatus(s) => crate::kit::statuses(self, peer, s).await?,
                 Body::AgentEvent(ev) => self.agent_event(peer, ev).await?,
                 Body::RunPartial(p) => crate::live::partial(self, p),
+                Body::AccountTested(t) => crate::accounts::tested(t),
                 // Handled off the event loop: firing a watch delivers to a session, which may
                 // wait on a task's lock.
                 Body::WatchChecked(c) => {
@@ -341,6 +342,9 @@ impl Orchestrator {
         .execute(&self.db)
         .await?;
         self.push_node_settings(&id).await?;
+        // Which projects run only under their own Claude accounts, before any run can be sent
+        // (messages arrive in order): the node refuses one that comes without (see `accounts`).
+        crate::accounts::send_guard(self, peer, &hello.app_version).await;
         self.push_project_list(Some(peer)).await?;
         // This orchestrator reads disk reports; a node that can read the request starts sending
         // them (one now, then every few minutes). An older node is never asked: it could not
@@ -541,7 +545,7 @@ impl Orchestrator {
                             if let Err(e) = crate::usage::record_turn(self, &run_id, v).await {
                                 tracing::warn!(run = %run_id, "recording a turn's cost failed: {e:#}");
                             }
-                            crate::usage::turn_ended(self, peer, current_task, v).await
+                            crate::usage::turn_ended(self, peer, &run_id, current_task, v).await
                         }
                         Some("rate_limit_event") => {
                             crate::usage::event(self, peer, &run_id, v).await

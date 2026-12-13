@@ -318,6 +318,8 @@ pub fn start(
             .iter()
             .flat_map(|f| secrets::parse_env(&f.content).into_values())
             .chain(crate::kit::mcp_secret_values(&kit_servers))
+            // The account's token or key, too.
+            .chain(spawn.account.iter().map(|a| a.secret().to_owned()))
             .collect(),
     );
     let plugin_dir = crate::skill::write_plugin(data_dir, &role)?;
@@ -436,14 +438,21 @@ pub fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match &settings.auth {
-        ClaudeAuth::Default => {}
-        ClaudeAuth::OAuthToken(t) => {
-            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
-        }
-        ClaudeAuth::ApiKey(k) => {
-            cmd.env("ANTHROPIC_API_KEY", k);
-        }
+    match &spawn.account {
+        // The project's own account (the orchestrator's `accounts`): every login the node or its
+        // environment would bring is removed first, since Claude takes a cloud provider, then
+        // `ANTHROPIC_AUTH_TOKEN`, then `ANTHROPIC_API_KEY`, then `CLAUDE_CODE_OAUTH_TOKEN` (the
+        // documented precedence), and the run must sign in with this one only.
+        Some(account) => sign_in(&mut cmd, account),
+        None => match &settings.auth {
+            ClaudeAuth::Default => {}
+            ClaudeAuth::OAuthToken(t) => {
+                cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+            }
+            ClaudeAuth::ApiKey(k) => {
+                cmd.env("ANTHROPIC_API_KEY", k);
+            }
+        },
     }
     // Claude starts helpers (shells, MCP servers, wrapper scripts). They live in their own
     // process group so a stop takes the whole tree down, not just the direct child.
@@ -735,6 +744,42 @@ fn extra_servers(extra: Option<&str>) -> Result<serde_json::Map<String, serde_js
             Ok(serde_json::Value::Object(m)) => Ok(m),
             _ => bail!("extra MCP servers are not a JSON object"),
         },
+    }
+}
+
+/// The environment variables that choose how Claude signs in, besides the node's own `claude
+/// login`: every one is removed before a run signs in with a project's account.
+const AUTH_VARS: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+/// The prefixes of provider settings a cloud login reads (Foundry's resource, the pinned
+/// deployments): removed too, so nothing of another login leaks into the run.
+const AUTH_PREFIXES: [&str; 2] = ["ANTHROPIC_FOUNDRY_", "ANTHROPIC_DEFAULT_"];
+
+/// Signs a run in with `account` and nothing else.
+pub(crate) fn sign_in(cmd: &mut Command, account: &fleet_proto::RunAccount) {
+    for var in AUTH_VARS {
+        cmd.env_remove(var);
+    }
+    for (var, _) in std::env::vars_os() {
+        let name = var.to_string_lossy();
+        if AUTH_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            cmd.env_remove(&var);
+        }
+    }
+    match account {
+        fleet_proto::RunAccount::Token { token, .. } => {
+            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+        }
+        fleet_proto::RunAccount::ApiKey { key, .. } => {
+            cmd.env("ANTHROPIC_API_KEY", key);
+        }
     }
 }
 

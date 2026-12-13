@@ -45,6 +45,35 @@ pub struct SpawnAgent {
     pub work_dir: Option<String>,
 }
 
+/// A project the node must run only under one of the named accounts (the node's guard): a
+/// [`SpawnAgent`] of it with no `account`, or another one, is refused. Projects that may run under
+/// the node's own login are not listed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectAccount {
+    pub project: String,
+    pub allowed: Vec<String>,
+}
+
+/// Orchestrator -> node: try an account with one short `claude -p` call (the owner's Test).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountTest {
+    pub id: String,
+    pub account: RunAccount,
+    /// A cheap model for the one turn.
+    pub model: String,
+}
+
+/// Node -> orchestrator: how an [`AccountTest`] went. Sent only in answer to one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountTested {
+    pub id: String,
+    pub ok: bool,
+    /// What Claude said, or why the call failed (secrets removed).
+    pub detail: String,
+    /// The `apiKeySource` of the session's `init` line: which login Claude used.
+    pub source: Option<String>,
+}
+
 /// How a run signs in to Claude when it does not use the node's own login.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RunAccount {

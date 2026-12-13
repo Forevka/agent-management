@@ -188,6 +188,9 @@ still `npx shadcn@latest add @affectui/<slug>`.
   `--fx-hue-<name>-soft` in `aui.css`, reached through `data-project` (`--fx-project`), and shows
   only as a dot, a stripe down a card's edge, a soft tag with ink text (`fx/project.tsx`:
   `ProjectDot`, `ProjectTag`), or the glyph of the project's own folder icon (the sidebar, the
-  Projects grid). Never as text colour, a filled control or a status.
+  Projects grid). Never as text colour, a filled control or a status. A Claude account (the
+  orchestrator's `accounts`) carries a hue from the same palette, at the owner's request, as a
+  soft tag with a key glyph (`fx/account.tsx`: `AccountTag`), dashed while a task runs on its
+  project's fallback, so the owner sees which subscription a task uses at a glance.
 - **`npm ci && npm run build` before any Rust build that must serve the UI** — `build.rs` embeds a
   placeholder page when `dist` is missing.
