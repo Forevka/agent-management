@@ -1315,6 +1315,9 @@ async fn reply_draft(o: &Arc<Orchestrator>, args: &Value) -> Result<String> {
         text.chars().count() <= MAX_REPLY,
         "a reply is at most {MAX_REPLY} characters"
     );
+    // Sent in the owner's name, to people outside the fleet (see `refs`). Only the secretary's
+    // draft is checked: what the owner writes over it with Edit is theirs to say.
+    crate::refs::refuse_fleet_ids(o, "the reply", text).await?;
     let m = messages_by_ref(o, std::slice::from_ref(&r))
         .await?
         .remove(&r)

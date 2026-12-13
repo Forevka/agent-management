@@ -1111,6 +1111,8 @@ pub async fn handle(
                 "jira_comment" => {
                     let issue = args["issue"].as_str().context("issue required")?;
                     let body = args["body"].as_str().context("body required")?;
+                    // It posts at once, as the owner, for the team and the client (see `refs`).
+                    crate::refs::refuse_fleet_ids(o, "the comment", body).await?;
                     let out = j.comment(issue, body).await?;
                     o.audit(
                         &if is_brain {
@@ -1603,6 +1605,13 @@ pub async fn handle(
             let project = match kind {
                 "task_proposal" => args["project"].as_str().map(Into::into),
                 _ => {
+                    // Sent as the owner, to people outside the fleet (see `refs`).
+                    crate::refs::refuse_fleet_ids(
+                        o,
+                        "the reply",
+                        args["text"].as_str().unwrap_or_default(),
+                    )
+                    .await?;
                     // A name ("Tal", "#general") or a ref is resolved to the conversation's id,
                     // which is what Send posts to; a raw id the fleet has not seen a message in
                     // yet is taken as it is, as before.
@@ -1772,6 +1781,8 @@ async fn propose_reply(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .context("text required: the exact reply")?;
+    // Sent as the owner, to people outside the fleet (see `refs`).
+    crate::refs::refuse_fleet_ids(o, "the reply", text).await?;
     let row = human::create(
         o,
         NewItem {

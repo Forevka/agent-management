@@ -2756,6 +2756,31 @@ async fn propose_as(
     let action: AdminAction = serde_json::from_value(Value::Object(fields))
         .with_context(|| format!("bad parameters for {name}"))?;
     let (action, summary) = prepare(o, action).await?;
+    // A ticket is read by the team and the client, so the fleet's own ids stay out of what the
+    // brain or an agent drafts for it (see `refs`). Here rather than in `prepare`, which the
+    // owner's own changes go through too: what they write themselves is theirs to say.
+    if let AdminAction::JiraCreate {
+        summary: title,
+        description,
+        ..
+    } = &action
+    {
+        crate::refs::refuse_fleet_ids(o, "the summary", title).await?;
+        crate::refs::refuse_fleet_ids(o, "the description", description).await?;
+    }
+    if let AdminAction::JiraUpdate {
+        summary: title,
+        description,
+        ..
+    } = &action
+    {
+        if let Some(t) = title {
+            crate::refs::refuse_fleet_ids(o, "the summary", t).await?;
+        }
+        if let Some(d) = description {
+            crate::refs::refuse_fleet_ids(o, "the description", d).await?;
+        }
+    }
     // The owner approves exactly what the summary says, so it is never cut: a change too long
     // to show in one Telegram message (with the note) is refused instead.
     ensure!(

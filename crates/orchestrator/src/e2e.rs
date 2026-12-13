@@ -2168,6 +2168,28 @@ async fn jira_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .unwrap();
     assert_eq!(audited, 1, "a status move is on the record");
 
+    // An edit the brain drafts keeps the fleet's own ids out of the ticket, and is refused
+    // before the owner sees a card (retro P-14).
+    let cards = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from human_items where kind = 'admin_change'")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    let before = cards().await;
+    let e = call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "admin_propose",
+        json!({"action": "jira_update", "params": {"project": "demo", "issue": "BIOINS-5702",
+               "description": "Settled with the owner in Q-118."}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("(Q-118)"), "{e}");
+    assert_eq!(cards().await, before);
+
     // Creating an issue reaches Jira only after the owner taps Approve.
     Mock::given(method("POST"))
         .and(path("/rest/api/2/issue"))
@@ -2337,6 +2359,19 @@ async fn jira_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap()
     .unwrap();
+    // The fleet's own ids never leave it (retro P-14): a comment naming one is refused before
+    // Jira hears of it, naming the ids, while a ticket key and a merge request pass. The count of
+    // posted comments below (one) shows nothing went out.
+    let e = call_as(
+        o,
+        &agent,
+        &worker.id,
+        "jira_comment",
+        json!({"issue": "BIOINS-5702", "body": "BIOINS-6139 and !2925, as agreed in Q-118."}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("fleet's own ids (Q-118)"), "{e}");
     let posted: Vec<Value> = jira
         .received_requests()
         .await
@@ -2360,6 +2395,34 @@ async fn jira_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap();
     assert!(audited.starts_with("owner (via agent "), "{audited}");
+    // A ticket it drafts keeps them out too, in its summary and its description, and nothing
+    // reaches the owner's queue.
+    let before: i64 =
+        sqlx::query_scalar("select count(*) from human_items where kind = 'admin_change'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    for params in [
+        json!({"summary": "Catalog routes (F-41)", "description": "Follow-up."}),
+        json!({"summary": "Catalog routes", "description": format!("Found while on {}.", worker.id)}),
+    ] {
+        let e = call_as(
+            o,
+            &agent,
+            &worker.id,
+            "admin_propose",
+            json!({"action": "jira_create", "note": "x", "params": params}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("the fleet's own ids"), "{e}");
+    }
+    let after: i64 =
+        sqlx::query_scalar("select count(*) from human_items where kind = 'admin_change'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(after, before);
     // An agent proposes its own follow-up ticket: the owner's card names it, and the new key goes
     // back to its task rather than to the brain.
     let out = call_as(
@@ -5896,6 +5959,22 @@ async fn task_feeds_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCh
     let r = said(call("demo-BS-1", "feed_read", json!({"channel": "D-TAL"})).await);
     assert!(!r.contains("mandatory"), "{r}");
 
+    // A reply naming the fleet's own ids is refused, and no card is queued (retro P-14).
+    let e = call(
+        "demo-TAL",
+        "propose_slack_reply",
+        json!({"channel_id": "Tal", "text": "Hey Tal, done in F-41 (see Q-118)."}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("(F-41, Q-118)"), "{e}");
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from human_items where kind = 'slack_reply' and payload->>'task_id' = 'demo-TAL'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(queued, 0);
     // It proposes a reply there. The item is no task's (completing the task leaves it for the
     // owner), and the card names the conversation, the agent and the task.
     let r = said(
@@ -6000,6 +6079,24 @@ async fn task_feeds_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCh
         e.to_string().contains("not a conversation you can read"),
         "{e}"
     );
+    // The orchestrator's replies keep the fleet's ids out as well.
+    let e = call_as(
+        o,
+        "orchestrator",
+        "brain",
+        "propose_slack_reply",
+        json!({"channel_id": "Tal", "text": "Thanks, Tal! demo-BS-1 has it."}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("(demo-BS-1)"), "{e}");
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from human_items where kind = 'slack_reply' and payload->>'text' like '%demo-BS-1%'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(queued, 0);
     // The orchestrator names a conversation the same ways: Tal's id is what Send posts to.
     let r = call_as(
         o,
