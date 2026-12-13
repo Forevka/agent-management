@@ -7,6 +7,21 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **You can put off an agent's request.** The "⏰ Still waiting on Q-n" reminder (every 2 hours,
+  `FLEET_REMIND_AFTER_MINUTES`), the request's card and its web page now offer **Remind in 2h**,
+  **Tomorrow 09:00** (in `FLEET_TIMEZONE`) and **Not needed**.
+  - A snoozed request isn't reminded of until then, and is reminded right when it ends.
+  - The agent of a snoozed question is told once that the answer waits, so it can do what doesn't
+    depend on it. A plan or a permission holds its agent inside the request, so a snooze there only
+    quiets the reminders.
+  - Not needed asks you to confirm, then closes the question and tells its agent to go on without
+    it. A permission is denied the same way. A plan has no Not needed; Revise is how you turn one
+    down. Only you can close a request this way (not triage).
+  - A reminder now counts as a copy of its request: replying to it answers the request, and its
+    buttons go away once the request is answered.
+- **Migration 0049** adds `human_items.snoozed_until` and `snooze_told` (nullable or defaulted).
+  An older release ignores them and reminds as before.
+
 ## v0.2.55 — 2026-12-12
 
 - Tests only: Jira issue links are pinned to the direction Jira itself reads them. A feature owner

@@ -68,6 +68,11 @@ export type Item = {
   payload?: Record<string, unknown>
   task_title?: string
   related?: Item[]
+  /// An agent's request the owner put off (`snooze`): no reminder before this time.
+  snoozed_until?: string | null
+  /// Whether it can be snoozed, and closed as not needed (a plan cannot be closed).
+  snoozable?: boolean
+  closable?: boolean
 }
 
 /** One thing a task belongs to in somebody else's tracker. */

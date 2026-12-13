@@ -291,6 +291,10 @@ fn item_json(i: &HumanItemRow) -> Value {
         "agent": i.agent_id,
         "created_at": i.created_at,
         "summary": crate::web::item_summary(i),
+        // An agent's request can be put off or closed (see `snooze`): what the page offers.
+        "snoozed_until": i.snoozed_until.filter(|u| *u > chrono::Utc::now()),
+        "snoozable": crate::snooze::snoozable(i),
+        "closable": crate::snooze::closable(i),
     })
 }
 
@@ -1440,6 +1444,29 @@ async fn item_answer(
     guard!(o, h, write);
     let id = item_id(&id)?;
     let it = human::item(&o, id).await?;
+    // Putting an agent's request off, or closing it as not needed (see `snooze`): the same calls
+    // Telegram's buttons make. The page asks before Not needed.
+    match a.op.as_str() {
+        "snooze" => {
+            let until = match s(&a.body, "until").as_deref() {
+                Some("2h") => crate::snooze::Until::TwoHours,
+                Some("tomorrow") => crate::snooze::Until::TomorrowMorning,
+                _ => {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "until is 2h or tomorrow".into(),
+                    ));
+                }
+            };
+            let said = crate::snooze::snooze(&o, id, until).await?;
+            return Ok(Json(json!({"done": said})));
+        }
+        "not_needed" => {
+            let said = crate::snooze::not_needed(&o, id).await?;
+            return Ok(Json(json!({"done": said})));
+        }
+        _ => {}
+    }
     let mut done: Vec<String> = Vec::new();
     // Questions submitted alongside a plan decision, keyed by the question item's id.
     if let Some(map) = a.body["questions"].as_object() {

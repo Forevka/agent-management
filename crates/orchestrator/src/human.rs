@@ -503,6 +503,11 @@ async fn announce_with(
         ),
         other => bail!("unknown item kind {other}"),
     };
+    // An agent's request can be snoozed or closed from its card (see `snooze`).
+    let mut keyboard = keyboard;
+    if crate::snooze::snoozable(row) {
+        keyboard.push(crate::snooze::buttons(row));
+    }
     // Plan and question pages need a magic link; replace the placeholder now that we have the id.
     let keyboard = with_links(o, row.id, keyboard).await?;
     // A reply draft answers the owner in the Inbox, where they asked for it; everything else is
@@ -699,6 +704,9 @@ pub enum Answer {
     Deny,
     Accept,
     Dismiss,
+    /// The owner closed an agent's question or permission as not needed (`snooze`): the agent
+    /// goes on without it. Only the owner's.
+    NotNeeded,
 }
 
 /// Who answers an item: the owner, or one of the fleet's own approvers acting on something the
@@ -814,6 +822,10 @@ fn permission_needs_owner(payload: &Value) -> bool {
 /// a plan gate and a habit approve plans and nothing else; triage answers only what was routed
 /// to it, never what only the owner may decide, and always says why.
 fn check_actor(row: &HumanItemRow, ans: &Answer, by: &By) -> Result<()> {
+    // Closing as not needed is the owner's alone: it decides the agent goes on without them.
+    if matches!(ans, Answer::NotNeeded) && *by != By::Owner {
+        bail!("only the owner may close Q-{} as not needed", row.id);
+    }
     match by {
         By::Owner => Ok(()),
         By::PlanGate | By::Habit(_) => {
@@ -992,6 +1004,43 @@ async fn apply(
 ) -> Result<(String, Value)> {
     let p = &row.payload.0;
     match (row.kind.as_str(), ans) {
+        // Closed as not needed (`snooze`): the agent hears so, and goes on without it.
+        ("ask", Answer::NotNeeded) => {
+            let task = o
+                .task(row.task_id.as_deref().context("question has no task")?)
+                .await?
+                .context("task gone")?;
+            tasks::deliver(
+                o,
+                &task,
+                format!(
+                    "[Answer to Q-{} from the human] Not needed: they closed this question. Go on \
+                     without it.",
+                    row.id
+                ),
+            )
+            .await?;
+            Ok(("not needed".into(), json!({"not_needed": true})))
+        }
+        ("question", Answer::NotNeeded) => {
+            reply_permission(
+                o,
+                row,
+                json!({"behavior": "deny", "message": "The human closed these questions as not needed. Go on without them."}),
+            )?;
+            Ok(("not needed".into(), json!({"not_needed": true})))
+        }
+        ("permission", Answer::NotNeeded) => {
+            reply_permission(
+                o,
+                row,
+                json!({"behavior": "deny", "message": "The human closed this request as not needed. Go on without it, another way."}),
+            )?;
+            Ok((
+                "not needed (denied)".into(),
+                json!({"allow": false, "not_needed": true}),
+            ))
+        }
         ("ask", ans) => {
             let text = match ans {
                 Answer::Choice(i) => p["options"][i]
@@ -1705,8 +1754,11 @@ pub async fn remind(o: &Orchestrator) -> Result<()> {
         // What triage holds has not been put to the owner yet, and what it put on a card is
         // reminded of with the card, at most once a day (`triage::remind`): only a request on a
         // message of its own is reminded of here.
+        // One the owner snoozed waits for its time (`snooze`, which also moves `reminded_at` so
+        // that the reminder falls due right then).
         "select * from human_items where state = 'open' and blocking
          and (route is distinct from 'triage' or tg_msg is not null)
+         and (snoozed_until is null or snoozed_until <= now())
          and coalesce(reminded_at, created_at) < now() - make_interval(mins => $1::int)
          and not (kind = 'admin_change' and created_at < now() - make_interval(hours => $2::int))",
     )
@@ -1720,28 +1772,37 @@ pub async fn remind(o: &Orchestrator) -> Result<()> {
             continue;
         };
         let topic = tasks::needs_you(o, project).await?;
-        let age = Utc::now() - row.created_at;
-        let text = format!(
-            "⏰ Still waiting on <b>Q-{}</b> ({}h).",
-            row.id,
-            age.num_hours()
-        );
-        let _ = o
+        let text = crate::snooze::reminder_text(&row);
+        // An agent's request can be put off from its reminder: what got the owner's attention
+        // is where they say it can wait.
+        let keyboard = if crate::snooze::snoozable(&row) {
+            vec![crate::snooze::buttons(&row)]
+        } else {
+            vec![]
+        };
+        let sent = o
             .chat
             // A reminder is a call for the owner.
             .send(
                 From::Orchestrator,
                 Some(topic),
                 &text,
-                vec![],
+                keyboard,
                 row.tg_msg,
                 Notify::Sound,
             )
             .await;
-        sqlx::query("update human_items set reminded_at = now() where id = $1")
-            .bind(row.id)
-            .execute(&o.db)
-            .await?;
+        // The reminder is a copy of the item like its pointer: answering retires its buttons,
+        // and a reply to it answers the item.
+        sqlx::query(
+            "update human_items set reminded_at = now(),
+                    tg_msgs = case when $2::bigint is null then tg_msgs else array_append(tg_msgs, $2) end
+              where id = $1",
+        )
+        .bind(row.id)
+        .bind(sent.ok())
+        .execute(&o.db)
+        .await?;
     }
     Ok(())
 }
@@ -1764,7 +1825,9 @@ pub async fn by_message(o: &Orchestrator, msg_id: i64) -> Result<Option<HumanIte
 
 pub async fn open_items(o: &Orchestrator) -> Result<Vec<HumanItemRow>> {
     Ok(sqlx::query_as(
-        "select * from human_items where state = 'open' order by blocking desc, created_at",
+        // What the owner put off (`snooze`) waits at the bottom, still listed.
+        "select * from human_items where state = 'open'
+          order by coalesce(snoozed_until > now(), false), blocking desc, created_at",
     )
     .fetch_all(&o.db)
     .await?)
@@ -1939,6 +2002,7 @@ mod tests {
             about_task: None,
             route: route.map(str::to_owned),
             carded_at: None,
+            snoozed_until: None,
         }
     }
 

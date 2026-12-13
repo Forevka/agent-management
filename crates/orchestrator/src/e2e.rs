@@ -8619,6 +8619,226 @@ async fn watch_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await;
 }
 
+/// Snoozing an agent's request (see `snooze`): its reminder carries Remind in 2h, Tomorrow 09:00
+/// and Not needed; a snooze keeps it quiet until then (its agent told once, for a question) and
+/// reminds right after; Not needed asks first, then closes it and tells the agent; only the owner
+/// may close one; the web does the same.
+async fn snooze_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    let task = tasks::create_task(
+        o,
+        CreateTask {
+            project: "demo".into(),
+            title: "Ask and wait".into(),
+            brief: "live-session: ask the owner and wait.".into(),
+            ticket: None,
+            agent: Some("Alice".into()),
+            new_agent: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    .unwrap();
+    let id = task.id.clone();
+    wait_for("the session answers its brief", || async {
+        let t = o.task(&id).await.unwrap()?;
+        let answered = events(db, &id).await.iter().any(|e| e["type"] == "result");
+        (t.agent_id.is_some() && t.node_id.is_some() && answered).then_some(())
+    })
+    .await;
+    let agent = o.task(&id).await.unwrap().unwrap().agent_id.unwrap();
+    sqlx::query("update tasks set status = 'running', plan_approved = true where id = $1")
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
+    let ask = |q: &'static str| {
+        let (agent, id) = (agent.clone(), id.clone());
+        async move {
+            call_as(
+                o,
+                &agent,
+                &id,
+                "ask_human",
+                json!({"question": q, "options": ["Red", "Blue"], "blocking": true}),
+            )
+            .await
+            .unwrap();
+            let q: i64 = sqlx::query_scalar("select max(id) from human_items where task_id = $1")
+                .bind(&id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+            // Straight to the owner, and due for a reminder.
+            sqlx::query(
+                "update human_items set route = null, created_at = now() - interval '3 hours'
+                  where id = $1",
+            )
+            .bind(q)
+            .execute(db)
+            .await
+            .unwrap();
+            q
+        }
+    };
+    let ins = || async {
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = $1 and kind = 'in' order by id",
+        )
+        .bind(&id)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let reminders = |q: i64| {
+        chat.sent()
+            .into_iter()
+            .filter(|(_, _, html, _)| html.contains(&format!("Still waiting on <b>Q-{q}</b>")))
+            .collect::<Vec<_>>()
+    };
+    let data = |kb: &crate::chat::Keyboard| -> Vec<String> {
+        kb.iter().flatten().filter_map(|b| b.data.clone()).collect()
+    };
+
+    let q = ask("Red or blue for the button?").await;
+    crate::human::remind(o).await.unwrap();
+    let sent = reminders(q);
+    assert_eq!(sent.len(), 1, "reminded once");
+    let (msg, _, _, kb) = sent[0].clone();
+    assert_eq!(
+        data(&kb),
+        [
+            format!("z|{q}|2h"),
+            format!("z|{q}|tm"),
+            format!("z|{q}|nn")
+        ]
+    );
+    // The original card carries them too (its message is wherever `announce` put it).
+    let row = crate::human::item(o, q).await.unwrap();
+    assert!(crate::snooze::snoozable(&row) && crate::snooze::closable(&row));
+
+    // Snoozed for two hours: the agent hears it once, and nothing rings until then.
+    let said = crate::snooze::button(o, &format!("z|{q}|2h"), Some(msg))
+        .await
+        .unwrap();
+    assert!(said.starts_with(&format!("Snoozed Q-{q} until")), "{said}");
+    wait_for("the agent hears the answer waits", || async {
+        ins()
+            .await
+            .into_iter()
+            .find(|t| t.starts_with(&format!("[Q-{q} postponed by the human until")))
+    })
+    .await;
+    crate::human::remind(o).await.unwrap();
+    assert_eq!(reminders(q).len(), 1, "quiet while snoozed");
+    // Its time comes: reminded at once.
+    sqlx::query(
+        "update human_items set snoozed_until = snoozed_until - interval '121 minutes',
+                reminded_at = reminded_at - interval '121 minutes' where id = $1",
+    )
+    .bind(q)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::human::remind(o).await.unwrap();
+    assert_eq!(reminders(q).len(), 2, "reminded when the snooze ends");
+    // Tomorrow means 09:00 in the owner's zone, and the agent is not told twice.
+    crate::snooze::snooze(o, q, crate::snooze::Until::TomorrowMorning)
+        .await
+        .unwrap();
+    let at: String = sqlx::query_scalar(
+        "select to_char(snoozed_until at time zone $2, 'HH24:MI') from human_items where id = $1",
+    )
+    .bind(q)
+    .bind(&o.cfg.secretary.timezone)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(at, "09:00");
+    let postponed = |t: &String| t.starts_with(&format!("[Q-{q} postponed"));
+    assert_eq!(ins().await.iter().filter(|t| postponed(t)).count(), 1);
+    // The web says so, and offers the same.
+    let page = api_get(o, &format!("/api/items/Q-{q}")).await;
+    assert!(
+        page["snoozable"] == json!(true) && page["snoozed_until"].is_string(),
+        "{page}"
+    );
+
+    // Not needed asks first (the message changes to the question), then closes it.
+    let said = crate::snooze::button(o, &format!("z|{q}|nn"), Some(msg))
+        .await
+        .unwrap();
+    assert!(said.contains("Confirm"), "{said}");
+    let asked = chat
+        .ops
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Op::Edit {
+                id, keyboard, html, ..
+            } if *id == msg => Some((html.clone(), keyboard.clone())),
+            _ => None,
+        });
+    let (html, kb) = asked.expect("the reminder asks to confirm");
+    assert!(html.contains("not needed?"), "{html}");
+    assert_eq!(data(&kb), [format!("z|{q}|nny"), format!("z|{q}|nnb")]);
+    assert_eq!(crate::human::item(o, q).await.unwrap().state, "open");
+    crate::snooze::button(o, &format!("z|{q}|nny"), Some(msg))
+        .await
+        .unwrap();
+    assert_eq!(crate::human::item(o, q).await.unwrap().state, "answered");
+    wait_for("the agent goes on without it", || async {
+        ins()
+            .await
+            .into_iter()
+            .find(|t| t.starts_with(&format!("[Answer to Q-{q} from the human] Not needed")))
+    })
+    .await;
+
+    // Only the owner closes one; the web snoozes as the buttons do.
+    let q2 = ask("Ship it on Friday?").await;
+    let e = crate::human::answer(
+        o,
+        q2,
+        crate::human::Answer::NotNeeded,
+        crate::human::By::Triage {
+            reason: "it can wait".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("only the owner"), "{e}");
+    let r = api_post(
+        o,
+        &format!("/api/items/Q-{q2}"),
+        json!({"op": "snooze", "body": {"until": "2h"}}),
+    )
+    .await;
+    assert!(
+        r["done"].as_str().unwrap_or("").starts_with("Snoozed"),
+        "{r}"
+    );
+    let r = api_post(
+        o,
+        &format!("/api/items/Q-{q2}"),
+        json!({"op": "not_needed"}),
+    )
+    .await;
+    assert!(
+        r["done"].as_str().unwrap_or("").contains("not needed"),
+        "{r}"
+    );
+
+    let t = o.task(&id).await.unwrap().unwrap();
+    tasks::stop(o, &t, false).await.unwrap();
+    wait_for("the asking session ends", || async {
+        o.task(&id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+}
+
 /// Calls a fleet tool as `agent` on `task`, from the node the task runs on.
 async fn call_as(
     o: &Arc<Orchestrator>,
@@ -19150,6 +19370,7 @@ async fn lifecycle() {
     Box::pin(triage_flow(&o, &db, &chat)).await;
     Box::pin(wakeup_flow(&o, &db)).await;
     Box::pin(watch_flow(&o, &db)).await;
+    Box::pin(snooze_flow(&o, &db, &chat)).await;
     Box::pin(agent_chatter_flow(&o, &db, &chat)).await;
     Box::pin(channel_by_name_flow(&o, &db)).await;
     Box::pin(workflow_linked_todo_flow(&o, &db)).await;

@@ -270,6 +270,9 @@ pub struct HumanItemRow {
     pub route: Option<String>,
     /// When the owner was first shown an item triage held.
     pub carded_at: Option<DateTime<Utc>>,
+    /// Until when the owner snoozed it (`snooze`): no reminder before then.
+    #[sqlx(default)]
+    pub snoozed_until: Option<DateTime<Utc>>,
 }
 
 /// Task states. Kept as text in the database so they read well in SQL.
