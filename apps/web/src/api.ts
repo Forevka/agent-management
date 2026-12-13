@@ -152,7 +152,17 @@ export type Task = {
 
 /** Which Claude account a task runs under (`accounts`): its label, in the account's hue, and
  *  whether that is its project's fallback rather than its primary. */
-export type TaskAccount = { name: string; label: string; color: string; fallback: boolean }
+export type TaskAccount = {
+  /** null for an account removed since the run. */
+  name: string | null
+  label: string
+  color: string
+  fallback: boolean
+  /** `ran` (its newest run's account), `next` (no run yet: what it would start under), `before`
+   *  (its newest run predates accounts: the node's own login) or `removed` (that account is gone).
+   *  Absent from an older server. */
+  run?: 'ran' | 'next' | 'before' | 'removed'
+}
 
 /** A Claude account (`accounts::list_json`): never its token, only whether one is set. */
 export type ClaudeAccount = {
@@ -659,6 +669,9 @@ export type Roadmap = {
   now: { day: number; session: number; open: boolean }
   /** Each Claude account's windows (absent from an older server, which has one: `sessions`). */
   lanes?: RoadmapLane[]
+  /** The lane each project's tickets plan in, for projects not in lane 0 (absent from an older
+   *  server). */
+  project_lanes?: Record<string, number>
   items: RoadmapItem[]
   open_card: number | null
   sync: {

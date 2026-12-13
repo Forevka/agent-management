@@ -209,7 +209,7 @@ fn has_room(
 
 /// The projects a planner can serve now: planner sessions are on, and a node it [`fits`] runs the
 /// project. A busy node is fine: the request waits for it.
-async fn servable(o: &Orchestrator) -> Result<HashSet<String>> {
+pub(crate) async fn servable(o: &Orchestrator) -> Result<HashSet<String>> {
     if !o.cfg.planner.enabled {
         return Ok(HashSet::new());
     }

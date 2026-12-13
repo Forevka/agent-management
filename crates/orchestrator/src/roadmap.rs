@@ -526,6 +526,11 @@ impl Lanes {
     pub fn lane_of(&self, project: &str) -> &Lane {
         &self.lanes[self.of(project)]
     }
+
+    /// Every project not in Personal's lane, with its lane. A project not listed plans in lane 0.
+    pub fn by_project(&self) -> &std::collections::HashMap<String, usize> {
+        &self.by_project
+    }
 }
 
 pub async fn lanes(o: &Orchestrator) -> Result<Lanes> {
@@ -2426,6 +2431,9 @@ pub async fn board_json(o: &Orchestrator, sprint: Option<i32>) -> Result<Value> 
                 "now": {"day": n / pd, "session": n % pd, "open": c.open},
             })
         }).collect::<Vec<_>>(),
+        // Which lane each project's tickets plan in, for a ticket the page drags in from Jira
+        // before its project has anything on the board; a project not listed is lane 0's.
+        "project_lanes": lanes.by_project(),
         "items": items,
         "open_card": open_card,
         "sync": o.kv_get(SYNC_KEY).await?,

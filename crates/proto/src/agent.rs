@@ -74,8 +74,9 @@ pub struct AccountTested {
     pub source: Option<String>,
 }
 
-/// How a run signs in to Claude when it does not use the node's own login.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// How a run signs in to Claude when it does not use the node's own login. Its `Debug` is
+/// written by hand: a spawn or a test logged with `{:?}` must never print the token or key.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum RunAccount {
     /// A `claude setup-token` OAuth token (a Pro, Max, Team or Enterprise seat):
     /// `CLAUDE_CODE_OAUTH_TOKEN`.
@@ -86,6 +87,19 @@ pub enum RunAccount {
     },
     /// An Anthropic API key: `ANTHROPIC_API_KEY`.
     ApiKey { name: String, key: String },
+}
+
+impl std::fmt::Debug for RunAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, name, field) = match self {
+            RunAccount::Token { name, .. } => ("Token", name, "token"),
+            RunAccount::ApiKey { name, .. } => ("ApiKey", name, "key"),
+        };
+        f.debug_struct(kind)
+            .field("name", name)
+            .field(field, &"[secret]")
+            .finish()
+    }
 }
 
 impl RunAccount {

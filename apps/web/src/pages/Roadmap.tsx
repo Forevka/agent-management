@@ -169,13 +169,25 @@ export default function Roadmap() {
   const dropOn = (i: JiraIssue, cell: number | null) => {
     const d = board.data
     if (!d) return
-    // In the windows of the ticket's own lane (its project's account): the shown one when its
-    // project has nothing on the board yet.
-    const own = d.items.find((x) => x.project === i.project)?.lane ?? lane
-    const per = laneView(d, own).per
+    // The cell is one of the shown lane's windows (one account's grid). A ticket plans in its own
+    // project's lane, so a window of another lane is another time for it: refused, not moved.
+    const shownLane = Math.min(lane, Math.max(0, (d.lanes?.length ?? 1) - 1))
+    const own = d.project_lanes?.[i.project] ?? d.items.find((x) => x.project === i.project)?.lane ?? 0
+    if (cell !== null && own !== shownLane) {
+      setError(
+        `${i.key} is planned in ${d.lanes?.[own]?.label ?? 'another account'}'s windows, not ${d.lanes?.[shownLane]?.label ?? 'these'}: show its lane and drop it there.`,
+      )
+      return
+    }
+    const per = laneView(d, shownLane).per
     // On a window: placed there by hand. On the names: wherever the plan puts it, any pin gone.
     const at = cell === null ? null : { day: Math.floor(cell / per), session: cell % per }
-    void act(PATH, 'plan', { tickets: [{ project: i.project, key: i.key }], sprint: d.sprint.id, at })
+    void act(PATH, 'plan', {
+      tickets: [{ project: i.project, key: i.key }],
+      sprint: d.sprint.id,
+      at,
+      ...(cell === null ? {} : { lane: shownLane }),
+    })
   }
   const pressRow = (id: string, e: ReactPointerEvent) => {
     const issue = issues.get(id)
@@ -377,6 +389,8 @@ function Tickets({
   const laneOf = useMemo(() => {
     const m = new Map<string, number>()
     for (const x of board?.items ?? []) m.set(x.project, x.lane ?? 0)
+    // Every project the server names, on the board yet or not (lane 0 is everyone else's).
+    for (const [p, l] of Object.entries(board?.project_lanes ?? {})) m.set(p, l)
     return m
   }, [board])
   const columns = useMemo<DataColumn[]>(

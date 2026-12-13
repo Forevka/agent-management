@@ -115,19 +115,15 @@ pub async fn event(
     match info["status"].as_str() {
         Some("rejected") if !overage => {
             let until = reset_of(info).unwrap_or_else(unknown_reset);
-            // Quiet when the run's project carries on under its fallback: the owner asked not
-            // to hear of switches.
-            let quiet = match run_task(o, run_id).await? {
-                Some(t) => switches(o, &t).await?,
-                None => false,
-            };
+            // The task is carried on by its turn's end, not here; it only says whether the work
+            // of the run that reported it waits (see `hit`).
+            let reporting = run_task(o, run_id).await?;
             hit(
                 o,
                 &node_id,
                 until,
                 info["rateLimitType"].as_str(),
-                None,
-                quiet,
+                Cut::Reported(reporting.as_ref()),
             )
             .await?;
         }
@@ -175,11 +171,17 @@ pub async fn turn_ended(
         .or(limited)
         .or_else(|| usage.and_then(|u| reset_of(&u.0)))
         .unwrap_or_else(unknown_reset);
-    let quiet = match task {
-        Some(t) => switches(o, t).await?,
-        None => false,
-    };
-    hit(o, &node_id, until, None, task, quiet).await
+    hit(o, &node_id, until, None, Cut::Off(task)).await
+}
+
+/// What a limit's report says about the task behind it.
+enum Cut<'a> {
+    /// A `rate_limit_event`: the run's task (current or not) only says whether its work waits;
+    /// carrying it on is left to its turn's end.
+    Reported(Option<&'a TaskRow>),
+    /// A turn the limit ended, of the task's current run (`None` for a replaced run's): that task
+    /// carries on, under another account at once or after the reset.
+    Off(Option<&'a TaskRow>),
 }
 
 /// The task a run belongs to.
@@ -192,24 +194,6 @@ async fn run_task(o: &Orchestrator, run_id: &str) -> Result<Option<TaskRow>> {
         Some(t) => o.task(&t).await?,
         None => None,
     })
-}
-
-/// Whether `task`'s project has another account (one of its own, not the node's login) to carry
-/// on under when its node runs out of usage: then the switch is silent (see `accounts`).
-async fn switches(o: &Orchestrator, task: &TaskRow) -> Result<bool> {
-    if !crate::accounts::applies(task) {
-        return Ok(false);
-    }
-    let pa = crate::accounts::for_project(o, &task.project).await?;
-    let nodes: Vec<NodeRow> = sqlx::query_as("select * from nodes where online")
-        .fetch_all(&o.db)
-        .await?;
-    Ok(pa.fallback.as_ref().is_some_and(|f| {
-        !f.is_personal()
-            && nodes
-                .iter()
-                .any(|n| n.can_run(&task.project) && f.usable_on(n))
-    }))
 }
 
 /// Whether a failed turn's text says the subscription's usage limit ended it. Claude words it as
@@ -277,15 +261,15 @@ fn tell_owner(o: &Arc<Orchestrator>, html: String, notify: Notify) {
     });
 }
 
-/// `node_id` is out of usage until `until`: hold it, tell the owner if this is news, and have the
-/// task whose turn was cut off carry on after the reset.
+/// `node_id` is out of usage until `until`: hold it, have the task whose turn was cut off carry
+/// on (under another of its project's accounts at once when one is usable, else after the
+/// reset), and tell the owner if this is news and work waits.
 async fn hit(
     o: &Arc<Orchestrator>,
     node_id: &str,
     until: DateTime<Utc>,
     kind: Option<&str>,
-    task: Option<&TaskRow>,
-    quiet: bool,
+    cut: Cut<'_>,
 ) -> Result<()> {
     // News only when the node was not already held: one limit cuts off every run on the node,
     // and each says so. Decided by the update itself, so two at once still make one notice.
@@ -298,6 +282,31 @@ async fn hit(
     .bind(until)
     .fetch_optional(&o.db)
     .await?;
+    // Not a planner's estimate, nor the fleet's own sessions: a planner's session cut off
+    // without an estimate is nudged or handed to the brain by the planner's own tick, never
+    // woken into a queue an older release would run (`carry_on` leaves both alone). The
+    // cut-off session is closed first when the task switches: Claude keeps it open, signed in
+    // with the login that ran out.
+    let (task, switched) = match cut {
+        Cut::Off(Some(t)) => (Some(t), crate::accounts::carry_on(o, t, Some(until)).await?),
+        Cut::Off(None) => (None, false),
+        Cut::Reported(t) => {
+            let switches = match t {
+                Some(t) => crate::accounts::can_switch(o, t).await?,
+                None => false,
+            };
+            (t, switches)
+        }
+    };
+    // Heard only when work waits, as the owner asked: the task behind this report when it cannot
+    // carry on under another account, or any project that needs this node's own login and has
+    // no other usable now, whatever the reporting task did.
+    let waits = || async {
+        Ok::<_, anyhow::Error>(
+            task.is_some_and(|t| crate::accounts::waits_after_cut_off(t, switched))
+                || crate::accounts::node_waits(o, node_id).await?,
+        )
+    };
     if let Some(name) = fresh {
         tracing::info!(node = %name, %until, "Claude usage limit reached");
         o.audit(
@@ -318,7 +327,7 @@ async fn hit(
             esc(&name),
             esc(&local_time(o, until).await)
         );
-        if !quiet {
+        if waits().await? {
             tell_owner(o, html, Notify::Sound);
         }
     } else {
@@ -341,7 +350,7 @@ async fn hit(
         .await?;
         if let (Some(name), Some(old)) = (name, old)
             && until > old + chrono::Duration::minutes(10)
-            && !quiet
+            && waits().await?
         {
             let html = format!(
                 "⏸ <b>{}</b>: Claude usage is out for longer, until {}.",
@@ -349,29 +358,6 @@ async fn hit(
                 esc(&local_time(o, until).await)
             );
             tell_owner(o, html, Notify::Silent);
-        }
-    }
-    // Not a planner's estimate: a session cut off without an estimate is nudged or handed to the
-    // brain by the planner's own tick, never woken into a queue an older release would run.
-    if let Some(task) = task.filter(|t| !crate::model::is_builtin_task(&t.id) && !t.is_estimate()) {
-        // With another account of its project usable now, it carries on under that one at once
-        // (see `accounts`); otherwise after the reset.
-        if quiet {
-            resume_at(
-                o,
-                task,
-                Utc::now() + chrono::Duration::seconds(30),
-                crate::accounts::SWITCH_NOTE,
-            )
-            .await?;
-        } else {
-            resume_at(
-                o,
-                task,
-                until + chrono::Duration::seconds(RESUME_AFTER_RESET_SECS),
-                RESUME_NOTE,
-            )
-            .await?;
         }
     }
     Ok(())

@@ -682,12 +682,16 @@ async fn dispatch_locked(
             .copied()
             .filter(free),
         None => {
-            // A node that already has the project beats one that would have to clone it (minutes,
-            // and a second copy of the code), then the agent's own node, then the least busy.
+            // A node where the project's primary account can be used beats one where only its
+            // fallback can (the owner's choice of account comes before where the work runs; for
+            // Personal that is a node with usage left), then a node that already has the project
+            // beats one that would have to clone it (minutes, and a second copy of the code),
+            // then the agent's own node, then the least busy.
             let preferred = agent.preferred_node.as_deref();
             let mut ok: Vec<&(NodeRow, i64)> = candidates.iter().copied().filter(free).collect();
             ok.sort_by_key(|(n, load)| {
                 (
+                    accounts.as_ref().is_some_and(|pa| !pa.primary.usable_on(n)),
                     !n.has_project(&task.project),
                     Some(n.id.as_str()) != preferred,
                     *load,

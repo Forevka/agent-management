@@ -22,9 +22,16 @@ export function AccountTag({
 }) {
   if (!account) return null
   const color = TONES.includes(account.color) ? account.color : 'slate'
-  const title = account.fallback
-    ? `Runs under ${account.label}, its project's fallback Claude account (the primary is out)`
-    : `Runs under the Claude account ${account.label}`
+  const title =
+    account.run === 'next'
+      ? `No run yet: its first one signs in with the Claude account ${account.label}`
+      : account.run === 'before'
+        ? `Its last run came before Claude accounts, on the node's own login (${account.label})`
+        : account.run === 'removed'
+          ? 'Its last run used a Claude account that has been removed since'
+          : account.fallback
+            ? `Runs under ${account.label}, its project's fallback Claude account (the primary is out)`
+            : `Runs under the Claude account ${account.label}`
   return (
     <>
       <style href="fx-account" precedence="default">
@@ -34,6 +41,7 @@ export function AccountTag({
         className="fx-account"
         data-project={color}
         data-fallback={account.fallback || undefined}
+        data-run={account.run}
         title={title}
         aria-label={title}
       >
@@ -70,6 +78,11 @@ const css = /* css */ `
   border-color: var(--fx-project, var(--aui-border-strong, #d4d4d4));
   border-style: dashed;
 }
+/* Not a run's account: none yet, one before accounts, or one removed since. */
+.fx-account:is([data-run='next'], [data-run='before'], [data-run='removed']) .fx-account__label {
+  color: var(--aui-muted, #737373);
+}
+.fx-account[data-run='removed'] .fx-account__label { font-style: italic; }
 .fx-account__key {
   flex: none;
   width: 12px;

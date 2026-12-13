@@ -532,6 +532,12 @@ pub fn start(
         background: Mutex::new(HashSet::new()),
     });
     let stdout = child.stdout.take().context("no stdout")?;
+    let kill = CancellationToken::new();
+    // A run signed in with a project's account is stopped at its `init` line when Claude says it
+    // used another login: a key or helper in this machine's Claude settings beats the account's
+    // token (see `signed_in_with`), and the client's work must not run on it.
+    let login_check = spawn.account.clone();
+    let kill_out = kill.clone();
     let (ev_out, act, red) = (ev.clone(), activity.clone(), redact.clone());
     let (live_node, live_task, live_run) = (node.clone(), task_id.clone(), run_id.clone());
     let sync_after_turn = sync_memory.clone();
@@ -539,10 +545,23 @@ pub fn start(
         let mut lines = BufReader::new(stdout).lines();
         let mut session_sent = false;
         let mut live = LiveBlock::default();
+        let mut login_checked = login_check.is_none();
         while let Ok(Some(mut line)) = lines.next_line().await {
             if !session_sent && let Some(id) = session_id(&line) {
                 session_sent = true;
                 ev_out(AgentEventKind::Session { session_id: id });
+            }
+            if !login_checked
+                && let Some(account) = &login_check
+                && let Some(source) = init_api_key_source(&line)
+            {
+                login_checked = true;
+                if !signed_in_with(account, &source) {
+                    let reason = wrong_login_reason(account, &source);
+                    tracing::warn!("stopping a run: {reason}");
+                    ev_out(AgentEventKind::SpawnFailed { reason });
+                    kill_out.cancel();
+                }
             }
             if is_noise(&line) {
                 // Claude's token-by-token output, which only someone watching the session
@@ -588,7 +607,6 @@ pub fn start(
         }
     });
 
-    let kill = CancellationToken::new();
     let closed_at = Arc::new(Mutex::new(None));
     let handle = AgentHandle {
         agent_id: agent_id.clone(),
@@ -795,6 +813,45 @@ pub(crate) fn sign_in(cmd: &mut Command, account: &fleet_proto::RunAccount) {
             cmd.env("ANTHROPIC_API_KEY", key);
         }
     }
+}
+
+/// The `apiKeySource` of Claude's `init` line, which says which login the session uses; `None`
+/// for any other line, or an `init` line without it.
+pub(crate) fn init_api_key_source(line: &str) -> Option<String> {
+    if !line.contains("\"init\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    (v["type"] == "system" && v["subtype"] == "init")
+        .then(|| v["apiKeySource"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+/// Whether a session whose `init` line gave `source` signed in with `account`. Verified against
+/// the real CLI (2.1.268): an API key in `ANTHROPIC_API_KEY` shows `ANTHROPIC_API_KEY`; a
+/// `claude setup-token` token in `CLAUDE_CODE_OAUTH_TOKEN` shows `none`, exactly as the machine's
+/// own `/login` does, so a token can be told only from every other source, never from that one;
+/// an `apiKeyHelper` in the settings shows `apiKeyHelper`, and a key in a settings file's `env`
+/// shows `ANTHROPIC_API_KEY`, and both beat the token.
+pub fn signed_in_with(account: &fleet_proto::RunAccount, source: &str) -> bool {
+    match account {
+        fleet_proto::RunAccount::Token { .. } => source == "none",
+        fleet_proto::RunAccount::ApiKey { .. } => source == "ANTHROPIC_API_KEY",
+    }
+}
+
+/// Why a run was stopped at its `init` line (no secret in it: only the account's name).
+fn wrong_login_reason(account: &fleet_proto::RunAccount, source: &str) -> String {
+    let what = match account {
+        fleet_proto::RunAccount::Token { .. } => "token",
+        fleet_proto::RunAccount::ApiKey { .. } => "API key",
+    };
+    format!(
+        "Claude signed in with {source} instead of the Claude account {}'s {what}: a login in \
+         this node's Claude settings (an apiKeyHelper, or a key in their env) takes precedence. \
+         Remove it there; the run was stopped before it could work under the wrong login",
+        account.name()
+    )
 }
 
 pub(crate) fn resolve_program(program: &str) -> Result<PathBuf> {
@@ -1143,6 +1200,42 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["mcpServers"]["fleet"]["env"]["FLEET_IPC_TOKEN"], "tok");
         assert_eq!(v["mcpServers"]["other"]["url"], "http://h/mcp");
+    }
+
+    #[test]
+    fn a_run_under_an_account_must_have_signed_in_with_it() {
+        use fleet_proto::RunAccount;
+        let token = RunAccount::Token {
+            name: "Work".into(),
+            token: "sk-ant-oat01-x".into(),
+        };
+        let key = RunAccount::ApiKey {
+            name: "Credits".into(),
+            key: "sk-ant-api03-x".into(),
+        };
+        // As 2.1.268 prints it.
+        let init = |source: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"init","cwd":"C:\\x","session_id":"s","apiKeySource":"{source}"}}"#
+            )
+        };
+        assert_eq!(init_api_key_source(&init("none")).as_deref(), Some("none"));
+        assert_eq!(init_api_key_source(r#"{"type":"assistant"}"#), None);
+        assert_eq!(
+            init_api_key_source(r#"{"type":"system","subtype":"init"}"#),
+            None,
+            "a CLI that does not say is not refused"
+        );
+        assert!(signed_in_with(&token, "none"));
+        assert!(!signed_in_with(&token, "apiKeyHelper"));
+        assert!(!signed_in_with(&token, "ANTHROPIC_API_KEY"));
+        assert!(signed_in_with(&key, "ANTHROPIC_API_KEY"));
+        assert!(!signed_in_with(&key, "none"));
+        assert!(!signed_in_with(&key, "apiKeyHelper"));
+        let why = wrong_login_reason(&token, "apiKeyHelper");
+        assert!(why.contains("Work") && !why.contains("sk-ant"), "{why}");
+        // Nor does a spawn logged with `{:?}` show the token.
+        assert!(!format!("{token:?}").contains("sk-ant"));
     }
 
     #[test]

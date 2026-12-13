@@ -33,28 +33,47 @@ below is one release. How to add to this file is in `CLAUDE.md`
     Its workers, feature owner and planner sign in with the primary, and with nothing else: every
     other login the node or its environment has is removed for the run.
   - When the primary is out of usage, or an API key is out of credit, the work carries on under
-    the fallback at once. It goes back to the primary once its limit resets (the account is chosen
-    again at each run's start). **None of this notifies you.** You hear only when every account a
-    project has is out, and its work then waits, saying for what. A cut-off session is closed and
-    picked up again under the fallback; one still planning instead waits for the primary's reset,
-    since closing it would end its plan.
+    the fallback at once; so does a project whose primary is Personal when the node's own login
+    runs out. It goes back to the primary once its limit resets (the account is chosen again at
+    each run's start, and a node where the primary can be used is preferred). **None of this
+    notifies you.** You hear once per limit, and only when some project's work waits for that
+    account (or that node's login) with no other usable, saying for what. A cut-off session is
+    closed and picked up again under the fallback; one still planning instead waits for the
+    primary's reset, since closing it would end its plan.
   - An account that refuses its login (a bad or expired token) is marked refused, and you hear
-    once.
+    once. The work it cut off carries on by itself once you replace the token (or a Test passes).
+  - Changing a project's accounts closes its sessions that run under an account it no longer
+    allows (after their turn); each carries on under one it allows.
+  - A run whose machine has a login in its Claude settings that beats the account's token (an
+    `apiKeyHelper`, or a key in the settings' `env`) is stopped as it starts, and says so. Test reads
+    the same settings as a run and fails the same way.
+  - In a project with no Personal among its accounts, `fleet agent watch --when` is refused: the
+    small model that judges the words runs under the node's own login.
   - Board cards, the task panel and page, and roadmap rows show which account a task runs under,
-    in the account's colour, with "· fallback" while it runs on the fallback.
+    in the account's colour, with "· fallback" while it runs on the fallback. A task that never
+    ran shows the account it would start under, one whose last run came before accounts shows
+    Personal, and one whose account was removed says so.
   - The orchestrator, triage, the secretary and the retrospective always use each node's own
     login. A project under an account of its own is never estimated by the orchestrator (its
-    tickets would be read under your personal login): its planner does it, or you do.
+    tickets would be read under your personal login): its planner does it, or you do. Such a
+    ticket shows "Waits for your estimate", and is asked of a planner once one serves the project
+    (or of the orchestrator once the project is back on Personal).
   - Accounts are yours alone: the orchestrator cannot add, change or read one.
 - **The roadmap plans each account's projects in that account's own usage windows.** An account
-  can have its own window times; the planner shows one account's windows at a time.
+  can have its own window times (Personal's are the fleet's own settings, so Integrations shows
+  none for it); the planner shows one account's windows at a time, and a ticket dropped on
+  another account's windows is refused with a note to show its own.
 - **Migration 0050** adds `claude_accounts` (seeded with Personal), `projects.claude_account` and
   `claude_fallback`, and `runs.claude_account`.
   - After a rollback, the older release runs every project on the nodes' own login.
   - A node on this release refuses a run of a project that may run only under a client's account
-    (no Personal fallback) and arrives without it, whatever the orchestrator sending it knows.
+    (no Personal fallback) and arrives without it, whatever the orchestrator sending it knows. It
+    keeps that list in `account-guard.json` in its data directory, a file only the node writes, so
+    a `fleet-tray.exe` of any age rewriting `node.json` can no longer erase it.
 - **Not yet checked against a real Team seat:** that a `rate_limit_event` under a token reports that
-  seat's limits, and how an API key with no credit words its error.
+  seat's limits, and how an API key with no credit words its error. A token is told from another
+  login only by elimination: Claude reports a `setup-token` token the same way (`none`) as the
+  machine's own `/login`.
 - **Nodes update themselves to this release.** A project's own account needs it: an older node is
   given only runs on its own login.
 - **Your own Claude Code sessions can join the fleet.** Tell a session you opened yourself to run

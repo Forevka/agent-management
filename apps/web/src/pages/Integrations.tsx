@@ -358,8 +358,10 @@ function ManageAccount({ a, reload }: { a: api.ClaudeAccount; reload: () => void
           void run('save', () =>
             update({
               label: f.get('label'),
-              sessions: f.get('sessions'),
-              window_minutes: Number(f.get('window_minutes') || 0),
+              // Personal's windows are the fleet's own roadmap settings, not the account's.
+              ...(a.kind !== 'personal'
+                ? { sessions: f.get('sessions'), window_minutes: Number(f.get('window_minutes') || 0) }
+                : {}),
               ...(a.kind !== 'personal' && String(f.get('secret') ?? '').trim()
                 ? { secret: f.get('secret') }
                 : {}),
@@ -372,26 +374,32 @@ function ManageAccount({ a, reload }: { a: api.ClaudeAccount; reload: () => void
             <div style={{ width: '10rem' }}>
               <TextField name="label" label="Label" defaultValue={a.label} size="sm" />
             </div>
-            <div style={{ width: '12rem' }}>
-              <TextField
-                name="sessions"
-                label="Roadmap windows"
-                placeholder="07:00,12:00,17:00"
-                defaultValue={a.sessions ?? ''}
-                size="sm"
-                optional
-              />
-            </div>
-            <div style={{ width: '8rem' }}>
-              <TextField
-                name="window_minutes"
-                label="Minutes each"
-                placeholder="300"
-                defaultValue={a.window_minutes ? String(a.window_minutes) : ''}
-                size="sm"
-                optional
-              />
-            </div>
+            {/* Personal plans in the fleet's own windows (FLEET_ROADMAP_SESSIONS): fields here
+                would be ignored, so there are none. */}
+            {a.kind !== 'personal' && (
+              <>
+                <div style={{ width: '12rem' }}>
+                  <TextField
+                    name="sessions"
+                    label="Roadmap windows"
+                    placeholder="07:00,12:00,17:00"
+                    defaultValue={a.sessions ?? ''}
+                    size="sm"
+                    optional
+                  />
+                </div>
+                <div style={{ width: '8rem' }}>
+                  <TextField
+                    name="window_minutes"
+                    label="Minutes each"
+                    placeholder="300"
+                    defaultValue={a.window_minutes ? String(a.window_minutes) : ''}
+                    size="sm"
+                    optional
+                  />
+                </div>
+              </>
+            )}
           </Row>
           {a.kind !== 'personal' && (
             <TextField

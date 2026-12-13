@@ -69,7 +69,18 @@ impl Node {
             .context("Claude did not answer within two minutes")??;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let (ok, detail, source) = read_test(&stdout, &stderr);
+        let (mut ok, mut detail, source) = read_test(&stdout, &stderr);
+        // A turn that worked under another login (a key or helper in this machine's Claude
+        // settings beats the account's token) is no pass: a worker run here would be stopped.
+        if let Some(src) = source.as_deref()
+            && !crate::runner::signed_in_with(&t.account, src)
+        {
+            ok = false;
+            detail = format!(
+                "Claude signed in with {src}, not this account: a login in this node's Claude \
+                 settings (an apiKeyHelper, or a key in their env) takes precedence. {detail}"
+            );
+        }
         Ok(AccountTested {
             id: t.id.clone(),
             ok,
@@ -80,8 +91,10 @@ impl Node {
 }
 
 /// The test's command line after the node's program: its arguments without a model of their
-/// own, then one turn with no tools, settings or MCP servers, in stream-json so the `init` line
-/// says which login Claude used.
+/// own, then one turn with no tools or MCP servers, in stream-json so the `init` line says which
+/// login Claude used. The settings are read from the same sources as a worker's run (no
+/// `--setting-sources`): an `apiKeyHelper` or a key in the user's settings beats the account's
+/// token there, and a test that skipped them would pass an account the runs cannot use.
 pub fn test_args(base: &[String], model: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut skip = false;
@@ -105,7 +118,6 @@ pub fn test_args(base: &[String], model: &str) -> Vec<String> {
             "--model",
             model,
             "--tools=",
-            "--setting-sources=",
             "--strict-mcp-config",
             "--no-session-persistence",
             "--output-format",
@@ -183,5 +195,7 @@ mod tests {
         let args = test_args(&["--model".into(), "opus".into()], "claude-haiku-5-5");
         assert!(!args.contains(&"opus".to_owned()));
         assert!(args.contains(&"--tools=".to_owned()));
+        // The settings a worker's run reads, so a login there that beats the token shows.
+        assert!(!args.iter().any(|a| a.starts_with("--setting-sources")));
     }
 }

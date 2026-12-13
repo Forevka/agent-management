@@ -35,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use fleet_net::{Client, Inbound};
 use fleet_proto::{
     AgentEvent, AgentEventKind, Body, Kit, KitCapture, KitContent, KitItemStatus, KitSkipped,
@@ -90,6 +90,9 @@ pub struct Node {
     /// Held while `status.json` is written, so writes land in the order of the events.
     status: Mutex<LinkStatus>,
     config: Mutex<NodeConfig>,
+    /// The projects that run only under named Claude accounts (see `guard_refusal`), kept in a
+    /// file of the node's own (`config::AccountGuard`), never in `node.json`.
+    account_guard: Mutex<Vec<fleet_proto::ProjectAccount>>,
     agents: Mutex<HashMap<String, AgentHandle>>,
     pending: Mutex<HashMap<String, PendingCall>>,
     next_call: AtomicU64,
@@ -165,6 +168,9 @@ impl Node {
         node_name: String,
     ) -> Result<Arc<Self>> {
         let config = NodeConfig::load(&data_dir)?;
+        let account_guard = config::AccountGuard::load_or_move(&data_dir, &config)
+            .context("the Claude accounts guard (delete the file to have the orchestrator send it again)")?
+            .projects;
         // A run's MCP config (it holds the kit's secrets) is deleted when the run exits; one a
         // crashed node process left behind belongs to no run now, so it goes at start.
         let _ = std::fs::remove_dir_all(data_dir.join("mcp"));
@@ -178,6 +184,7 @@ impl Node {
             started: config::process::start_time(std::process::id()),
             status: Mutex::new(LinkStatus::default()),
             config: Mutex::new(config),
+            account_guard: Mutex::new(account_guard),
             agents: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_call: AtomicU64::new(1),
@@ -727,12 +734,15 @@ impl Node {
             }
             Body::WatchCheck(check) => self.watch_check(*check),
             Body::ProjectAccounts(guard) => {
-                let mut cfg = self.config.lock().unwrap();
-                if let Err(e) = apply_guard(&mut cfg, &self.data_dir, guard.clone()) {
-                    // Still enforced for this process; node.json is left as it is.
+                let mut held = self.account_guard.lock().unwrap();
+                let file = config::AccountGuard {
+                    projects: guard.clone(),
+                };
+                if let Err(e) = file.save(&self.data_dir) {
+                    // Still enforced for this process; the file keeps the last guard it saved.
                     tracing::warn!("could not save the accounts guard: {e:#}");
-                    cfg.account_guard = guard;
                 }
+                *held = guard;
             }
             Body::AccountTest(t) => self.account_test(*t),
             Body::SessionsWanted => self.sessions_wanted_now(),
@@ -745,7 +755,7 @@ impl Node {
     fn spawn_agent(self: &Arc<Self>, spawn: SpawnAgent) {
         // A client's project never runs on this node's own login (the orchestrator's
         // `accounts`), whatever the orchestrator that sent it knows.
-        let refusal = guard_refusal(&self.config.lock().unwrap().account_guard, &spawn);
+        let refusal = guard_refusal(&self.account_guard.lock().unwrap(), &spawn);
         if let Some(reason) = refusal {
             tracing::warn!("refusing a run: {reason}");
             self.event(
@@ -1302,27 +1312,6 @@ impl Node {
     }
 }
 
-/// Saves settings pushed by the orchestrator into `node.json` and returns whether the mapped
-/// projects in memory changed.
-///
-/// It starts from the file, not from memory: memory only catches up with `fleet project map`
-/// or the tray app every few seconds, and saving it would undo a mapping made in between. The
-/// file is changed under `node.json.lock`, which those writers hold too, and the fresh projects
-/// are adopted into memory under the caller's config lock.
-/// Saves the accounts guard into `node.json` the same way, and adopts the fresh file.
-fn apply_guard(
-    cfg: &mut NodeConfig,
-    data_dir: &Path,
-    guard: Vec<fleet_proto::ProjectAccount>,
-) -> Result<()> {
-    let (fresh, ()) = NodeConfig::update(data_dir, |c| {
-        c.account_guard = guard.clone();
-        Ok(())
-    })?;
-    *cfg = fresh;
-    Ok(())
-}
-
 /// Why the guard refuses `spawn`: its project runs only under named accounts, and the spawn
 /// brings none of them.
 pub fn guard_refusal(guard: &[fleet_proto::ProjectAccount], spawn: &SpawnAgent) -> Option<String> {
@@ -1344,6 +1333,13 @@ pub fn guard_refusal(guard: &[fleet_proto::ProjectAccount], spawn: &SpawnAgent) 
     }
 }
 
+/// Saves settings pushed by the orchestrator into `node.json` and returns whether the mapped
+/// projects in memory changed.
+///
+/// It starts from the file, not from memory: memory only catches up with `fleet project map`
+/// or the tray app every few seconds, and saving it would undo a mapping made in between. The
+/// file is changed under `node.json.lock`, which those writers hold too, and the fresh projects
+/// are adopted into memory under the caller's config lock.
 fn apply_settings(cfg: &mut NodeConfig, data_dir: &Path, settings: &NodeSettings) -> Result<bool> {
     let (fresh, ()) = NodeConfig::update(data_dir, |c| {
         c.settings = Some(settings.clone());

@@ -8969,9 +8969,12 @@ async fn accounts_flow(
     )
     .await;
     assert!(r["done"].as_str().unwrap().contains("Work"), "{r}");
+    // Kept in a file of the node's own, never in node.json (which an older tray rewrites).
     let guard = || {
-        fleet_node::config::NodeConfig::load(data_dir)
-            .map(|c| c.account_guard)
+        fleet_node::config::AccountGuard::load(data_dir)
+            .ok()
+            .flatten()
+            .map(|g| g.projects)
             .unwrap_or_default()
     };
     wait_for("the node is told demo needs Work", || async {
@@ -8981,6 +8984,10 @@ async fn accounts_flow(
             .then_some(())
     })
     .await;
+    // node.json, which the tray app also writes, does not carry it.
+    let node_json =
+        std::fs::read_to_string(fleet_node::config::NodeConfig::path(data_dir)).unwrap_or_default();
+    assert!(!node_json.contains("account_guard"), "{node_json}");
     // With Personal as its fallback, nothing is guarded any more.
     api_post(
         o,
@@ -9263,6 +9270,461 @@ async fn accounts_flow(
         o.task(&waits.id).await.unwrap().filter(|t| !t.running)
     })
     .await;
+
+    Box::pin(accounts_switch_flow(o, db, chat, data_dir)).await;
+}
+
+/// The rest of the accounts flow: the node's own login running out on a project whose fallback
+/// is another account, the owner's notice when another project waits, what a client project may
+/// not do (`--when`), a replaced run's late event, the owner changing a project's accounts under
+/// a live session, a refused login fixed by the owner, and a login the machine's settings beat.
+async fn accounts_switch_flow(
+    o: &Arc<Orchestrator>,
+    db: &sqlx::PgPool,
+    chat: &FakeChat,
+    data_dir: &std::path::Path,
+) {
+    use crate::accounts;
+    let create = |title: &'static str, brief: &'static str| {
+        let o = o.clone();
+        async move {
+            tasks::create_task(
+                &o,
+                CreateTask {
+                    project: "demo".into(),
+                    title: title.into(),
+                    brief: brief.into(),
+                    ticket: None,
+                    agent: Some("Alice".into()),
+                    new_agent: None,
+                    model: None,
+                    effort: None,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let inits = |id: String| async move {
+        events(db, &id)
+            .await
+            .into_iter()
+            .filter(|e| e["type"] == "system" && e["subtype"] == "init")
+            .collect::<Vec<_>>()
+    };
+    let orch_wakeup = |id: String| async move {
+        sqlx::query_as::<_, crate::model::WakeupRow>(
+            "select * from wakeups where task_id = $1 and created_by = $2 and state = 'armed'",
+        )
+        .bind(&id)
+        .bind(crate::wakeups::BY_ORCHESTRATOR)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    };
+    let fire_now = |w: crate::model::WakeupRow| async move {
+        sqlx::query("update wakeups set fires_at = now() - interval '1 minute' where id = $1")
+            .bind(w.id)
+            .execute(db)
+            .await
+            .unwrap();
+        crate::wakeups::run_due(o).await.unwrap();
+    };
+    let stop = |id: String| async move {
+        let t = o.task(&id).await.unwrap().unwrap();
+        tasks::stop(o, &t, false).await.unwrap();
+        wait_for("the session ends", || async {
+            o.task(&id).await.unwrap().filter(|t| !t.running)
+        })
+        .await;
+    };
+    let told_since = |n: usize, needle: &'static str| {
+        chat.ops.lock().unwrap()[n..]
+            .iter()
+            .any(|op| matches!(op, Op::Send { html, .. } if html.contains(needle)))
+    };
+    let set_accounts = |primary: Option<i64>, fallback: Option<i64>| async move {
+        let r = api_post(
+            o,
+            "/api/projects/demo",
+            json!({"op": "accounts", "body": {"primary": primary, "fallback": fallback}}),
+        )
+        .await;
+        assert!(r["done"].is_string(), "{r}");
+    };
+    let r = api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "create", "body": {"name": "Seat", "kind": "token",
+               "secret": "sk-ant-oat01-seat", "label": "Seat", "color": "violet"}}),
+    )
+    .await;
+    let seat = r["id"].as_i64().unwrap_or_else(|| panic!("{r}"));
+    let personal = accounts::personal(o).await.unwrap().id;
+    sqlx::query("update nodes set claude_limited_until = null")
+        .execute(db)
+        .await
+        .unwrap();
+
+    // 1. Personal first, the Seat as the fallback. The node's own login runs out mid-session: the
+    //    cut-off session (which the real CLI keeps open, signed in with the login that ran out)
+    //    is closed on purpose, its exit with an error is a rest and not a failure, and the task
+    //    carries on under the Seat, silently.
+    set_accounts(None, Some(seat)).await;
+    let a = create("Node runs out", "live-session: node limit").await;
+    wait_for("it starts on Personal", || async {
+        inits(a.id.clone()).await.first().cloned()
+    })
+    .await;
+    assert_eq!(inits(a.id.clone()).await[0]["auth_env"], json!([]));
+    sqlx::query("update tasks set status = 'running', plan_approved = true where id = $1")
+        .bind(&a.id)
+        .execute(db)
+        .await
+        .unwrap();
+    let sent_before = chat.ops.lock().unwrap().len();
+    api_post(
+        o,
+        &format!("/api/tasks/{}", a.id),
+        json!({"op": "send", "body": {"text": "node-limit-probe"}}),
+    )
+    .await;
+    let w = wait_for("the cut-off task is to carry on at once", || async {
+        orch_wakeup(a.id.clone())
+            .await
+            .filter(|w| w.note == accounts::SWITCH_NOTE)
+    })
+    .await;
+    let held: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select claude_limited_until from nodes where name = 'e2e-node-3'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(
+        held.is_some_and(|t| t > chrono::Utc::now()),
+        "node 3 is held"
+    );
+    let rested = wait_for("the cut-off session is closed", || async {
+        o.task(&a.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+    let exit: String = sqlx::query_scalar(
+        "select data from task_events where task_id = $1 and kind = 'exit' order by id desc limit 1",
+    )
+    .bind(&a.id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        exit, "Some(1)",
+        "the fake exits with an error, as a cut-off CLI may"
+    );
+    assert_eq!(
+        rested.status, "running",
+        "closed on purpose: a rest, not a failure"
+    );
+    assert!(
+        orch_wakeup(a.id.clone()).await.is_some(),
+        "the switch's wakeup is still armed"
+    );
+    fire_now(w).await;
+    wait_for("it carries on under the Seat", || async {
+        (inits(a.id.clone()).await.len() == 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        inits(a.id.clone()).await[1]["auth_env"],
+        json!(["CLAUDE_CODE_OAUTH_TOKEN"])
+    );
+    assert!(
+        !told_since(sent_before, "usage limit"),
+        "nothing waits: the switch is silent"
+    );
+    stop(a.id.clone()).await;
+    sqlx::query("update nodes set claude_limited_until = null")
+        .execute(db)
+        .await
+        .unwrap();
+
+    // 2. The Seat runs out on demo, which switches to Personal; but another project with the
+    //    Seat alone has nothing to run on, so the owner hears once.
+    let other_dir = data_dir.join("acct-two-repo");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    sqlx::query("insert into projects (slug, name) values ('accttwo', 'Account two')")
+        .execute(db)
+        .await
+        .unwrap();
+    fleet_node::config::NodeConfig::update(data_dir, |c| c.map_project("accttwo", &other_dir))
+        .unwrap();
+    wait_for("node 3 reports the second project", || async {
+        let projects: sqlx::types::Json<Vec<fleet_proto::ProjectMapping>> =
+            sqlx::query_scalar("select projects from nodes where name = 'e2e-node-3'")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        projects
+            .0
+            .iter()
+            .any(|p| p.project == "accttwo")
+            .then_some(())
+    })
+    .await;
+    accounts::set_project(o, crate::admin::Actor::Owner, "accttwo", Some(seat), None)
+        .await
+        .unwrap();
+    set_accounts(Some(seat), Some(personal)).await;
+    let b = create("Seat runs out", "live-session: seat limit").await;
+    wait_for("it starts on the Seat", || async {
+        inits(b.id.clone()).await.first().cloned()
+    })
+    .await;
+    let first_run = o.task(&b.id).await.unwrap().unwrap().run_id.unwrap();
+    sqlx::query("update tasks set status = 'running', plan_approved = true where id = $1")
+        .bind(&b.id)
+        .execute(db)
+        .await
+        .unwrap();
+    api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "update", "body": {"id": seat, "secret": "sk-ant-oat01-exhausted"}}),
+    )
+    .await;
+    let t = o.task(&b.id).await.unwrap().unwrap();
+    tasks::stop(o, &t, true).await.unwrap();
+    wait_for("its first session rests", || async {
+        o.task(&b.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+    let sent_before = chat.ops.lock().unwrap().len();
+    api_post(
+        o,
+        &format!("/api/tasks/{}", b.id),
+        json!({"op": "send", "body": {"text": "carry on"}}),
+    )
+    .await;
+    wait_for("demo's task switches to Personal", || async {
+        orch_wakeup(b.id.clone())
+            .await
+            .filter(|w| w.note == accounts::SWITCH_NOTE)
+    })
+    .await;
+    wait_for("the owner hears, since accttwo waits", || async {
+        told_since(sent_before, "<b>Seat</b> reached its Claude usage limit").then_some(())
+    })
+    .await;
+    let notices = chat.ops.lock().unwrap()[sent_before..]
+        .iter()
+        .filter(|op| matches!(op, Op::Send { html, .. } if html.contains("<b>Seat</b> reached")))
+        .count();
+    assert_eq!(notices, 1, "once per limit");
+    // Put back: the Seat usable again, the task resting.
+    sqlx::query("update wakeups set state = 'cancelled' where task_id = $1 and state = 'armed'")
+        .bind(&b.id)
+        .execute(db)
+        .await
+        .unwrap();
+    api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "update", "body": {"id": seat, "secret": "sk-ant-oat01-seat"}}),
+    )
+    .await;
+    sqlx::query(
+        "update claude_accounts set limited_until = now() - interval '1 minute' where id = $1",
+    )
+    .bind(seat)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::usage::release_lapsed(o).await.unwrap();
+    wait_for("the second task is not running", || async {
+        o.task(&b.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+
+    // 3. A project that may run only under its own accounts never has a check's output judged
+    //    under the node's own login: `--when` is refused there, the deterministic ones are not.
+    set_accounts(Some(seat), None).await;
+    let task_b = o.task(&b.id).await.unwrap().unwrap();
+    let agent = task_b.agent_id.clone().unwrap();
+    let e = crate::wakeups::watch(
+        o,
+        &task_b,
+        &agent,
+        &json!({"note": "wait for CI", "run": "echo green", "when": "the build is green"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("--when is not available"), "{e}");
+    crate::wakeups::watch(
+        o,
+        &task_b,
+        &agent,
+        &json!({"note": "wait for CI", "run": "echo green", "until_match": "green"}),
+    )
+    .await
+    .unwrap();
+    sqlx::query("update wakeups set state = 'cancelled' where task_id = $1 and state = 'armed'")
+        .bind(&b.id)
+        .execute(db)
+        .await
+        .unwrap();
+
+    // 4. A replaced run's late word that the Seat is out marks the Seat out (the account's limit
+    //    is the account's), but neither closes nor wakes the task: only its current run may.
+    let node3: String = sqlx::query_scalar("select id from nodes where name = 'e2e-node-3'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let resets = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp();
+    o.handle_node_event(fleet_net::Inbound::Message {
+        peer: node3.parse().unwrap(),
+        body: fleet_proto::Body::AgentEvent(fleet_proto::AgentEvent {
+            agent_id: agent.clone(),
+            task_id: b.id.clone(),
+            kind: fleet_proto::AgentEventKind::Output {
+                json: json!({"type": "rate_limit_event", "rate_limit_info": {
+                    "status": "rejected", "resetsAt": resets}})
+                .to_string(),
+            },
+            run_id: first_run.clone(),
+        }),
+    })
+    .await
+    .unwrap();
+    assert!(
+        accounts::get(o, seat).await.unwrap().unwrap().limited(),
+        "the Seat is out"
+    );
+    assert!(
+        orch_wakeup(b.id.clone()).await.is_none(),
+        "a replaced run's event wakes nothing"
+    );
+    sqlx::query(
+        "update claude_accounts set limited_until = now() - interval '1 minute' where id = $1",
+    )
+    .bind(seat)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::usage::release_lapsed(o).await.unwrap();
+
+    // 5. The owner moves demo off the Seat while a session runs under it: the session is closed
+    //    gracefully and the task carries on under Personal.
+    let c = create("Account changes under it", "live-session: account change").await;
+    wait_for("it starts on the Seat", || async {
+        inits(c.id.clone()).await.first().cloned()
+    })
+    .await;
+    assert_eq!(
+        inits(c.id.clone()).await[0]["auth_env"],
+        json!(["CLAUDE_CODE_OAUTH_TOKEN"])
+    );
+    set_accounts(None, None).await;
+    let w = wait_for("it is to carry on under Personal", || async {
+        orch_wakeup(c.id.clone())
+            .await
+            .filter(|w| w.note == accounts::CHANGED_NOTE)
+    })
+    .await;
+    let rested = wait_for("its Seat session is closed", || async {
+        o.task(&c.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+    assert_ne!(rested.status, "failed");
+    assert_ne!(rested.status, "stopped");
+    fire_now(w).await;
+    wait_for("it carries on under Personal", || async {
+        (inits(c.id.clone()).await.len() == 2).then_some(())
+    })
+    .await;
+    assert_eq!(inits(c.id.clone()).await[1]["auth_env"], json!([]));
+    stop(c.id.clone()).await;
+
+    // 6. A refused login with no fallback: the owner hears once, the task waits for the fix
+    //    (remembered by a wakeup far ahead), and replacing the token carries it on.
+    api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "update", "body": {"id": seat, "secret": "sk-ant-oat01-refused"}}),
+    )
+    .await;
+    set_accounts(Some(seat), None).await;
+    let sent_before = chat.ops.lock().unwrap().len();
+    let d = create("Refused", "live-session: refused login").await;
+    let w = wait_for("it waits for the owner's fix", || async {
+        orch_wakeup(d.id.clone())
+            .await
+            .filter(|w| w.note == accounts::FIXED_NOTE)
+    })
+    .await;
+    assert!(w.fires_at.unwrap() > chrono::Utc::now() + chrono::Duration::days(1));
+    let failing = accounts::get(o, seat).await.unwrap().unwrap();
+    assert_eq!(failing.state, "failing");
+    wait_for("the owner hears it was refused", || async {
+        told_since(sent_before, "<b>Seat</b> was refused").then_some(())
+    })
+    .await;
+    let rested = wait_for("the refused session is closed", || async {
+        o.task(&d.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+    assert_ne!(rested.status, "failed", "closed on purpose");
+    api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "update", "body": {"id": seat, "secret": "sk-ant-oat01-seat"}}),
+    )
+    .await;
+    assert_eq!(accounts::get(o, seat).await.unwrap().unwrap().state, "ok");
+    wait_for("it carries on once the token is replaced", || async {
+        (inits(d.id.clone()).await.len() == 2).then_some(())
+    })
+    .await;
+    stop(d.id.clone()).await;
+
+    // 7. A machine whose Claude settings carry a login that beats the account's token: Claude's
+    //    `init` says so, and the node stops the run before it works under the wrong login.
+    api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "update", "body": {"id": seat, "secret": "sk-ant-oat01-helper"}}),
+    )
+    .await;
+    let h = create("Wrong login", "live-session: helper").await;
+    let why = wait_for("the node stops it", || async {
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = $1 and kind = 'spawn_failed'",
+        )
+        .bind(&h.id)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert!(
+        why.contains("apiKeyHelper") && why.contains("Seat"),
+        "{why}"
+    );
+    assert!(!why.contains("sk-ant"), "{why}");
+    wait_for("the stopped run ends", || async {
+        o.task(&h.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+
+    // Put back: demo and accttwo on Personal, the Seat removed.
+    set_accounts(None, None).await;
+    accounts::set_project(o, crate::admin::Actor::Owner, "accttwo", None, None)
+        .await
+        .unwrap();
+    api_post(
+        o,
+        "/api/accounts",
+        json!({"op": "delete", "body": {"id": seat}}),
+    )
+    .await;
+    assert!(accounts::get(o, seat).await.unwrap().is_none());
 }
 
 /// A stand-in for one of the owner's own Claude Code sessions: a process of the test's (never of
@@ -16774,10 +17236,11 @@ async fn usage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         120,
         "woken two minutes after the reset"
     );
+    // The node's notices, not those of the projects' own accounts (the accounts flow's).
     let told = |what: &'static str| {
         chat.sent()
             .iter()
-            .filter(|(_, _, html, _)| html.contains(what))
+            .filter(|(_, _, html, _)| html.contains(what) && !html.contains("Claude account"))
             .count()
     };
     assert_eq!(told("reached its Claude usage limit"), 1);

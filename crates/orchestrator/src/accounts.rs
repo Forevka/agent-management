@@ -281,11 +281,16 @@ pub async fn client_owned(o: &Orchestrator, project: &str) -> Result<bool> {
     Ok(primary.flatten().is_some())
 }
 
-/// What a task's chip says: the account its newest run signed in with (or the one it would use
-/// now, before it ever ran), and whether that is the project's fallback. Keyed by task id.
+/// What a task's chip says: the account its newest run signed in with, and whether that is the
+/// project's fallback, keyed by task id. `run` tells the cases apart that the account alone
+/// cannot: `ran` (the newest run's account), `next` (no run yet: the account it would start
+/// under now), `before` (its newest run came before accounts, so it ran on the node's own login,
+/// Personal) and `removed` (that run's account has been removed since).
 pub async fn task_chips(o: &Orchestrator, ids: &[String]) -> Result<HashMap<String, Value>> {
-    let rows: Vec<(String, Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+    type Row = (String, bool, Option<i64>, Option<i64>, Option<i64>);
+    let rows: Vec<Row> = sqlx::query_as(
         "select t.id,
+                exists(select 1 from runs r where r.task_id = t.id),
                 (select r.claude_account from runs r where r.task_id = t.id
                   order by r.started_at desc limit 1),
                 p.claude_account, p.claude_fallback
@@ -297,33 +302,48 @@ pub async fn task_chips(o: &Orchestrator, ids: &[String]) -> Result<HashMap<Stri
     .await?;
     // Nothing to say for a fleet where no project has an account: the chip would say "Personal"
     // on every card.
-    if rows.iter().all(|(_, _, p, f)| p.is_none() && f.is_none()) {
+    if rows
+        .iter()
+        .all(|(_, _, _, p, f)| p.is_none() && f.is_none())
+    {
         return Ok(HashMap::new());
     }
     let accounts = all(o).await?;
     let by_id: HashMap<i64, &AccountRow> = accounts.iter().map(|a| (a.id, a)).collect();
     let personal = accounts.iter().find(|a| a.is_personal());
+    let chip = |a: &AccountRow, fallback: bool, run: &str| {
+        json!({
+            "name": a.name,
+            "label": a.label_text(),
+            "color": a.color_name(),
+            "fallback": fallback,
+            "run": run,
+        })
+    };
     let mut out = HashMap::new();
-    for (task, ran, primary, fallback) in rows {
+    for (task, has_run, ran, primary, fallback) in rows {
         if primary.is_none() && fallback.is_none() {
             continue;
         }
         let primary_row = primary.and_then(|id| by_id.get(&id).copied()).or(personal);
-        // A run before accounts (or on the node's login) is Personal's.
-        let used = ran
-            .and_then(|id| by_id.get(&id).copied())
-            .or(if ran.is_none() { primary_row } else { personal });
-        let Some(used) = used else { continue };
-        let is_fallback = primary_row.is_some_and(|p| p.id != used.id);
-        out.insert(
-            task,
-            json!({
-                "name": used.name,
-                "label": used.label_text(),
-                "color": used.color_name(),
-                "fallback": is_fallback,
-            }),
-        );
+        let value = match (has_run, ran) {
+            (false, _) => primary_row.map(|p| chip(p, false, "next")),
+            (true, None) => personal.map(|p| chip(p, false, "before")),
+            (true, Some(id)) => match by_id.get(&id) {
+                Some(used) => Some(chip(
+                    used,
+                    primary_row.is_some_and(|p| p.id != used.id),
+                    "ran",
+                )),
+                None => Some(json!({
+                    "name": null, "label": "removed account", "color": "slate",
+                    "fallback": false, "run": "removed",
+                })),
+            },
+        };
+        if let Some(v) = value {
+            out.insert(task, v);
+        }
     }
     Ok(out)
 }
@@ -578,7 +598,13 @@ pub async fn update(
     )
     .await;
     push_guard(o).await;
-    crate::tasks::dispatch_queued(o).await;
+    // A working login again (a new token, or put back from failing or disabled): what a refusal
+    // cut off carries on now rather than whenever something next wakes it.
+    if state == "ok" && (secret.is_some() || a.state != "ok") {
+        resume_fixed(o, &a).await?;
+    } else {
+        crate::tasks::dispatch_queued(o).await;
+    }
     Ok(format!("{name} saved"))
 }
 
@@ -652,6 +678,18 @@ pub async fn set_project(
     )
     .await;
     push_guard(o).await;
+    close_disallowed(o, &p.slug, &accounts, personal.id).await?;
+    // Work a refused login cut off waits for a fix; another account is one too.
+    sqlx::query(
+        "update wakeups set fires_at = now()
+          where state = 'armed' and created_by = $2 and note = $3
+            and task_id in (select id from tasks where project = $1)",
+    )
+    .bind(&p.slug)
+    .bind(crate::wakeups::BY_ORCHESTRATOR)
+    .bind(FIXED_NOTE)
+    .execute(&o.db)
+    .await?;
     crate::tasks::dispatch_queued(o).await;
     Ok(match &accounts.fallback {
         Some(f) => format!(
@@ -662,6 +700,56 @@ pub async fn set_project(
         ),
         None => format!("{} runs under {}", p.slug, accounts.primary.label_text()),
     })
+}
+
+/// After the owner changed a project's accounts: its live sessions signed in with an account it
+/// no longer allows are closed gracefully (a process's login cannot change), and each carries on
+/// shortly under one it allows. Personal is allowed only when it is the new primary or fallback; a
+/// run with no account recorded ran on the node's login, which is Personal.
+async fn close_disallowed(
+    o: &Arc<Orchestrator>,
+    slug: &str,
+    accounts: &ProjectAccounts,
+    personal_id: i64,
+) -> Result<()> {
+    let allowed: Vec<i64> = std::iter::once(&accounts.primary)
+        .chain(accounts.fallback.as_ref())
+        .map(|a| a.id)
+        .collect();
+    let live: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "select t.id, r.claude_account from tasks t join runs r on r.run_id = t.run_id
+          where t.project = $1 and t.running",
+    )
+    .bind(slug)
+    .fetch_all(&o.db)
+    .await?;
+    for (id, ran) in live {
+        if allowed.contains(&ran.unwrap_or(personal_id)) {
+            continue;
+        }
+        let lock = o.task_lock(&id);
+        let _held = lock.lock().await;
+        let Some(t) = o.task(&id).await? else {
+            continue;
+        };
+        if !applies(&t) || !t.running {
+            continue;
+        }
+        tracing::info!(task = %t.id, "closing a session whose Claude account its project no longer allows");
+        close_session(o, &t)?;
+        // A planner's session is its planner's to carry on (nudged, or handed to the brain),
+        // never woken into a queue an older release would run.
+        if !t.is_estimate() {
+            crate::usage::resume_at(
+                o,
+                &t,
+                Utc::now() + chrono::Duration::seconds(SWITCH_AFTER_SECS),
+                CHANGED_NOTE,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- the node's guard
@@ -764,7 +852,13 @@ pub async fn event(
     match info["status"].as_str() {
         Some("rejected") if !overage => {
             let until = crate::usage::reset_of(info).unwrap_or_else(crate::usage::unknown_reset);
-            hit(o, a, until, "usage", run_task(o, run_id).await?.as_ref()).await
+            // The account is out whichever run says so, but only the task's current run may
+            // close its session or wake it: a replaced run's late event is history (as `core`
+            // treats a turn's end).
+            let task = run_task(o, run_id)
+                .await?
+                .filter(|t| t.run_id.as_deref() == Some(run_id));
+            hit(o, a, until, "usage", task.as_ref()).await
         }
         Some("allowed" | "allowed_warning") if !crate::usage::any_rejected(info) => {
             lift(o, a).await
@@ -895,9 +989,12 @@ pub async fn hit(
         Some(task) => carry_on(o, task, Some(until)).await?,
         None => false,
     };
-    // Heard only when work waits: an account whose projects all have a usable fallback is
+    // Heard only when work waits, once per limit: the task it cut off when that one could not
+    // switch, or any project that needs this account and has no other usable now (whether or not
+    // the reporting task switched). An account whose projects all have a usable fallback is
     // switched silently, as the owner asked.
-    if fresh && !switched && waits_on(o, a).await? {
+    let task_waits = task.is_some_and(|t| waits_after_cut_off(t, switched));
+    if fresh && (task_waits || waits_on(o, a).await?) {
         let what = if why == "credit" {
             "ran out of API credit"
         } else {
@@ -918,7 +1015,7 @@ pub async fn hit(
 }
 
 /// Whether some project that uses `a` (as its primary, or as its fallback while its primary is
-/// out) has no other usable account now, so its work waits.
+/// out) and that a node online could run has no usable account there now, so its work waits.
 async fn waits_on(o: &Orchestrator, a: &AccountRow) -> Result<bool> {
     let slugs: Vec<String> = sqlx::query_scalar(
         "select slug from projects where claude_account = $1 or claude_fallback = $1",
@@ -930,21 +1027,107 @@ async fn waits_on(o: &Orchestrator, a: &AccountRow) -> Result<bool> {
         .fetch_all(&o.db)
         .await?;
     for slug in slugs {
-        let pa = for_project(o, &slug).await?;
-        let any = nodes
-            .iter()
-            .any(|n| n.can_run(&slug) && pa.pick(n).is_some());
-        if !any {
+        if project_waits(o, &slug, &nodes).await? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// Whether project `slug` waits for an account: some node online could run it, but on none of
+/// them can any of its accounts be used now. A project no node can run waits for a node, which
+/// is not this notice's business.
+async fn project_waits(o: &Orchestrator, slug: &str, nodes: &[NodeRow]) -> Result<bool> {
+    let runnable: Vec<&NodeRow> = nodes.iter().filter(|n| n.can_run(slug)).collect();
+    if runnable.is_empty() {
+        return Ok(false);
+    }
+    let pa = for_project(o, slug).await?;
+    Ok(!runnable.iter().any(|n| pa.pick(n).is_some()))
+}
+
+/// Whether work that needs node `node_id`'s own login (Personal) waits now that the node is out
+/// of usage: a project that node could run, whose accounts include Personal, and that no node
+/// online can run under any of its accounts now. Projects with a usable fallback (another
+/// account, or Personal on another node) do not count: their work carries on, silently.
+pub(crate) async fn node_waits(o: &Orchestrator, node_id: &str) -> Result<bool> {
+    let nodes: Vec<NodeRow> = sqlx::query_as("select * from nodes where online")
+        .fetch_all(&o.db)
+        .await?;
+    let Some(node) = nodes.iter().find(|n| n.id == node_id) else {
+        return Ok(false);
+    };
+    let slugs: Vec<String> = sqlx::query_scalar("select slug from projects order by slug")
+        .fetch_all(&o.db)
+        .await?;
+    for slug in slugs.iter().filter(|s| node.can_run(s)) {
+        let pa = for_project(o, slug).await?;
+        let uses_personal =
+            pa.primary.is_personal() || pa.fallback.as_ref().is_some_and(|f| f.is_personal());
+        if uses_personal && project_waits(o, slug, &nodes).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a task whose turn a limit cut off waits for it (the owner hears of that): the owner's
+/// work that did not switch to another account and is not over.
+pub(crate) fn waits_after_cut_off(task: &TaskRow, switched: bool) -> bool {
+    !switched && applies(task) && !task.is_estimate() && !crate::tasks::is_finished(task)
+}
+
+/// Whether a task can carry on at once under another of its project's accounts: it is past
+/// planning (a planning session that ends ends its plan with it) and one of the accounts can be
+/// used now on a node that can take its next run (only the node that holds its session, when it
+/// has one: a resumed session runs nowhere else).
+pub(crate) async fn can_switch(o: &Orchestrator, task: &TaskRow) -> Result<bool> {
+    if !applies(task) || task.is_estimate() || !past_planning(task) {
+        return Ok(false);
+    }
+    usable_now(o, task).await
+}
+
+fn past_planning(task: &TaskRow) -> bool {
+    matches!(
+        task.status.as_str(),
+        crate::model::status::RUNNING | crate::model::status::WAITING
+    )
+}
+
+async fn usable_now(o: &Orchestrator, task: &TaskRow) -> Result<bool> {
+    let pa = for_project(o, &task.project).await?;
+    let nodes: Vec<NodeRow> = sqlx::query_as("select * from nodes where online")
+        .fetch_all(&o.db)
+        .await?;
+    let pinned = task.session_id.as_ref().and(task.node_id.as_deref());
+    Ok(nodes.iter().any(|n| {
+        pinned.is_none_or(|id| n.id == id) && n.can_run(&task.project) && pa.pick(n).is_some()
+    }))
+}
+
+/// Closes a task's live session on purpose, as the node's idle watchdog would: its exit is a
+/// rest whatever its exit code (a cut-off CLI may exit with an error), never a failure that
+/// would end the task and drop the wakeup armed to carry it on (see `core`'s `Exited`).
+pub(crate) fn close_session(o: &Orchestrator, task: &TaskRow) -> Result<()> {
+    if let (true, Some(run)) = (task.running, &task.run_id) {
+        o.closing_on_purpose(run);
+        crate::tasks::stop_run(o, task, true)?;
+    }
+    Ok(())
+}
+
 /// The task a limit (or a refused login) cut off: woken at once to carry on under its project's
-/// fallback when that is usable now, else after `until` (or not at all, with no `until`: it
-/// carries on when something next wakes it). Returns whether it switched.
-async fn carry_on(
+/// fallback when that is usable now, else after `until`, or, for a refused login (no `until`),
+/// once the owner fixes the account ([`resume_fixed`]). Returns whether it switched.
+///
+/// Claude keeps a cut-off session open, still signed in with the login that ran out: a text
+/// delivered to it would be cut off again. So a switch closes it first (on purpose, see
+/// [`close_session`]; it loses nothing), and the wake starts a new run under the other account.
+/// Not while it plans: a planning session that ends ends its plan with it, so that one waits for
+/// the reset. A session whose login was refused is closed in any state, since only a new process
+/// can sign in with the token the owner puts in its place.
+pub(crate) async fn carry_on(
     o: &Arc<Orchestrator>,
     task: &TaskRow,
     until: Option<DateTime<Utc>>,
@@ -952,26 +1135,9 @@ async fn carry_on(
     if !applies(task) || task.is_estimate() {
         return Ok(false);
     }
-    let pa = for_project(o, &task.project).await?;
-    let nodes: Vec<NodeRow> = sqlx::query_as("select * from nodes where online")
-        .fetch_all(&o.db)
-        .await?;
-    let now_ok = nodes
-        .iter()
-        .any(|n| n.can_run(&task.project) && pa.pick(n).is_some());
-    // Claude keeps a cut-off session open, still signed in with the account that ran out: a text
-    // delivered to it would be cut off again. It is closed, as the node's idle watchdog closes
-    // one (it loses nothing), so the wake starts a new run under the other account. Not while it
-    // plans: a planning session that ends ends its plan with it, so that one waits for the reset.
     let fresh = o.task(&task.id).await?.unwrap_or_else(|| task.clone());
-    let past_planning = matches!(
-        fresh.status.as_str(),
-        crate::model::status::RUNNING | crate::model::status::WAITING
-    );
-    if now_ok && past_planning {
-        if fresh.running {
-            crate::tasks::stop_run(o, &fresh, true)?;
-        }
+    if can_switch(o, &fresh).await? {
+        close_session(o, &fresh)?;
         crate::usage::resume_at(
             o,
             task,
@@ -981,22 +1147,79 @@ async fn carry_on(
         .await?;
         return Ok(true);
     }
-    if let Some(until) = until {
-        crate::usage::resume_at(
-            o,
-            task,
-            until + chrono::Duration::seconds(crate::usage::RESUME_AFTER_RESET_SECS),
-            crate::usage::RESUME_NOTE,
-        )
-        .await?;
+    match until {
+        Some(until) => {
+            crate::usage::resume_at(
+                o,
+                task,
+                until + chrono::Duration::seconds(crate::usage::RESUME_AFTER_RESET_SECS),
+                crate::usage::RESUME_NOTE,
+            )
+            .await?
+        }
+        None => {
+            // Even while it plans: a process whose login was refused can never work again,
+            // and a text delivered to it once the owner fixed the account would only be
+            // refused again.
+            close_session(o, &fresh)?;
+            crate::usage::resume_at(
+                o,
+                task,
+                Utc::now() + chrono::Duration::days(FIXED_WAIT_DAYS),
+                FIXED_NOTE,
+            )
+            .await?
+        }
     }
     Ok(false)
 }
 
 /// What a task cut off by its account's limit is told when it carries on under the other one.
-pub const SWITCH_NOTE: &str = "Your last turn was cut off by the Claude usage limit of the account \
-     it ran under; it carries on now under the project's other account. Carry on from where you \
-     stopped: check what you had already done first, since nothing after the cut-off happened.";
+pub const SWITCH_NOTE: &str = "Your last turn was cut off by the Claude usage limit of the login \
+     it ran under; it carries on now under another of the project's Claude accounts. Carry on from \
+     where you stopped: check what you had already done first, since nothing after the cut-off \
+     happened.";
+
+/// How long a task cut off by a refused login waits for the owner to fix the account. Its wakeup
+/// is how the fleet remembers it ([`resume_fixed`] brings it forward); after that it expires.
+const FIXED_WAIT_DAYS: i64 = 30;
+
+/// What a task cut off by a refused login is told once the owner fixed the account.
+pub const FIXED_NOTE: &str = "Your last turn was cut off because the Claude account it ran under \
+     was refused; the owner has fixed it now. Carry on from where you stopped: check what you had \
+     already done first, since nothing after the cut-off happened.";
+
+/// What a task whose session was closed because its project's accounts changed is told.
+pub const CHANGED_NOTE: &str = "Your session was closed because the owner changed the Claude \
+     account this project runs under; it carries on now under the new one. Carry on from where \
+     you stopped: check what you had already done first.";
+
+/// Account `a` works again (the owner replaced its token, or a Test passed): the tasks a refusal
+/// cut off carry on now, and queued work is looked at again.
+async fn resume_fixed(o: &Arc<Orchestrator>, a: &AccountRow) -> Result<()> {
+    let woken = sqlx::query(
+        "update wakeups set fires_at = now()
+          where state = 'armed' and created_by = $2 and note = $3
+            and task_id in (select t.id from tasks t join projects p on p.slug = t.project
+                             where p.claude_account = $1 or p.claude_fallback = $1)",
+    )
+    .bind(a.id)
+    .bind(crate::wakeups::BY_ORCHESTRATOR)
+    .bind(FIXED_NOTE)
+    .execute(&o.db)
+    .await?
+    .rows_affected();
+    if woken > 0 {
+        let o = o.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::wakeups::run_due(&o).await {
+                tracing::warn!("waking the tasks a refused account cut off failed: {e:#}");
+            }
+        });
+    }
+    crate::tasks::dispatch_queued(o).await;
+    Ok(())
+}
 
 /// Lifts an account's limit before its time, when Claude says it may work again.
 pub async fn lift(o: &Arc<Orchestrator>, a: &AccountRow) -> Result<()> {
@@ -1160,13 +1383,18 @@ pub async fn test(
         .context("the node did not answer in time")?
         .context("the test was dropped")?;
     let state = if answer.ok {
-        // A working login clears a refusal the owner may have fixed elsewhere.
-        sqlx::query(
+        // A working login clears a refusal the owner may have fixed elsewhere, and what that
+        // refusal cut off carries on.
+        let cleared = sqlx::query(
             "update claude_accounts set state = 'ok', last_error = null where id = $1 and state = 'failing'",
         )
         .bind(a.id)
         .execute(&o.db)
-        .await?;
+        .await?
+        .rows_affected();
+        if cleared > 0 {
+            resume_fixed(o, &a).await?;
+        }
         "ok"
     } else {
         "failed"

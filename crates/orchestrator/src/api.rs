@@ -2659,9 +2659,26 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
                     let (Some(d), Some(s)) = (n("day"), n("session")) else {
                         return Err(bad("at is {day, session} or null"));
                     };
-                    let ([_], Some(_)) = (tickets.as_slice(), sprint) else {
+                    let ([(project, key)], Some(_)) = (tickets.as_slice(), sprint) else {
                         return Err(bad("a window takes one ticket, in a named sprint"));
                     };
+                    // The window is a cell of the lane the page showed (one account's windows):
+                    // a ticket whose project plans in another lane cannot go there, since the same
+                    // cell is another time in its own lane.
+                    if let Some(shown) = a.body["lane"].as_u64() {
+                        let lanes = crate::roadmap::lanes(&o).await?;
+                        let own = lanes.of(project);
+                        if own as u64 != shown {
+                            return Err(bad(&format!(
+                                "{key} is planned in {}'s windows, not {}'s: show its lane and drop it there",
+                                lanes.lanes[own].label,
+                                lanes
+                                    .lanes
+                                    .get(shown as usize)
+                                    .map_or("another account", |l| l.label.as_str())
+                            )));
+                        }
+                    }
                     crate::roadmap::Pin::At(Some((d, s)))
                 }
             };

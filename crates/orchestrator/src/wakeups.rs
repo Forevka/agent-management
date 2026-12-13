@@ -337,6 +337,22 @@ pub async fn watch(
         "say when to wake you: --until-exit <code>, --until-match <regex>, --on-change, and/or \
          --when \"<the condition in words>\""
     );
+    // The node's judge asks Claude under the node's own login (Personal), with what the check
+    // printed: a project whose work may run only under its own accounts never has its output read
+    // that way. The deterministic conditions need no Claude at all.
+    if when.is_some()
+        && crate::accounts::applies(task)
+        && crate::accounts::for_project(o, &task.project)
+            .await?
+            .guarded()
+            .is_some()
+    {
+        bail!(
+            "--when is not available in project {}: a word condition would be judged under the \
+             node's own login; use --until-exit/--until-match/--on-change",
+            task.project
+        );
+    }
     let armed: i64 = sqlx::query_scalar(
         "select count(*) from wakeups where task_id = $1 and state in ('armed', 'drafting')",
     )
@@ -1020,6 +1036,22 @@ async fn fire_and_rearm(
     refs: &[String],
     seen: Option<&str>,
 ) -> Result<()> {
+    // The orchestrator's own wakeup for a task whose session it is closing on purpose (see
+    // `accounts::close_session`) waits for that session to exit: delivered to it, the text would
+    // go to the process still signed in with the login the task is moving off.
+    if w.created_by == BY_ORCHESTRATOR
+        && let Some(t) = o.task(&w.task_id).await?
+        && t.running
+        && t.run_id.as_deref().is_some_and(|r| o.is_closing(r))
+    {
+        sqlx::query(
+            "update wakeups set fires_at = now() + interval '10 seconds' where id = $1 and state = 'armed'",
+        )
+        .bind(w.id)
+        .execute(&o.db)
+        .await?;
+        return Ok(());
+    }
     // The cap is per task, counted from what was audited: beyond it the wakeup waits an hour
     // instead of delivering, so nothing loops on the owner's tokens. (A watch held back checks
     // again in an hour.)

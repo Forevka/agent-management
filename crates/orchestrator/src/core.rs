@@ -75,6 +75,12 @@ pub struct Orchestrator {
     /// The brain's database reads: a pool of their own that logs in as a read-only role, set up
     /// on first use after each start (see `db_read`). Never the pool above.
     pub(crate) db_reader: tokio::sync::Mutex<Option<PgPool>>,
+    /// Runs the orchestrator closes on purpose so that their task carries on in a new process
+    /// (a session cut off by its account's limit, one whose account its project no longer allows;
+    /// see `accounts`): their exit is a rest whatever its code, and the wakeup that carries the
+    /// task on waits until it has come. In memory: after a restart the node's report of what
+    /// still runs settles such a run (`node_info`).
+    closing: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// How often one task may post with a sound (`fleet agent post --notify`).
@@ -123,6 +129,7 @@ impl Orchestrator {
             live: Default::default(),
             away,
             db_reader: Default::default(),
+            closing: Default::default(),
         });
         // Weak, so the consumer does not keep the orchestrator alive; the channel closes with it.
         let weak = Arc::downgrade(&o);
@@ -166,6 +173,16 @@ impl Orchestrator {
         }
         loud.insert(task_id.to_owned(), now);
         true
+    }
+
+    /// Notes that run `run_id` is being closed on purpose (see `closing`).
+    pub(crate) fn closing_on_purpose(&self, run_id: &str) {
+        self.closing.lock().unwrap().insert(run_id.to_owned());
+    }
+
+    /// Whether run `run_id` is being closed on purpose and has not exited yet.
+    pub(crate) fn is_closing(&self, run_id: &str) -> bool {
+        self.closing.lock().unwrap().contains(run_id)
     }
 
     /// Queues a message for the brain (see `brain_tx`). Never waits.
@@ -587,6 +604,8 @@ impl Orchestrator {
             }
             AgentEventKind::Stderr { line } => self.record(&task_id, "err", &line).await?,
             AgentEventKind::Exited { code } => {
+                // Taken first, whatever happens below, so the set never keeps an ended run.
+                let on_purpose = self.closing.lock().unwrap().remove(&run_id);
                 self.record(&task_id, "exit", &format!("{code:?}")).await?;
                 // A run ends here whether or not it is still the task's current one: a replaced
                 // run is over too, and its row is history either way.
@@ -678,9 +697,14 @@ impl Orchestrator {
                     "cancelled: the agent's session ended",
                 );
                 // An agent that finished, or a session closed while idle, simply rests; anything
-                // else that ends a run is worth telling the owner about.
-                let idle_exit = code == Some(0)
-                    && matches!(task.status.as_str(), status::RUNNING | status::WAITING);
+                // else that ends a run is worth telling the owner about. So does a session the
+                // orchestrator closed on purpose for its task to carry on in a new process (see
+                // `closing`), whatever exit the close produced: a CLI cut off by its limit can
+                // exit with an error, and a failure here would end the task and drop the wakeup
+                // that carries it on.
+                let idle_exit = on_purpose
+                    || (code == Some(0)
+                        && matches!(task.status.as_str(), status::RUNNING | status::WAITING));
                 if task.status != status::DONE
                     && !crate::model::is_builtin_task(&task.id)
                     && !idle_exit
