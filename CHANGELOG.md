@@ -17,10 +17,12 @@ below is one release. How to add to this file is in `CLAUDE.md`
   - Not needed asks you to confirm, then closes the question and tells its agent to go on without
     it. A permission is denied the same way. A plan has no Not needed; Revise is how you turn one
     down. Only you can close a request this way (not triage).
-  - A reminder now counts as a copy of its request: replying to it answers the request, and its
-    buttons go away once the request is answered.
-- **Migration 0049** adds `human_items.snoozed_until` and `snooze_told` (nullable or defaulted).
-  An older release ignores them and reminds as before.
+  - Not needed asks in a message of its own, so the card and the reminder stay as they were.
+  - Only the latest reminder carries the buttons, and they go away once the request is answered.
+  - Coming back from away no longer cuts a snooze short. A request on one of triage's cards is
+    reminded of with the card, so it has no snooze buttons.
+- **Migration 0049** adds `human_items.snoozed_until`, `snooze_told` and `reminder_msg` (nullable
+  or defaulted). After a rollback, a snooze in force still holds.
 
 ## v0.2.55 — 2026-12-12
 

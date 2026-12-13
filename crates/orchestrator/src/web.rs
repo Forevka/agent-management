@@ -320,6 +320,7 @@ mod tests {
             route: None,
             carded_at: None,
             snoozed_until: None,
+            reminder_msg: None,
         }
     }
 

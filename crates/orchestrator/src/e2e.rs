@@ -8713,11 +8713,31 @@ async fn snooze_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
             format!("z|{q}|nn")
         ]
     );
-    // The original card carries them too (its message is wherever `announce` put it).
+    // The card carries them too, as its last row.
     let row = crate::human::item(o, q).await.unwrap();
-    assert!(crate::snooze::snoozable(&row) && crate::snooze::closable(&row));
+    let card_task = o.task(&id).await.unwrap().unwrap();
+    crate::human::announce(o, &row, Some(&card_task))
+        .await
+        .unwrap();
+    let card = crate::human::item(o, q).await.unwrap().tg_msg.unwrap();
+    let card_kb = chat
+        .sent()
+        .into_iter()
+        .find(|(m, ..)| *m == card)
+        .map(|(.., kb)| kb)
+        .unwrap();
+    assert_eq!(
+        card_kb.last().map(|r| data(&vec![r.clone()])),
+        Some(vec![
+            format!("z|{q}|2h"),
+            format!("z|{q}|tm"),
+            format!("z|{q}|nn")
+        ]),
+        "{card_kb:?}"
+    );
 
-    // Snoozed for two hours: the agent hears it once, and nothing rings until then.
+    // Snoozed for two hours: the agent hears it once, and nothing rings until then, however
+    // long ago the last reminder was.
     let said = crate::snooze::button(o, &format!("z|{q}|2h"), Some(msg))
         .await
         .unwrap();
@@ -8729,12 +8749,37 @@ async fn snooze_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
             .find(|t| t.starts_with(&format!("[Q-{q} postponed by the human until")))
     })
     .await;
+    let falls_due: bool = sqlx::query_scalar(
+        "select reminded_at = snoozed_until - make_interval(mins => $2::int)
+           from human_items where id = $1",
+    )
+    .bind(q)
+    .bind(o.cfg.remind_after_minutes as i32)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(falls_due, "the reminder falls due when the snooze ends");
+    sqlx::query("update human_items set reminded_at = now() - interval '3 hours' where id = $1")
+        .bind(q)
+        .execute(db)
+        .await
+        .unwrap();
     crate::human::remind(o).await.unwrap();
     assert_eq!(reminders(q).len(), 1, "quiet while snoozed");
-    // Its time comes: reminded at once.
     sqlx::query(
-        "update human_items set snoozed_until = snoozed_until - interval '121 minutes',
-                reminded_at = reminded_at - interval '121 minutes' where id = $1",
+        "update human_items set reminded_at = snoozed_until - make_interval(mins => $2::int)
+          where id = $1",
+    )
+    .bind(q)
+    .bind(o.cfg.remind_after_minutes as i32)
+    .execute(db)
+    .await
+    .unwrap();
+    // Its time comes (both moved back together, as time passing would): reminded at once, and
+    // the earlier reminder loses its buttons.
+    sqlx::query(
+        "update human_items set reminded_at = reminded_at - (snoozed_until - now() + interval '1 minute'),
+                snoozed_until = now() - interval '1 minute' where id = $1",
     )
     .bind(q)
     .execute(db)
@@ -8742,19 +8787,27 @@ async fn snooze_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     .unwrap();
     crate::human::remind(o).await.unwrap();
     assert_eq!(reminders(q).len(), 2, "reminded when the snooze ends");
-    // Tomorrow means 09:00 in the owner's zone, and the agent is not told twice.
+    let retired =
+        chat.ops.lock().unwrap().iter().any(
+            |op| matches!(op, Op::Edit { id, keyboard, .. } if *id == msg && keyboard.is_empty()),
+        );
+    assert!(retired, "only the latest reminder carries the buttons");
+    let msg = reminders(q).last().unwrap().0;
+    // Tomorrow means 09:00 tomorrow in the owner's zone, and the agent is not told twice.
     crate::snooze::snooze(o, q, crate::snooze::Until::TomorrowMorning)
         .await
         .unwrap();
-    let at: String = sqlx::query_scalar(
-        "select to_char(snoozed_until at time zone $2, 'HH24:MI') from human_items where id = $1",
+    let (at, next_day): (String, bool) = sqlx::query_as(
+        "select to_char(snoozed_until at time zone $2, 'HH24:MI'),
+                (snoozed_until at time zone $2)::date = (now() at time zone $2)::date + 1
+           from human_items where id = $1",
     )
     .bind(q)
     .bind(&o.cfg.secretary.timezone)
     .fetch_one(db)
     .await
     .unwrap();
-    assert_eq!(at, "09:00");
+    assert_eq!((at.as_str(), next_day), ("09:00", true));
     let postponed = |t: &String| t.starts_with(&format!("[Q-{q} postponed"));
     assert_eq!(ins().await.iter().filter(|t| postponed(t)).count(), 1);
     // The web says so, and offers the same.
@@ -8764,28 +8817,39 @@ async fn snooze_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         "{page}"
     );
 
-    // Not needed asks first (the message changes to the question), then closes it.
-    let said = crate::snooze::button(o, &format!("z|{q}|nn"), Some(msg))
+    // Not needed asks first, in a message of its own (the card is never touched): Back keeps it
+    // open, Yes closes it.
+    let confirm = || {
+        chat.sent()
+            .into_iter()
+            .rev()
+            .find(|(_, _, html, _)| html.contains(&format!("Close <b>Q-{q}</b> as not needed?")))
+    };
+    let edits_of = |m: i64| {
+        chat.ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(op, Op::Edit { id, .. } if *id == m))
+            .count()
+    };
+    let card_edits = edits_of(card);
+    let said = crate::snooze::button(o, &format!("z|{q}|nn"), Some(card))
         .await
         .unwrap();
     assert!(said.contains("Confirm"), "{said}");
-    let asked = chat
-        .ops
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find_map(|op| match op {
-            Op::Edit {
-                id, keyboard, html, ..
-            } if *id == msg => Some((html.clone(), keyboard.clone())),
-            _ => None,
-        });
-    let (html, kb) = asked.expect("the reminder asks to confirm");
-    assert!(html.contains("not needed?"), "{html}");
+    let (asked, _, _, kb) = confirm().expect("a confirmation");
     assert_eq!(data(&kb), [format!("z|{q}|nny"), format!("z|{q}|nnb")]);
+    crate::snooze::button(o, &format!("z|{q}|nnb"), Some(asked))
+        .await
+        .unwrap();
     assert_eq!(crate::human::item(o, q).await.unwrap().state, "open");
-    crate::snooze::button(o, &format!("z|{q}|nny"), Some(msg))
+    assert_eq!(edits_of(card), card_edits, "the card is left as it was");
+    crate::snooze::button(o, &format!("z|{q}|nn"), Some(msg))
+        .await
+        .unwrap();
+    let (asked, ..) = confirm().unwrap();
+    crate::snooze::button(o, &format!("z|{q}|nny"), Some(asked))
         .await
         .unwrap();
     assert_eq!(crate::human::item(o, q).await.unwrap().state, "answered");

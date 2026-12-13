@@ -273,6 +273,9 @@ pub struct HumanItemRow {
     /// Until when the owner snoozed it (`snooze`): no reminder before then.
     #[sqlx(default)]
     pub snoozed_until: Option<DateTime<Utc>>,
+    /// Its latest reminder (`human::remind`), the one with the snooze buttons.
+    #[sqlx(default)]
+    pub reminder_msg: Option<i64>,
 }
 
 /// Task states. Kept as text in the database so they read well in SQL.

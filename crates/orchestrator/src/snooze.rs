@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::{
-    chat::{Button, From, Keyboard, esc},
+    chat::{Button, From, Notify, esc},
     core::Orchestrator,
     human::{self, Answer, By},
     model::HumanItemRow,
@@ -37,9 +37,13 @@ pub enum Until {
     TomorrowMorning,
 }
 
-/// Whether `row` gets the snooze buttons.
+/// Whether `row` gets the snooze buttons: an agent's open blocking request that is reminded of
+/// on its own (one on a triage card is reminded of with the card, `triage::remind`).
 pub fn snoozable(row: &HumanItemRow) -> bool {
-    row.blocking && row.state == "open" && KINDS.contains(&row.kind.as_str())
+    row.blocking
+        && row.state == "open"
+        && KINDS.contains(&row.kind.as_str())
+        && (row.route.as_deref() != Some("triage") || row.tg_msg.is_some())
 }
 
 /// Whether `row` may be closed as not needed (a plan may not: see the module's comment).
@@ -64,7 +68,9 @@ pub fn is_button(data: &str) -> bool {
 }
 
 /// A press of one of the buttons on the message `msg` (absent when Telegram left it out). Not
-/// needed first edits the message to ask; its Yes closes the item, its Back puts the buttons back.
+/// needed asks in a message of its own, a reply to the pressed one (the card or the reminder is
+/// never edited, so nothing it carries is lost); that question's Yes closes the item, its Back
+/// only says it stays open.
 pub async fn button(o: &Arc<Orchestrator>, data: &str, msg: Option<i64>) -> Result<String> {
     let mut parts = data.splitn(3, '|');
     let (_, id, what) = (parts.next(), parts.next(), parts.next());
@@ -77,24 +83,30 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str, msg: Option<i64>) -> Resu
             if !closable(&row) {
                 return Ok(format!("Q-{id} is {}", row.state));
             }
-            if let Some(msg) = msg {
-                o.chat
-                    .edit(
-                        From::Orchestrator,
-                        msg,
-                        &format!(
-                            "❔ Close <b>Q-{id}</b> as not needed? {} It cannot be undone.",
-                            esc(consequence(&row))
-                        ),
-                        vec![vec![
-                            Button::callback("Yes, close it", format!("z|{id}|nny")),
-                            Button::callback("Back", format!("z|{id}|nnb")),
-                        ]],
-                    )
-                    .await?;
-            }
-            Ok("Confirm to close it.".into())
+            let Some(msg) = msg else {
+                return Ok(format!("Close Q-{id} from its page on the web."));
+            };
+            let topic =
+                tasks::needs_you(o, row.project.as_deref().unwrap_or(&o.cfg.brain_project)).await?;
+            o.chat
+                .send(
+                    From::Orchestrator,
+                    Some(topic),
+                    &format!(
+                        "❔ Close <b>Q-{id}</b> as not needed? {} It cannot be undone.",
+                        esc(consequence(&row))
+                    ),
+                    vec![vec![
+                        Button::callback("Yes, close it", format!("z|{id}|nny")),
+                        Button::callback("Back", format!("z|{id}|nnb")),
+                    ]],
+                    Some(msg),
+                    Notify::Silent,
+                )
+                .await?;
+            Ok("Confirm below to close it.".into())
         }
+        // Pressed on the confirmation, which is then left saying what happened.
         "nny" => {
             let said = not_needed(o, id).await?;
             if let Some(msg) = msg {
@@ -106,18 +118,14 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str, msg: Option<i64>) -> Resu
             Ok(said)
         }
         "nnb" => {
-            let row = human::item(o, id).await?;
+            let said = format!("Kept Q-{id} open.");
             if let Some(msg) = msg {
-                let keyboard: Keyboard = if snoozable(&row) {
-                    vec![buttons(&row)]
-                } else {
-                    vec![]
-                };
-                o.chat
-                    .edit(From::Orchestrator, msg, &reminder_text(&row), keyboard)
-                    .await?;
+                let _ = o
+                    .chat
+                    .edit(From::Orchestrator, msg, &esc(&said), vec![])
+                    .await;
             }
-            Ok("Kept open.".into())
+            Ok(said)
         }
         _ => bail!("unknown button"),
     }
@@ -148,29 +156,33 @@ pub async fn snooze(o: &Arc<Orchestrator>, id: i64, until: Until) -> Result<Stri
         return Ok(format!("Q-{id} is already {}", row.state));
     }
     ensure!(snoozable(&row), "Q-{id} cannot be snoozed");
-    // Postgres does the zone maths, as `archive` does: tomorrow's date in the owner's zone, at
-    // 09:00 there, whatever the offset that day.
-    let (when, told): (DateTime<Utc>, bool) = sqlx::query_as(
-        "update human_items set
-            snoozed_until = case when $2 then now() + interval '2 hours'
-                else ((now() at time zone $3)::date + 1 + time '09:00') at time zone $3 end,
-            reminded_at = (case when $2 then now() + interval '2 hours'
-                else ((now() at time zone $3)::date + 1 + time '09:00') at time zone $3 end)
-                - make_interval(mins => $4::int)
-          where id = $1 and state = 'open'
-          returning snoozed_until, snooze_told",
+    // One statement: the time (Postgres does the zone maths, as `archive` does: tomorrow's date
+    // in the owner's zone, at 09:00 there, whatever the offset that day), the reminder moved so
+    // that it falls due right then, whether the agent was already told (read and set together,
+    // so two snoozes at once tell it once), and the time as the owner reads it.
+    let snoozed: Option<(DateTime<Utc>, bool, String)> = sqlx::query_as(
+        "with old as (select id, snooze_told from human_items
+                        where id = $1 and state = 'open' for update),
+              t as (select case when $2 then now() + interval '2 hours'
+                       else ((now() at time zone $3)::date + 1 + time '09:00') at time zone $3
+                     end as until)
+         update human_items h set snoozed_until = t.until,
+                reminded_at = t.until - make_interval(mins => $4::int),
+                snooze_told = h.snooze_told or h.kind = 'ask'
+           from old, t
+          where h.id = old.id
+          returning h.snoozed_until, old.snooze_told, to_char(h.snoozed_until at time zone $3, 'Dy HH24:MI')",
     )
     .bind(id)
     .bind(until == Until::TwoHours)
     .bind(&o.cfg.secretary.timezone)
     .bind(o.cfg.remind_after_minutes as i32)
-    .fetch_one(&o.db)
+    .fetch_optional(&o.db)
     .await?;
-    let local: String = sqlx::query_scalar("select to_char($1 at time zone $2, 'Dy HH24:MI')")
-        .bind(when)
-        .bind(&o.cfg.secretary.timezone)
-        .fetch_one(&o.db)
-        .await?;
+    let Some((when, told, local)) = snoozed else {
+        let row = human::item(o, id).await?;
+        return Ok(format!("Q-{id} is already {}", row.state));
+    };
     o.audit(
         "owner",
         "item.snooze",
@@ -188,11 +200,9 @@ pub async fn snooze(o: &Arc<Orchestrator>, id: i64, until: Until) -> Result<Stri
         }
         && !tasks::is_finished(&task)
         && task.status != "stopped"
+        // Not if it was answered meanwhile: the agent has its answer.
+        && human::item(o, id).await?.state == "open"
     {
-        sqlx::query("update human_items set snooze_told = true where id = $1")
-            .bind(id)
-            .execute(&o.db)
-            .await?;
         tasks::deliver(
             o,
             &task,
@@ -243,6 +253,7 @@ mod tests {
             route: None,
             carded_at: None,
             snoozed_until: None,
+            reminder_msg: None,
         }
     }
 
@@ -257,6 +268,12 @@ mod tests {
         assert!(!snoozable(&row("ask", false, "open")));
         assert!(!snoozable(&row("ask", true, "answered")));
         assert!(!snoozable(&row("admin_change", true, "open")));
+        // One on a triage card is reminded of with the card; one triage passed on its own is not.
+        let mut carded = row("ask", true, "open");
+        carded.route = Some("triage".into());
+        assert!(!snoozable(&carded));
+        carded.tg_msg = Some(5);
+        assert!(snoozable(&carded));
         assert!(is_button("z|7|2h") && !is_button("x|7|y"));
     }
 }

@@ -1020,7 +1020,10 @@ async fn apply(
                 ),
             )
             .await?;
-            Ok(("not needed".into(), json!({"not_needed": true})))
+            Ok((
+                "not needed".into(),
+                json!({"not_needed": true, "text": "Not needed (closed by the owner)"}),
+            ))
         }
         ("question", Answer::NotNeeded) => {
             reply_permission(
@@ -1028,7 +1031,10 @@ async fn apply(
                 row,
                 json!({"behavior": "deny", "message": "The human closed these questions as not needed. Go on without them."}),
             )?;
-            Ok(("not needed".into(), json!({"not_needed": true})))
+            Ok((
+                "not needed".into(),
+                json!({"not_needed": true, "text": "Not needed (closed by the owner)"}),
+            ))
         }
         ("permission", Answer::NotNeeded) => {
             reply_permission(
@@ -1346,7 +1352,12 @@ pub fn retire_copies(o: &Arc<Orchestrator>, rows: Vec<HumanItemRow>, outcome: &s
     tokio::spawn(async move {
         for row in rows {
             let html = format!("{icon} <b>Q-{}</b> {}", row.id, esc(&clip(&outcome, 500)));
-            for msg in row.tg_msg.iter().chain(&row.tg_msgs) {
+            for msg in row
+                .tg_msg
+                .iter()
+                .chain(&row.tg_msgs)
+                .chain(&row.reminder_msg)
+            {
                 if let Err(e) = o.chat.edit(From::Orchestrator, *msg, &html, vec![]).await {
                     tracing::debug!("updating a copy of Q-{} failed: {e:#}", row.id);
                 }
@@ -1775,7 +1786,8 @@ pub async fn remind(o: &Orchestrator) -> Result<()> {
         let text = crate::snooze::reminder_text(&row);
         // An agent's request can be put off from its reminder: what got the owner's attention
         // is where they say it can wait.
-        let keyboard = if crate::snooze::snoozable(&row) {
+        let snoozable = crate::snooze::snoozable(&row);
+        let keyboard = if snoozable {
             vec![crate::snooze::buttons(&row)]
         } else {
             vec![]
@@ -1791,18 +1803,39 @@ pub async fn remind(o: &Orchestrator) -> Result<()> {
                 row.tg_msg,
                 Notify::Sound,
             )
-            .await;
-        // The reminder is a copy of the item like its pointer: answering retires its buttons,
-        // and a reply to it answers the item.
-        sqlx::query(
+            .await
+            .ok();
+        // Only the latest reminder carries the buttons (the one before loses them), and it is
+        // retired with the request's copies when the request is answered. It is not one of
+        // `tg_msgs`: a reply to it is not an answer, and an item nobody was shown a card of
+        // (a plan the gate let through) must still read as never shown.
+        let state: Option<String> = sqlx::query_scalar(
             "update human_items set reminded_at = now(),
-                    tg_msgs = case when $2::bigint is null then tg_msgs else array_append(tg_msgs, $2) end
-              where id = $1",
+                    reminder_msg = case when $3 and $2::bigint is not null then $2 else reminder_msg end
+              where id = $1 returning state",
         )
         .bind(row.id)
-        .bind(sent.ok())
-        .execute(&o.db)
+        .bind(sent)
+        .bind(snoozable)
+        .fetch_optional(&o.db)
         .await?;
+        if snoozable && let Some(msg) = sent {
+            if let Some(previous) = row.reminder_msg {
+                let _ = o
+                    .chat
+                    .edit(
+                        From::Orchestrator,
+                        previous,
+                        &crate::snooze::reminder_text(&row),
+                        vec![],
+                    )
+                    .await;
+            }
+            // Answered while the reminder was on its way: it gets the outcome, as a late card does.
+            if let Some(state) = state.filter(|s| s != "open") {
+                settle_late_copy(o, row.id, msg, &state).await;
+            }
+        }
     }
     Ok(())
 }
@@ -2003,6 +2036,7 @@ mod tests {
             route: route.map(str::to_owned),
             carded_at: None,
             snoozed_until: None,
+            reminder_msg: None,
         }
     }
 
