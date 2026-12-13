@@ -1919,10 +1919,24 @@ const UPLOAD_CHUNK: usize = 1024 * 1024;
 
 /// Runs one command against the node. Returns the process exit code.
 pub async fn run(cmd: AgentCmd) -> Result<i32> {
-    let addr = std::env::var("FLEET_IPC_ADDR").context(
-        "FLEET_IPC_ADDR is not set: `fleet agent` only works inside a fleet agent session",
-    )?;
-    let token = std::env::var("FLEET_IPC_TOKEN").context("FLEET_IPC_TOKEN is not set")?;
+    // A fleet session has its token from the node. Without one, this is one of the owner's own
+    // Claude Code sessions joined with `fleet session join`: no token, and the node tells who is
+    // asking from the process tree (see `session`).
+    let (addr, token) = match std::env::var("FLEET_IPC_TOKEN") {
+        Ok(token) if !token.is_empty() => (
+            std::env::var("FLEET_IPC_ADDR").context(
+                "FLEET_IPC_ADDR is not set: `fleet agent` only works inside a fleet agent session",
+            )?,
+            token,
+        ),
+        _ => (
+            crate::session_cli::node_addr().context(
+                "`fleet agent` works inside a fleet agent session, or in one of your own Claude \
+                 Code sessions after `fleet session join`",
+            )?,
+            String::new(),
+        ),
+    };
     if let AgentCmd::Attach {
         target,
         title,

@@ -351,6 +351,22 @@ for line in sys.stdin:
     # The compaction flow. `/compact` as Claude 2.1.341 answers it in stream-json: a status line
     # while it compacts, one with the outcome, the boundary with the sizes before and after, and a
     # `result` of no turns.
+    # A fleet run trying to join the fleet as one of the owner's own sessions (no token): the node
+    # must refuse it, whatever it says about itself.
+    if "session-join-probe" in text:
+        s = socket.create_connection((host, int(port)))
+        s.sendall((json.dumps({"token": "", "tool": "session_join",
+                               "args": json.dumps({"cwd": os.getcwd(), "claude_pid": os.getpid()})}) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        out({"type": "join_probe", "answer": json.loads(data)})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+        continue
     if text.startswith("/compact "):
         out({"type": "system", "subtype": "status", "status": "compacting", "session_id": session})
         out({"type": "system", "subtype": "status", "status": None, "compact_result": "success",

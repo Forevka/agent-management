@@ -14,8 +14,11 @@ pub use fleet_node_config as config;
 pub mod ipc;
 pub mod kit;
 pub mod mcp;
+pub mod procs;
 pub mod runner;
 pub mod secrets;
+pub mod session;
+pub mod session_cli;
 pub mod skill;
 pub mod tools;
 pub mod update;
@@ -46,7 +49,7 @@ use crate::{
 
 /// Ordinary tool calls answer within seconds; one that does not is reported as failed so the
 /// agent's command returns instead of hanging. Permission prompts wait for the human instead.
-const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How often the node reports its free disk space (besides on every connect). A busy session
 /// writes transcripts fast, but not gigabytes in minutes, so this sees a disk filling up in time.
@@ -55,15 +58,15 @@ const DISK_REPORT_EVERY: Duration = Duration::from_secs(300);
 const DISK_MEASURE_LIMIT: Duration = Duration::from_secs(120);
 
 /// A tool call waiting for the orchestrator's answer.
-struct PendingCall {
-    reply: oneshot::Sender<ToolResult>,
-    agent_id: String,
-    run_id: String,
+pub(crate) struct PendingCall {
+    pub(crate) reply: oneshot::Sender<ToolResult>,
+    pub(crate) agent_id: String,
+    pub(crate) run_id: String,
     /// Set for the permission tool, so an approved `ExitPlanMode` can switch the session's mode.
-    permission_tool: Option<String>,
+    pub(crate) permission_tool: Option<String>,
     /// Kept for permission prompts: they are sent again after every reconnect, because a
     /// restarted orchestrator may have lost them (it answers duplicates idempotently).
-    resend: Option<ToolCall>,
+    pub(crate) resend: Option<ToolCall>,
 }
 
 /// What `status.json` reports besides the node's identity.
@@ -146,6 +149,11 @@ pub struct Node {
     /// written (`Body::RunPartial`). Cleared on every disconnect, like `disk_wanted`: only an
     /// orchestrator that asked on the current connection reads a partial.
     watching: Mutex<HashSet<String>>,
+    /// The owner's own Claude Code sessions joined to the fleet (see `session`).
+    sessions: Mutex<session::Sessions>,
+    /// The orchestrator on the current connection takes joins (`Body::SessionsWanted`). Cleared
+    /// on every disconnect, like `disk_wanted`.
+    sessions_wanted: AtomicBool,
 }
 
 impl Node {
@@ -190,6 +198,8 @@ impl Node {
             link_gen: AtomicU64::new(0),
             strict_mcp: Mutex::new(None),
             watching: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(Default::default()),
+            sessions_wanted: AtomicBool::new(false),
         });
         // Replaces whatever a previous node process left, so the tray sees this pid at once.
         node.update_status(|_| {});
@@ -549,6 +559,17 @@ impl Node {
     pub async fn run(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<Inbound>) -> Result<()> {
         let addr = ipc::serve(self.clone()).await?;
         *self.ipc_addr.lock().unwrap() = Some(addr);
+        // Where the owner's own sessions find this node (`fleet session ...`, see `session`): the
+        // address only, which is no secret; a joined session is told apart by the process tree.
+        if let Err(e) = config::write_private(
+            &self.data_dir.join(session::IPC_FILE),
+            serde_json::to_string(
+                &serde_json::json!({"addr": addr.to_string(), "pid": std::process::id()}),
+            )?
+            .as_bytes(),
+        ) {
+            tracing::warn!("could not write where the owner's sessions find this node: {e:#}");
+        }
         tokio::spawn(self.clone().watch_config());
         tokio::spawn(self.clone().report_disk_periodically());
 
@@ -566,6 +587,7 @@ impl Node {
                     self.disk_wanted.store(false, Ordering::Release);
                     self.assignments_heard.store(false, Ordering::Release);
                     self.watching.lock().unwrap().clear();
+                    self.sessions_wanted.store(false, Ordering::Release);
                     self.update_status(|s| s.connected = false);
                 }
                 Inbound::Message { body, .. } => {
@@ -598,6 +620,10 @@ impl Node {
                     return;
                 }
                 drop(agents);
+                // One of the owner's joined sessions: it is let go (the owner stopped its task).
+                if self.session_stopped(&stop.agent_id, &stop.task_id, &stop.run_id) {
+                    return;
+                }
                 // A run still waiting for its clone never starts; it ends as a killed one does,
                 // once the git it alone was waiting for is stopped.
                 self.stop_waiting(&stop);
@@ -647,6 +673,8 @@ impl Node {
                             .filter(|p| p.task_id == task_id && p.run_id == run_id)
                             .map(|p| p.texts.push(text.clone()))
                             .is_some()
+                        // A joined session's run keeps it for the session's next command.
+                        || self.session_text(&task_id, &run_id, &text)
                 };
                 if !delivered {
                     self.event(
@@ -697,6 +725,9 @@ impl Node {
                 *self.watching.lock().unwrap() = tasks.into_iter().collect();
             }
             Body::WatchCheck(check) => self.watch_check(*check),
+            Body::SessionsWanted => self.sessions_wanted_now(),
+            Body::SessionDecision(d) => self.session_decision(*d),
+            Body::SessionEnd(e) => self.session_end(&e.request, &e.reason),
             other => tracing::warn!("unexpected message for a node: {other:?}"),
         }
     }

@@ -51,6 +51,7 @@ pub mod retro;
 pub mod roadmap;
 pub mod search;
 pub mod secretary;
+pub mod sessions;
 pub mod stuck;
 pub mod switchover;
 pub mod tasks;

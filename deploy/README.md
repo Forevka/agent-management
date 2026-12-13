@@ -636,6 +636,18 @@ this release with the project checked out. Change the model in `.env`:
 FLEET_WATCH_MODEL=claude-haiku-5-5
 ```
 
+A Claude Code session you opened yourself on a machine that runs a node can join
+the fleet: tell it to run `fleet session join` (the node's `fleet` must be on its
+`PATH`, as the Windows installer puts it). You approve the join on a card in the
+fleet's own "needs you" or on the web; the card shows four letters the session
+printed. From then on that session speaks to the fleet with the orchestrator's
+powers on a task of its own, and its work shows on the task's page. Run
+`fleet session setup` once per machine to install the prompt hook, so what the
+fleet writes to a joined session shows when you send your next message (sessions
+started before it see messages only with their fleet commands). `fleet session
+leave --handoff` has the fleet finish the task by resuming the same session once
+you close the window. Nothing to configure on the orchestrator.
+
 ### The Jira page
 
 Nothing to set up beyond a Jira key on each project (and its credential folder).

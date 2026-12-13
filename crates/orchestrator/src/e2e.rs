@@ -8619,6 +8619,508 @@ async fn watch_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await;
 }
 
+/// A stand-in for one of the owner's own Claude Code sessions: a process of the test's (never of
+/// the node's), which plays its own `claude` (`CLAUDE_PID` is itself) and sends fleet commands to
+/// the node's IPC port with no token, one per line, as `fleet session`/`fleet agent` would.
+struct OwnSession {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+impl OwnSession {
+    async fn start(addr: &str, cwd: &std::path::Path) -> Self {
+        let script = std::env::temp_dir().join(format!(
+            "fleet-own-session-{}.py",
+            crate::web::random_token()
+        ));
+        std::fs::write(
+            &script,
+            r#"import json, os, socket, sys
+host, port = sys.argv[1].rsplit(":", 1)
+for line in sys.stdin:
+    req = json.loads(line)
+    args = req["args"]
+    if req["tool"] == "session_join":
+        args["claude_pid"] = os.getpid()
+    s = socket.create_connection((host, int(port)))
+    s.sendall((json.dumps({"token": "", "tool": req["tool"], "args": json.dumps(args)}) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    sys.stdout.write(data.decode().strip() + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let mut child = tokio::process::Command::new("python3")
+            .arg(&script)
+            .arg(addr)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("python3");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+            child.stdout.take().unwrap(),
+        ));
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    async fn send(&mut self, tool: &str, args: Value) {
+        use tokio::io::AsyncWriteExt;
+        let line = json!({"tool": tool, "args": args}).to_string() + "\n";
+        self.stdin.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn answer(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(60), self.stdout.next_line())
+            .await
+            .expect("the node answered")
+            .unwrap()
+            .expect("a line");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn call(&mut self, tool: &str, args: Value) -> Value {
+        self.send(tool, args).await;
+        self.answer().await
+    }
+
+    /// Asks until the answer says `needle` (what the fleet sent reaches the node a moment later).
+    async fn poll(&mut self, tool: &str, needle: &str) -> Value {
+        for _ in 0..150 {
+            let r = self.call(tool, json!({})).await;
+            if r["result"].as_str().is_some_and(|t| t.contains(needle)) {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("{tool} never said {needle:?}");
+    }
+}
+
+/// The owner's own Claude Code sessions joined to the fleet (see `sessions`): a join waits for the
+/// owner's card; an approved session speaks with the orchestrator's powers on a task of its own,
+/// its transcript accounted as the task's output, the fleet's messages handed back with its next
+/// command; a process outside it, or a fleet run, cannot speak for it or join; it takes over an
+/// existing task, leaves it waiting, and hands it off to a fleet worker that resumes the same
+/// session in its folder once the process exits.
+async fn session_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, data_dir: &std::path::Path) {
+    let addr: Value = serde_json::from_str(
+        &std::fs::read_to_string(data_dir.join(fleet_node::session::IPC_FILE))
+            .expect("the node says where it listens"),
+    )
+    .unwrap();
+    let addr = addr["addr"].as_str().unwrap().to_owned();
+    let cwd = data_dir.join("demo-repo").join("sub");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let sid = "11111111-2222-3333-4444-555555555555";
+    let transcript = data_dir
+        .join("own-claude")
+        .join("projects")
+        .join(fleet_node::session_cli::slug(&cwd));
+    std::fs::create_dir_all(&transcript).unwrap();
+    let transcript = transcript.join(format!("{sid}.jsonl"));
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"user\",\"message\":{\"content\":\"before the join\"}}\n",
+    )
+    .unwrap();
+    let join_args = json!({"cwd": cwd.display().to_string(), "session_id": sid,
+                           "transcript": transcript.display().to_string(), "code": "WXYZ"});
+    let item_of = |join: i64| async move {
+        wait_for("the join's card", || async {
+            sqlx::query_scalar::<_, Option<i64>>("select item_id from owner_sessions where id = $1")
+                .bind(join)
+                .fetch_optional(db)
+                .await
+                .unwrap()
+                .flatten()
+        })
+        .await
+    };
+    let last_join = || async {
+        wait_for("a join reported", || async {
+            sqlx::query_scalar::<_, i64>("select max(id) from owner_sessions")
+                .fetch_one(db)
+                .await
+                .ok()
+        })
+        .await
+    };
+    let before: Option<i64> = sqlx::query_scalar("select max(id) from owner_sessions")
+        .fetch_one(db)
+        .await
+        .unwrap();
+
+    // 1. A refused join tells the session so.
+    let mut own = OwnSession::start(&addr, &cwd).await;
+    own.send("session_join", join_args.clone()).await;
+    // A join waits for the owner: an answer this soon is the node refusing it.
+    if let Ok(early) = tokio::time::timeout(Duration::from_secs(3), own.stdout.next_line()).await {
+        panic!("the node answered the join at once: {early:?}");
+    }
+    let join = wait_for("the refused join", || async {
+        sqlx::query_scalar::<_, i64>("select max(id) from owner_sessions")
+            .fetch_one(db)
+            .await
+            .ok()
+            .filter(|id| Some(*id) != before)
+    })
+    .await;
+    let item = item_of(join).await;
+    let card: crate::model::HumanItemRow =
+        sqlx::query_as("select * from human_items where id = $1")
+            .bind(item)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(card.kind, crate::sessions::SESSION_JOIN);
+    assert_eq!(card.payload.0["code"], "WXYZ");
+    // Only the owner lets a session in.
+    assert!(crate::human::owner_only(&card, &Answer::Accept).is_some());
+    human::answer(o, item, Answer::Dismiss, human::By::Owner)
+        .await
+        .unwrap();
+    let r = own.answer().await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["result"].as_str().unwrap().contains("refused"), "{r}");
+
+    // 2. Allowed: an agent, a task in the folder's project, running on the node, plan approved.
+    own.send("session_join", join_args.clone()).await;
+    let join = wait_for("the second join", || async {
+        sqlx::query_scalar::<_, i64>("select max(id) from owner_sessions")
+            .fetch_one(db)
+            .await
+            .ok()
+            .filter(|id| *id > join)
+    })
+    .await;
+    let item = item_of(join).await;
+    human::answer(o, item, Answer::Accept, human::By::Owner)
+        .await
+        .unwrap();
+    let r = own.answer().await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(
+        r["result"]
+            .as_str()
+            .unwrap()
+            .contains("fleet session scope"),
+        "{r}"
+    );
+    let s: crate::sessions::OwnerSession =
+        sqlx::query_as("select * from owner_sessions where id = $1")
+            .bind(join)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(s.state, "active");
+    let first = o
+        .task(s.task_id.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.project, "demo", "the folder's project");
+    assert!(first.running && first.plan_approved);
+    assert_eq!(first.agent_id, s.agent_id);
+    let agent: crate::model::AgentRow = sqlx::query_as("select * from agents where id = $1")
+        .bind(s.agent_id.as_deref().unwrap())
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(agent.role, crate::model::SESSION_ROLE);
+
+    // 3. Its transcript from the join on is the task's output, with its tokens accounted.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"type": "user", "message": {"role": "user", "content": "fix the widget"}})
+        )
+        .unwrap();
+        writeln!(f, "{}", json!({"type": "attachment", "x": 1})).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"type": "assistant", "message": {"id": "m1", "model": "claude-opus-5-5",
+            "role": "assistant", "content": [{"type": "text", "text": "own-session-said-hello"}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 42,
+            "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 7}}})
+        )
+        .unwrap();
+    }
+    wait_for("the session's words on its task", || async {
+        events(db, &first.id)
+            .await
+            .into_iter()
+            .find(|e| e["message"]["content"][0]["text"] == "own-session-said-hello")
+    })
+    .await;
+    let out: Option<i64> = wait_for("its tokens on its run", || async {
+        sqlx::query_scalar::<_, Option<i64>>("select output_tokens from runs where run_id = $1")
+            .bind(s.run_id.as_deref().unwrap())
+            .fetch_one(db)
+            .await
+            .unwrap()
+            .filter(|t| *t > 0)
+            .map(Some)
+    })
+    .await;
+    assert_eq!(out, Some(42));
+    let lines = events(db, &first.id).await;
+    assert!(
+        !lines
+            .iter()
+            .any(|e| e["message"]["content"] == "before the join" || e["type"] == "attachment"),
+        "only what came after the join, and only messages: {lines:?}"
+    );
+
+    // 4. The orchestrator's powers, but not the brain's own machinery.
+    let r = own.call("list_tasks", json!({"project": "demo"})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let r = own.call("task_log", json!({"task_id": first.id})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let r = own.call("reply_owner", json!({"text": "hi"})).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["result"].as_str().unwrap().contains("standing session"),
+        "{r}"
+    );
+    // A process outside that session speaks for nobody.
+    let mut other = OwnSession::start(&addr, &cwd).await;
+    let r = other.call("list_tasks", json!({})).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["result"].as_str().unwrap().contains("not joined"), "{r}");
+
+    // 5. What the fleet writes to its task comes back with its next command, or the hook.
+    tasks::deliver(
+        o,
+        &first,
+        "[Follow-up from the orchestrator] hello, own session".into(),
+    )
+    .await
+    .unwrap();
+    let r = own.poll("session_status", "1 message").await;
+    assert_eq!(r["ok"], true);
+    let r = own.call("list_tasks", json!({"project": "demo"})).await;
+    assert!(
+        r["result"].as_str().unwrap().contains("hello, own session"),
+        "{r}"
+    );
+    tasks::deliver(
+        o,
+        &first,
+        "[Follow-up from the orchestrator] second word".into(),
+    )
+    .await
+    .unwrap();
+    let r = own.poll("session_hook", "second word").await;
+    assert_eq!(r["ok"], true);
+
+    // 6. Taking over an existing task: a fleet run of it, which itself cannot join, is closed,
+    // and the session's run, agent and first lines move there.
+    let target = tasks::create_task(
+        o,
+        CreateTask {
+            project: "demo".into(),
+            title: "Existing work".into(),
+            brief: "live-session: existing work.".into(),
+            ticket: None,
+            agent: Some("Alice".into()),
+            new_agent: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    .unwrap();
+    wait_for("the existing task's run answers", || async {
+        events(db, &target.id)
+            .await
+            .iter()
+            .any(|e| e["type"] == "result")
+            .then_some(())
+    })
+    .await;
+    tasks::deliver(o, &target, "session-join-probe".into())
+        .await
+        .unwrap();
+    let probe = wait_for("a fleet run tries to join", || async {
+        events(db, &target.id)
+            .await
+            .into_iter()
+            .find(|e| e["type"] == "join_probe")
+    })
+    .await;
+    assert_eq!(probe["answer"]["ok"], false, "{probe}");
+    assert!(
+        probe["answer"]["result"]
+            .as_str()
+            .unwrap()
+            .contains("node's own sessions"),
+        "{probe}"
+    );
+    let r = own
+        .call("session_scope", json!({"task": target.key()}))
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let t = o.task(&target.id).await.unwrap().unwrap();
+    assert_eq!(
+        (t.agent_id.as_deref(), t.run_id.as_deref()),
+        (s.agent_id.as_deref(), s.run_id.as_deref())
+    );
+    assert!(t.running && t.plan_approved);
+    assert!(
+        o.task(&first.id).await.unwrap().is_none(),
+        "the session's first task went"
+    );
+    assert!(
+        events(db, &t.id)
+            .await
+            .iter()
+            .any(|e| e["message"]["content"][0]["text"] == "own-session-said-hello"),
+        "its first lines moved"
+    );
+    // The fleet run's session ends without touching the task.
+    wait_for("the replaced run ends", || async {
+        sqlx::query_scalar::<_, bool>(
+            "select bool_and(ended_at is not null) from runs where task_id = $1 and run_id <> $2",
+        )
+        .bind(&t.id)
+        .bind(s.run_id.as_deref().unwrap())
+        .fetch_one(db)
+        .await
+        .unwrap()
+        .then_some(())
+    })
+    .await;
+    assert!(o.task(&t.id).await.unwrap().unwrap().running);
+
+    // 7. Leaving: the task waits for the owner, and a message to it starts nothing.
+    let r = own.call("session_leave", json!({"handoff": false})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let t = wait_for("the task waits for its owner", || async {
+        o.task(&target.id)
+            .await
+            .unwrap()
+            .filter(|t| !t.running && t.status == "waiting")
+    })
+    .await;
+    tasks::deliver(
+        o,
+        &t,
+        "[Follow-up from the orchestrator] while you were away".into(),
+    )
+    .await
+    .unwrap();
+    let t = o.task(&target.id).await.unwrap().unwrap();
+    assert!(!t.running, "nothing ran it on a node");
+    assert!(crate::sessions::waits_for_owner(o, &t).await.unwrap());
+    let r = own.call("list_tasks", json!({})).await;
+    assert_eq!(r["ok"], false, "left: {r}");
+    drop(own);
+
+    // 8. Another session of the owner's takes it over again and hands it off: once its process
+    // exits, a worker of the project resumes that same Claude session, in its folder.
+    let mut again = OwnSession::start(&addr, &cwd).await;
+    again.send("session_join", join_args.clone()).await;
+    let join2 = last_join().await;
+    let join2 = if join2 == join {
+        wait_for("the third join", || async {
+            sqlx::query_scalar::<_, i64>("select max(id) from owner_sessions")
+                .fetch_one(db)
+                .await
+                .ok()
+                .filter(|id| *id > join)
+        })
+        .await
+    } else {
+        join2
+    };
+    let item = item_of(join2).await;
+    human::answer(o, item, Answer::Accept, human::By::Owner)
+        .await
+        .unwrap();
+    assert_eq!(again.answer().await["ok"], true);
+    let r = again
+        .call("session_scope", json!({"task": target.id}))
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let r = again.poll("session_status", "message").await;
+    assert_eq!(r["ok"], true);
+    let r = again.call("list_tasks", json!({})).await;
+    assert!(
+        r["result"]
+            .as_str()
+            .unwrap()
+            .contains("while you were away"),
+        "{r}"
+    );
+    let r = again.call("session_leave", json!({"handoff": true})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let r = again.call("list_tasks", json!({})).await;
+    assert_eq!(r["ok"], false, "handing over: {r}");
+    again.child.kill().await.unwrap();
+    let _ = again.child.wait().await;
+    let t = wait_for("a worker resumes the handed-off session", || async {
+        o.task(&target.id).await.unwrap().filter(|t| {
+            t.running
+                && t.agent_id.as_deref() != s.agent_id.as_deref()
+                && !t
+                    .agent_id
+                    .as_deref()
+                    .unwrap_or_default()
+                    .starts_with("session-")
+        })
+    })
+    .await;
+    let skill = wait_for("the resumed run's start", || async {
+        events(db, &t.id)
+            .await
+            .into_iter()
+            .rev()
+            .find(|e| e["type"] == "skill")
+    })
+    .await;
+    assert!(
+        skill["cwd"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .ends_with("demo-repo/sub"),
+        "in the session's own folder: {skill}"
+    );
+    let state: String = sqlx::query_scalar("select state from owner_sessions where id = $1")
+        .bind(join2)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(state, "handed_off");
+    tasks::stop(o, &t, false).await.unwrap();
+    wait_for("the handed-off run ends", || async {
+        o.task(&t.id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+    drop(other);
+}
+
 /// Calls a fleet tool as `agent` on `task`, from the node the task runs on.
 async fn call_as(
     o: &Arc<Orchestrator>,
@@ -19216,6 +19718,7 @@ async fn lifecycle() {
     Box::pin(growth_flow(&o, &db)).await;
     Box::pin(idle_slots_flow(&o, &db)).await;
     Box::pin(compact_flow(&o, &db)).await;
+    Box::pin(session_flow(&o, &db, &data_dir)).await;
 
     // 24b. Planner sessions: a ticket estimated by a sealed read-only session in the project's
     //      checkout, kept out of Telegram and every list of work, and its estimate reviewed by

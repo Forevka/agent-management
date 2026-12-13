@@ -246,6 +246,20 @@ impl Orchestrator {
                 Body::KitStatus(s) => crate::kit::statuses(self, peer, s).await?,
                 Body::AgentEvent(ev) => self.agent_event(peer, ev).await?,
                 Body::RunPartial(p) => crate::live::partial(self, p),
+                // One of the owner's own sessions asks to join, or left (see `sessions`).
+                Body::SessionJoin(j) => {
+                    if let Err(e) = crate::sessions::join(self, peer, *j).await {
+                        tracing::warn!("a session's join failed: {e:#}");
+                    }
+                }
+                Body::SessionLeft(l) => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::sessions::left(&this, peer, l).await {
+                            tracing::warn!("a session's leave failed: {e:#}");
+                        }
+                    });
+                }
                 // Handled off the event loop: firing a watch delivers to a session, which may
                 // wait on a task's lock.
                 Body::WatchChecked(c) => {
@@ -369,6 +383,8 @@ impl Orchestrator {
         }
         // Sessions the owner is watching on the web, so this node's runs of them stream too.
         crate::live::on_connect(self, peer, &hello.app_version);
+        // The owner's own Claude Code sessions may join through it (see `sessions`).
+        crate::sessions::on_connect(self, peer, &hello.app_version);
         Ok(())
     }
 
@@ -1193,6 +1209,10 @@ impl Orchestrator {
             // order goes on as usual.
             if let Err(e) = crate::human::remind(&self).await {
                 tracing::warn!("reminders failed: {e:#}");
+            }
+            // Joins of the owner's own sessions nobody answered (see `sessions`).
+            if let Err(e) = crate::sessions::expire(&self).await {
+                tracing::warn!("expiring unanswered session joins failed: {e:#}");
             }
             if let Err(e) = crate::workflows::run_due(&self).await {
                 tracing::warn!("ticking due workflows failed: {e:#}");
