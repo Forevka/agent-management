@@ -12,7 +12,7 @@
     "app-shell": {
       "tier": "pro",
       "files": {
-        "app-shell.tsx": "ed624482d363025384daadeeb9fed387fd418c3df7457b4f472dccc33a3c3725"
+        "app-shell.tsx": "233185b1bb1d2e53e8717112b86fbf2cdffb6c722d1dfc26c7f3d285a7fcf771"
       },
       "dependencies": [
         "@hugeicons/react",
@@ -53,7 +53,7 @@
     "filter-menu-clean": {
       "tier": "free",
       "files": {
-        "filter-menu-clean.tsx": "fe0a4ce7152cd6c884f783b73fc77ae87eb5f3fc086a98a6fb58097ba5c1a618"
+        "filter-menu-clean.tsx": "4401ddf8546c40675fde40c88fc6a215ca3913639adac214ed68a93bb748429f"
       }
     },
     "icon-button-clean": {
