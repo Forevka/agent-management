@@ -190,12 +190,19 @@ fn fits(n: &NodeRow, project: &str) -> bool {
 /// Whether one of `nodes` could start a planner's run of `project` now: one it [`fits`], with a
 /// slot free and not held for disk or usage. With `pinned`, only that node will do: a session
 /// lives on the node that ran it.
-fn has_room(nodes: &[(NodeRow, i64)], project: &str, pinned: Option<&str>) -> bool {
+fn has_room(
+    nodes: &[(NodeRow, i64)],
+    project: &str,
+    pinned: Option<&str>,
+    accounts: &crate::accounts::ProjectAccounts,
+) -> bool {
     nodes.iter().any(|(n, load)| {
         fits(n, project)
             && *load < i64::from(n.max_agents.max(1))
             && !crate::disk::held(n, project)
-            && !crate::usage::held(n)
+            // A planner reads the project's tickets and code under the project's own accounts
+            // (see `accounts`), as its workers do.
+            && accounts.pick(n).is_some()
             && pinned.is_none_or(|id| n.id == id)
     })
 }
@@ -518,7 +525,8 @@ async fn start(o: &Arc<Orchestrator>, s: &SessionRow, briefs: &Briefs) -> Result
     if !tasks::is_free(o, &agent, &id).await? {
         return Ok(());
     }
-    if !has_room(&tasks::node_load(o).await?, &s.project, None) {
+    let accounts = crate::accounts::for_project(o, &s.project).await?;
+    if !has_room(&tasks::node_load(o).await?, &s.project, None, &accounts) {
         return Ok(());
     }
     let task = match o.task(&id).await? {
@@ -666,7 +674,8 @@ async fn resume_with(o: &Arc<Orchestrator>, task: &TaskRow, text: String) -> Res
     let pinned = task.session_id.as_ref().and(task.node_id.as_deref());
     // A session's node that has left the fleet took the session with it: a fresh one elsewhere.
     let pinned = pinned.filter(|id| nodes.iter().any(|(n, _)| n.id == *id));
-    if !has_room(&nodes, &task.project, pinned) {
+    let accounts = crate::accounts::for_project(o, &task.project).await?;
+    if !has_room(&nodes, &task.project, pinned, &accounts) {
         return Ok(false);
     }
     let before = task.status.clone();
@@ -754,6 +763,25 @@ async fn to_brain(o: &Orchestrator, s: &SessionRow, why: &str) -> Result<()> {
     .rows_affected()
         == 1;
     if !moved {
+        return Ok(());
+    }
+    // A project that runs under its own Claude account is never read under the brain's (the
+    // owner's personal login, see `accounts`): its ticket waits for the owner's estimate.
+    if crate::accounts::client_owned(o, &s.project).await? {
+        sqlx::query(
+            "update estimate_requests set asked_of = 'owner', asked_at = now()
+              where project = $1 and jira_key = $2 and state = 'asked'",
+        )
+        .bind(&s.project)
+        .bind(&s.jira_key)
+        .execute(&o.db)
+        .await?;
+        o.audit(
+            "orchestrator",
+            "estimate.to_owner",
+            json!({"project": s.project, "issue": s.jira_key, "why": why}),
+        )
+        .await;
         return Ok(());
     }
     let sprint = crate::roadmap::current_sprint(o).await?;
@@ -1380,8 +1408,9 @@ async fn deliver_review(o: &Arc<Orchestrator>, r: &ReviewRow) -> Result<bool> {
     let nodes = tasks::node_load(o).await?;
     let pinned = task.session_id.as_ref().and(task.node_id.as_deref());
     let gone = pinned.is_some_and(|id| !nodes.iter().any(|(n, _)| n.id == id));
+    let accounts = crate::accounts::for_project(o, &task.project).await?;
     let task = match pinned {
-        Some(node) if !gone && !has_room(&nodes, &task.project, Some(node)) => {
+        Some(node) if !gone && !has_room(&nodes, &task.project, Some(node), &accounts) => {
             if !waited_out {
                 return Ok(false);
             }
@@ -1392,7 +1421,7 @@ async fn deliver_review(o: &Arc<Orchestrator>, r: &ReviewRow) -> Result<bool> {
         }
         _ => task,
     };
-    if !has_room(&nodes, &task.project, None) {
+    if !has_room(&nodes, &task.project, None, &accounts) {
         if waited_out {
             drop_review(o, r, "no node could take it in time").await?;
         }

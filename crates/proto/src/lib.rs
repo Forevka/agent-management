@@ -56,8 +56,8 @@ pub mod repo;
 pub mod watch;
 
 pub use agent::{
-    AgentEvent, AgentEventKind, RunAccount, RunPartial, SecretFile, SpawnAgent, StopAgent,
-    ToolCall, ToolResult,
+    AccountTest, AccountTested, AgentEvent, AgentEventKind, ProjectAccount, RunAccount, RunPartial,
+    SecretFile, SpawnAgent, StopAgent, ToolCall, ToolResult,
 };
 pub use kit::{
     Kit, KitCapture, KitCaptureRequest, KitContent, KitFile, KitItemStatus, KitMcp, KitPlugin,
@@ -215,6 +215,17 @@ pub enum Body {
     WatchCheck(Box<watch::WatchCheck>),
     /// Node -> orchestrator: what that check found, and whether to wake the agent.
     WatchChecked(Box<watch::WatchChecked>),
+
+    // Claude accounts per project (the orchestrator's `accounts`). Appended after release
+    // v0.2.55: the orchestrator sends its two only to a node that [`node_is_current`], and a node
+    // sends `AccountTested` only in answer to an `AccountTest`.
+    /// Orchestrator -> node: the projects that run only under named accounts (the node's guard).
+    /// Replaces the previous list; sent on connect and after every change.
+    ProjectAccounts(Vec<ProjectAccount>),
+    /// Orchestrator -> node: try this account with one short call.
+    AccountTest(Box<AccountTest>),
+    /// Node -> orchestrator: how the try went.
+    AccountTested(AccountTested),
 }
 
 /// Which release a node should move to, and where to fetch it.
@@ -320,9 +331,17 @@ impl Body {
     /// — which is also what keeps them from an older release a rollback puts in its place, which
     /// could not decode them and would drop the link for good.
     pub fn is_ephemeral(&self) -> bool {
+        // The accounts guard is sent again on every connect, and a Test is waited on for a few
+        // minutes at most: neither is worth anything to another process.
         matches!(
             self,
-            Body::RunPartial(_) | Body::WatchTasks(_) | Body::WatchCheck(_) | Body::WatchChecked(_)
+            Body::RunPartial(_)
+                | Body::WatchTasks(_)
+                | Body::WatchCheck(_)
+                | Body::WatchChecked(_)
+                | Body::ProjectAccounts(_)
+                | Body::AccountTest(_)
+                | Body::AccountTested(_)
         )
     }
 

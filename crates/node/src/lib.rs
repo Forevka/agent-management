@@ -4,6 +4,7 @@
 //! how to start Claude), the agent processes it supervises, and a loopback IPC endpoint that the
 //! `fleet mcp` shim inside each agent uses to reach the orchestrator.
 
+pub mod account;
 pub mod agent_cli;
 pub mod automemory;
 pub mod checkout;
@@ -697,11 +698,33 @@ impl Node {
                 *self.watching.lock().unwrap() = tasks.into_iter().collect();
             }
             Body::WatchCheck(check) => self.watch_check(*check),
+            Body::ProjectAccounts(guard) => {
+                let mut cfg = self.config.lock().unwrap();
+                if let Err(e) = apply_guard(&mut cfg, &self.data_dir, guard.clone()) {
+                    // Still enforced for this process; node.json is left as it is.
+                    tracing::warn!("could not save the accounts guard: {e:#}");
+                    cfg.account_guard = guard;
+                }
+            }
+            Body::AccountTest(t) => self.account_test(*t),
             other => tracing::warn!("unexpected message for a node: {other:?}"),
         }
     }
 
     fn spawn_agent(self: &Arc<Self>, spawn: SpawnAgent) {
+        // A client's project never runs on this node's own login (the orchestrator's
+        // `accounts`), whatever the orchestrator that sent it knows.
+        let refusal = guard_refusal(&self.config.lock().unwrap().account_guard, &spawn);
+        if let Some(reason) = refusal {
+            tracing::warn!("refusing a run: {reason}");
+            self.event(
+                &spawn.agent_id,
+                &spawn.task_id,
+                &spawn.run_id,
+                AgentEventKind::SpawnFailed { reason },
+            );
+            return;
+        }
         match self.clone_source(&spawn.project) {
             Some((root, url)) => self.prepare_then_spawn(spawn, root, url),
             None => self.start_agent(spawn),
@@ -1252,6 +1275,41 @@ impl Node {
 /// or the tray app every few seconds, and saving it would undo a mapping made in between. The
 /// file is changed under `node.json.lock`, which those writers hold too, and the fresh projects
 /// are adopted into memory under the caller's config lock.
+/// Saves the accounts guard into `node.json` the same way, and adopts the fresh file.
+fn apply_guard(
+    cfg: &mut NodeConfig,
+    data_dir: &Path,
+    guard: Vec<fleet_proto::ProjectAccount>,
+) -> Result<()> {
+    let (fresh, ()) = NodeConfig::update(data_dir, |c| {
+        c.account_guard = guard.clone();
+        Ok(())
+    })?;
+    *cfg = fresh;
+    Ok(())
+}
+
+/// Why the guard refuses `spawn`: its project runs only under named accounts, and the spawn
+/// brings none of them.
+pub fn guard_refusal(guard: &[fleet_proto::ProjectAccount], spawn: &SpawnAgent) -> Option<String> {
+    let g = guard.iter().find(|g| g.project == spawn.project)?;
+    match &spawn.account {
+        Some(a) if g.allowed.iter().any(|n| n == a.name()) => None,
+        Some(a) => Some(format!(
+            "project {} runs only under the Claude account {}, not {}",
+            spawn.project,
+            g.allowed.join(" or "),
+            a.name()
+        )),
+        None => Some(format!(
+            "project {} runs only under the Claude account {}, and this run brought none \
+             (an orchestrator older than accounts?): it does not run on this node's own login",
+            spawn.project,
+            g.allowed.join(" or ")
+        )),
+    }
+}
+
 fn apply_settings(cfg: &mut NodeConfig, data_dir: &Path, settings: &NodeSettings) -> Result<bool> {
     let (fresh, ()) = NodeConfig::update(data_dir, |c| {
         c.settings = Some(settings.clone());
@@ -1285,6 +1343,42 @@ mod tests {
             auth: ClaudeAuth::Default,
             max_agents,
         }
+    }
+
+    #[test]
+    fn a_guarded_project_never_runs_on_the_nodes_own_login() {
+        let guard = vec![fleet_proto::ProjectAccount {
+            project: "client".into(),
+            allowed: vec!["Work".into()],
+        }];
+        let spawn = |project: &str, account: Option<&str>| SpawnAgent {
+            agent_id: "a".into(),
+            task_id: "t".into(),
+            project: project.into(),
+            role: "implementor".into(),
+            prompt: String::new(),
+            append_system_prompt: None,
+            resume_session_id: None,
+            permission_mode: "plan".into(),
+            after_plan_mode: None,
+            model: None,
+            extra_args: vec![],
+            extra_mcp_servers: None,
+            secret_files: vec![],
+            run_id: "r".into(),
+            account: account.map(|n| fleet_proto::RunAccount::Token {
+                name: n.into(),
+                token: "t".into(),
+            }),
+            work_dir: None,
+        };
+        assert!(guard_refusal(&guard, &spawn("client", None)).is_some());
+        assert!(guard_refusal(&guard, &spawn("client", Some("Other"))).is_some());
+        assert!(guard_refusal(&guard, &spawn("client", Some("Work"))).is_none());
+        assert!(
+            guard_refusal(&guard, &spawn("mine", None)).is_none(),
+            "not guarded"
+        );
     }
 
     #[test]

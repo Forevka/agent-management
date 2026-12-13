@@ -18,6 +18,7 @@ import {
 } from '@/components/fx/icons'
 import { EstimateCard, EstimateStatus, estimating, progressLines } from '@/components/fx/estimate'
 import { ExternalBadge } from '@/components/fx/external'
+import { AccountTag } from '@/components/fx/account'
 import type { BoardTask } from '../api'
 import { Loaded, StatusBadge, When, useApi } from '../ui'
 import { FeatureCards } from './Feature'
@@ -236,6 +237,18 @@ export default function BoardPage() {
                                 icon: <CoinIcon />,
                                 value: money(t.cost.usd),
                                 title: `${costLine(t.cost)}\n${COST_NOTE}`,
+                              },
+                            ]
+                          : []),
+                        // Which Claude account it runs under, once projects have accounts.
+                        ...(t.account
+                          ? [
+                              {
+                                icon: null,
+                                value: <AccountTag account={t.account} compact />,
+                                title: t.account.fallback
+                                  ? `${t.account.label}: its project's fallback account`
+                                  : `Claude account: ${t.account.label}`,
                               },
                             ]
                           : []),

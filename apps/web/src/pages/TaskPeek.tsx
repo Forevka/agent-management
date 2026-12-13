@@ -6,6 +6,7 @@ import { Row, Stack, Text } from '@/components/fx/layout'
 import { AttachmentList } from '@/components/fx/attachments'
 import { CheckIcon } from '@/components/fx/icons'
 import { ProjectTag } from '@/components/fx/project'
+import { AccountTag } from '@/components/fx/account'
 import type { TaskDetail as Detail } from '../api'
 import { ActionButton, Loaded, Pre, StatusBadge, When, useApi } from '../ui'
 import { BUILTIN, FINISHED, ItemCard, MessageBox, TaskWait, TicketEstimate, canWait, isOpen } from './TaskDetail'
@@ -79,6 +80,9 @@ export function TaskPeek({ id, onKey }: { id: string; /** Its F-key once known, 
                   ],
                   ['Agent', t.agent ?? '—'],
                   ['Node', t.node ?? '—'],
+                  ...(t.account
+                    ? [['Claude account', <AccountTag account={t.account} />] as [string, ReactNode]]
+                    : []),
                   ['Created', <When at={t.created_at} />],
                   ['Cost', <span title={COST_NOTE}>{costLine(t.cost)}</span>],
                   ...(t.ticket

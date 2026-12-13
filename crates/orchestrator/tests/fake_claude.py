@@ -183,7 +183,16 @@ out({"type": "system", "subtype": "init", "session_id": session, "model": arg("-
      # How long the CLI lets an MCP call run, and stay silent, before aborting it: a plan waits on
      # the owner silently, so both must outlast them.
      "mcp_timeouts": {"call": os.environ.get("MCP_TOOL_TIMEOUT"),
-                      "idle": os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")}})
+                      "idle": os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")},
+     # Which logins it was given (names only, never values): a project's Claude account signs
+     # the run in with exactly one (see the orchestrator's `accounts`).
+     "auth_env": sorted(n for n in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                                    "CLAUDE_CODE_OAUTH_TOKEN") if os.environ.get(n))})
+# A run cut off by its account's usage limit (the e2e's accounts flow): the CLI's own words.
+if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "sk-ant-oat01-exhausted":
+    out({"type": "result", "subtype": "error_during_execution", "is_error": True,
+         "result": "Claude AI usage limit reached|%d" % (time.time() + 7200), "total_cost_usd": 0.0})
+    sys.exit(0)
 # The kit's servers' env as the session sees it: a careless session printing it must not get the
 # values into the transcript.
 out({"type": "mcp_env", "env": {n: s.get("env", {}) for n, s in mcp_servers.items() if n != "fleet"}})

@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Select } from '@/components/ui/select'
 import { EmptyState } from '@/components/ui/empty-state'
 import { TextArea } from '@/components/ui/text-area'
 import { TextField } from '@/components/ui/text-field'
@@ -266,6 +267,15 @@ export function ProjectAgents() {
   )
 }
 
+/** An account's state in a line, for a picker. */
+function accountLine(a: api.ClaudeAccount): string {
+  if (a.kind === 'personal') return "Each node's own login"
+  if (a.state === 'disabled') return 'Disabled'
+  if (a.state === 'failing') return 'Refused its last run: check it on the Integrations page'
+  if (a.limited_until) return a.limited_why === 'credit' ? 'Out of API credit for now' : 'Out of usage for now'
+  return a.kind === 'api_key' ? 'API key' : 'Subscription token'
+}
+
 export function ProjectSettings() {
   const { d, path, reload } = useProject()
   const [saving, setSaving] = useState<string | null>(null)
@@ -354,6 +364,66 @@ export function ProjectSettings() {
           </CardContent>
         </Card>
       </Section>
+
+      {d.claude && (
+        <Section title="Claude accounts">
+          <Card>
+            <CardHeader
+              title="Which Claude subscription this project's work uses"
+              description="Its workers and its planner sign in with the primary account. When the primary is out of usage (or an API key out of credit), the work carries on under the fallback, and goes back to the primary once it has usage again, without telling you. With no fallback, the work waits. The orchestrator, triage and the secretary always use each node's own login. Add accounts on the Integrations page."
+            />
+            <CardContent>
+              <Row gap="3" align="end">
+                <div style={{ width: '14rem' }}>
+                  <Select
+                    size="sm"
+                    label="Primary"
+                    value={String(d.claude.primary)}
+                    disabled={saving === 'accounts'}
+                    onChange={(v) =>
+                      void save('accounts', {
+                        primary: Number(v),
+                        fallback: d.claude?.fallback === Number(v) ? null : d.claude?.fallback ?? null,
+                      })
+                    }
+                    options={d.claude.accounts.map((a) => ({
+                      value: String(a.id),
+                      label: a.label,
+                      description: accountLine(a),
+                      disabled: a.state === 'disabled',
+                    }))}
+                  />
+                </div>
+                <div style={{ width: '14rem' }}>
+                  <Select
+                    size="sm"
+                    label="Fallback"
+                    value={d.claude.fallback == null ? 'none' : String(d.claude.fallback)}
+                    disabled={saving === 'accounts'}
+                    onChange={(v) =>
+                      void save('accounts', {
+                        primary: d.claude?.primary,
+                        fallback: v === 'none' ? null : Number(v),
+                      })
+                    }
+                    options={[
+                      { value: 'none', label: 'None', description: 'Work waits while the primary is out' },
+                      ...d.claude.accounts
+                        .filter((a) => a.id !== d.claude?.primary)
+                        .map((a) => ({
+                          value: String(a.id),
+                          label: a.label,
+                          description: accountLine(a),
+                          disabled: a.state === 'disabled',
+                        })),
+                    ]}
+                  />
+                </div>
+              </Row>
+            </CardContent>
+          </Card>
+        </Section>
+      )}
 
       <Section title="Repository">
         <Card>

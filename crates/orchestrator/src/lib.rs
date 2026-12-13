@@ -8,6 +8,7 @@
 // that are used exactly once.
 #![allow(clippy::type_complexity)]
 
+pub mod accounts;
 pub mod admin;
 pub mod agent_rules;
 pub mod api;

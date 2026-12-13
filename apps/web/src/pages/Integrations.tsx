@@ -19,7 +19,9 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { TextField } from '@/components/ui/text-field'
 import { Page, PageHeader, Row, Stack, Text } from '@/components/fx/layout'
 import { Note } from '@/components/fx/note'
-import { ProjectTag } from '@/components/fx/project'
+import { ProjectColorPicker, ProjectTag } from '@/components/fx/project'
+import { AccountTag } from '@/components/fx/account'
+import { Select } from '@/components/ui/select'
 import * as api from '../api'
 import type { Integration, Integrations as IntegrationsT } from '../api'
 import { Loaded, When, useApi } from '../ui'
@@ -37,6 +39,7 @@ import { Loaded, When, useApi } from '../ui'
 const PATH = '/api/integrations'
 
 const CATEGORIES: { tab: string; id: string; title: string }[] = [
+  { tab: 'Claude', id: 'claude', title: 'Claude accounts' },
   { tab: 'Messaging', id: 'messaging', title: 'Messaging' },
   { tab: 'Trackers', id: 'trackers', title: 'Trackers' },
   { tab: 'Code', id: 'code', title: 'Code' },
@@ -120,14 +123,16 @@ export default function Integrations() {
             `${i.name} ${i.description} ${i.folder ?? ''} ${(i.meta.projects ?? []).map((p) => `${p.slug} ${p.key}`).join(' ')}`
               .toLowerCase()
               .includes(words)
-          const sections = CATEGORIES.filter((c) => tab === 'All' || c.tab === tab)
+          const sections = CATEGORIES.filter((c) => c.id !== 'claude' && (tab === 'All' || c.tab === tab))
             .map((c) => ({ ...c, items: d.integrations.filter((i) => i.category === c.id && keep(i)) }))
             .filter((s) => s.items.length > 0)
-          if (sections.length === 0) {
+          const claude = (tab === 'All' || tab === 'Claude') && (!words || 'claude account subscription token api key'.includes(words))
+          if (sections.length === 0 && !claude) {
             return <EmptyState title="No integration matches" text="Try another name, or another category." />
           }
           return (
             <Stack gap="6">
+              {claude && <ClaudeAccounts open={open} set={set} />}
               {sections.map((s) => (
                 <section key={s.id} className="fx-int-section">
                   <h2 className="fx-int-section__title">{s.title}</h2>
@@ -149,6 +154,306 @@ export default function Integrations() {
         }}
       </Loaded>
     </Page>
+  )
+}
+
+/*
+ * Claude accounts (the orchestrator's `accounts`): the subscriptions a project's work may run
+ * under. Personal is each node's own login; another is a `claude setup-token` token or an API key,
+ * set here once and never shown again. A project picks its primary and fallback on its settings
+ * page. Owner only: the orchestrator cannot add, change or read one.
+ */
+const ACCOUNTS = '/api/accounts'
+
+function accountState(a: api.ClaudeAccount): { label: string; tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger' } {
+  if (a.state === 'disabled') return { label: 'disabled', tone: 'neutral' }
+  if (a.state === 'failing') return { label: 'refused', tone: 'danger' }
+  if (a.limited_until) return { label: a.limited_why === 'credit' ? 'out of credit' : 'out of usage', tone: 'warning' }
+  if (a.kind === 'personal') return { label: "nodes' own login", tone: 'success' }
+  return { label: 'ready', tone: 'success' }
+}
+
+function ClaudeAccounts({ open, set }: { open: string | null; set: (key: string, value: string | null) => void }) {
+  const state = useApi<api.ClaudeAccounts>(ACCOUNTS, 20_000, { keepPrevious: true })
+  const [adding, setAdding] = useState(false)
+  return (
+    <section className="fx-int-section">
+      <Row gap="3" justify="between">
+        <h2 className="fx-int-section__title">Claude accounts</h2>
+        <Button size="sm" variant={adding ? 'secondary' : 'primary'} onClick={() => setAdding(!adding)}>
+          {adding ? 'Cancel' : 'Add an account'}
+        </Button>
+      </Row>
+      <Text size="1" tone="muted">
+        The subscriptions a project's work may run under: a project picks a primary and a fallback on its settings page,
+        and its work switches between them as their limits come and go. The orchestrator, triage and the secretary always
+        use each node's own login.
+      </Text>
+      {adding && (
+        <AddAccount
+          done={() => {
+            setAdding(false)
+            void state.reload()
+          }}
+        />
+      )}
+      <Loaded state={state}>
+        {(d) => (
+          <div className="fx-int-grid">
+            {d.accounts.map((a) => {
+              const s = accountState(a)
+              const key = `account-${a.id}`
+              const uses = [
+                ...a.primary_of.map((p) => `${p} (primary)`),
+                ...a.fallback_of.map((p) => `${p} (fallback)`),
+              ]
+              return (
+                <div key={a.id} className="fx-int-row" data-open={open === key || undefined}>
+                  <div className="fx-int-row__main">
+                    <span className="fx-int-logo" aria-hidden="true">
+                      <Icon icon={BrainCircuitIcon} size={18} />
+                    </span>
+                    <span className="fx-int-row__text">
+                      <span className="fx-int-row__name">
+                        <AccountTag account={{ name: a.name, label: a.label, color: a.color, fallback: false }} />
+                      </span>
+                      <span className="fx-int-row__desc">
+                        {a.kind === 'personal'
+                          ? "Each node's own claude login"
+                          : `${a.kind === 'api_key' ? 'API key' : 'Subscription token'} · ${uses.length ? uses.join(', ') : 'no project uses it'}`}
+                      </span>
+                      <Row gap="2">
+                        <Badge tone={s.tone} dot>
+                          {s.label}
+                        </Badge>
+                        {a.limited_until && (
+                          <Text size="1" tone="muted">
+                            until <When at={a.limited_until} />
+                          </Text>
+                        )}
+                        {a.five_hour != null && (
+                          <Text size="1" tone="muted">
+                            5h {Math.round(a.five_hour * 100)}%{a.seven_day != null ? ` · week ${Math.round(a.seven_day * 100)}%` : ''}
+                          </Text>
+                        )}
+                      </Row>
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-expanded={open === key}
+                      onClick={() => set('open', open === key ? null : key)}
+                    >
+                      Manage
+                    </Button>
+                  </div>
+                  {open === key && <ManageAccount a={a} reload={() => void state.reload()} />}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </Loaded>
+    </section>
+  )
+}
+
+function AddAccount({ done }: { done: () => void }) {
+  const [kind, setKind] = useState<'token' | 'api_key'>('token')
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState<string | null>(null)
+  return (
+    <form
+      className="fx-int-manage"
+      onSubmit={(e) => {
+        e.preventDefault()
+        const f = new FormData(e.currentTarget)
+        setBusy(true)
+        setFailed(null)
+        api
+          .act(ACCOUNTS, 'create', {
+            name: f.get('name'),
+            kind,
+            secret: f.get('secret'),
+            label: f.get('label'),
+          })
+          .then(done, (err) => setFailed(err instanceof Error ? err.message : String(err)))
+          .finally(() => setBusy(false))
+      }}
+    >
+      <Row gap="3" align="end">
+        <div style={{ width: '12rem' }}>
+          <TextField name="name" label="Name" placeholder="Work" size="sm" required />
+        </div>
+        <div style={{ width: '12rem' }}>
+          <Select
+            size="sm"
+            label="Kind"
+            value={kind}
+            onChange={(v) => setKind(v === 'api_key' ? 'api_key' : 'token')}
+            options={[
+              { value: 'token', label: 'Subscription token', description: 'From claude setup-token' },
+              { value: 'api_key', label: 'API key', description: 'sk-ant-…, billed per use' },
+            ]}
+          />
+        </div>
+        <div style={{ width: '10rem' }}>
+          <TextField name="label" label="Label" placeholder="On cards" size="sm" optional />
+        </div>
+      </Row>
+      <TextField
+        name="secret"
+        label={kind === 'api_key' ? 'API key' : 'Token'}
+        type="password"
+        autoComplete="off"
+        size="sm"
+        required
+        hint="Sent once, kept sealed, never shown again. Run claude setup-token signed in to that subscription to get a token."
+      />
+      {failed && (
+        <Text size="1" tone="danger">
+          {failed}
+        </Text>
+      )}
+      <Row>
+        <Button type="submit" size="sm" loading={busy}>
+          Add
+        </Button>
+      </Row>
+    </form>
+  )
+}
+
+function ManageAccount({ a, reload }: { a: api.ClaudeAccount; reload: () => void }) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [failed, setFailed] = useState<string | null>(null)
+  const [test, setTest] = useState<{ result: string; detail?: string; node?: string; source?: string | null } | null>(null)
+  const run = async (key: string, f: () => Promise<unknown>) => {
+    setBusy(key)
+    setFailed(null)
+    try {
+      await f()
+      reload()
+    } catch (e) {
+      setFailed(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+  const update = (body: Record<string, unknown>) => api.act(ACCOUNTS, 'update', { id: a.id, ...body })
+  return (
+    <div className="fx-int-manage">
+      {a.last_error && a.state === 'failing' && <Note tone="danger">{a.last_error}</Note>}
+      <ProjectColorPicker
+        name={`account-color-${a.id}`}
+        key={a.color}
+        value={a.color}
+        busy={busy === 'color'}
+        onPick={(color) => void run('color', () => update({ color }))}
+      />
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          const f = new FormData(e.currentTarget)
+          void run('save', () =>
+            update({
+              label: f.get('label'),
+              sessions: f.get('sessions'),
+              window_minutes: Number(f.get('window_minutes') || 0),
+              ...(a.kind !== 'personal' && String(f.get('secret') ?? '').trim()
+                ? { secret: f.get('secret') }
+                : {}),
+            }),
+          )
+        }}
+      >
+        <Stack gap="2">
+          <Row gap="3" align="end">
+            <div style={{ width: '10rem' }}>
+              <TextField name="label" label="Label" defaultValue={a.label} size="sm" />
+            </div>
+            <div style={{ width: '12rem' }}>
+              <TextField
+                name="sessions"
+                label="Roadmap windows"
+                placeholder="07:00,12:00,17:00"
+                defaultValue={a.sessions ?? ''}
+                size="sm"
+                optional
+              />
+            </div>
+            <div style={{ width: '8rem' }}>
+              <TextField
+                name="window_minutes"
+                label="Minutes each"
+                placeholder="300"
+                defaultValue={a.window_minutes ? String(a.window_minutes) : ''}
+                size="sm"
+                optional
+              />
+            </div>
+          </Row>
+          {a.kind !== 'personal' && (
+            <TextField
+              name="secret"
+              label={a.kind === 'api_key' ? 'Replace the API key' : 'Replace the token'}
+              type="password"
+              autoComplete="off"
+              size="sm"
+              optional
+            />
+          )}
+          <Row gap="2">
+            <Button type="submit" size="sm" variant="secondary" loading={busy === 'save'}>
+              Save
+            </Button>
+            {a.kind !== 'personal' && (
+              <>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={busy === 'test'}
+                  onClick={() =>
+                    void run('test', async () => setTest(await api.act(ACCOUNTS, 'test', { id: a.id })))
+                  }
+                >
+                  Test
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={busy === 'state'}
+                  onClick={() => void run('state', () => update({ disabled: a.state !== 'disabled' }))}
+                >
+                  {a.state === 'disabled' ? 'Enable' : 'Disable'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={busy === 'delete'}
+                  onClick={() => void run('delete', () => api.act(ACCOUNTS, 'delete', { id: a.id }))}
+                >
+                  Remove
+                </Button>
+              </>
+            )}
+          </Row>
+        </Stack>
+      </form>
+      {test && (
+        <Note tone={test.result === 'ok' ? 'success' : 'danger'}>
+          {test.result === 'ok' ? 'It works' : 'It failed'}
+          {test.node ? ` on ${test.node}` : ''}
+          {test.source ? ` (signed in with ${test.source})` : ''}
+          {test.detail ? `: ${test.detail}` : ''}
+        </Note>
+      )}
+      {failed && (
+        <Text size="1" tone="danger">
+          {failed}
+        </Text>
+      )}
+    </div>
   )
 }
 
