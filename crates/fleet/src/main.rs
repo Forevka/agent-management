@@ -81,7 +81,8 @@ enum Cmd {
     #[command(subcommand)]
     Agent(fleet_node::agent_cli::AgentCmd),
     /// Join one of your own Claude Code sessions to the fleet (run from inside it): `join`, then
-    /// `scope`, `leave [--handoff]`; `setup` installs the prompt hook once.
+    /// `status --wait` for your approval, `scope`, `leave [--handoff]`; `setup` installs the
+    /// prompt hook once.
     #[command(subcommand)]
     Session(fleet_node::session_cli::SessionCmd),
     /// MCP server for an agent session (started by Claude Code, speaks JSON-RPC on stdio).
@@ -141,10 +142,16 @@ fn main() -> Result<()> {
 }
 
 fn real_main() -> Result<()> {
-    let cli = parse(
-        std::env::var("FLEET_ROLE").ok().as_deref(),
-        std::env::args_os().collect(),
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // A fleet run's role, or one of the owner's own joined sessions' (`fleet agent` inside Claude
+    // Code without a run's token): help then shows only what that session may use.
+    let role = fleet_node::agent_cli::help_role(
+        std::env::var("FLEET_ROLE").ok(),
+        std::env::var("FLEET_IPC_TOKEN").is_ok_and(|t| !t.is_empty()),
+        std::env::var_os("CLAUDECODE").is_some_and(|v| !v.is_empty()),
+        &args,
     );
+    let cli = parse(role.as_deref(), args);
     // Logs go to stderr: for `fleet mcp`, stdout is the protocol channel.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

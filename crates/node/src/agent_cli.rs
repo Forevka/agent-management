@@ -2277,6 +2277,27 @@ async fn attach_file(
     Ok(0)
 }
 
+/// The help role of one of the owner's own Claude Code sessions joined with `fleet session join`
+/// (it has no `FLEET_ROLE`: `fleet` takes it for one when run inside Claude Code without a fleet
+/// run's token).
+pub const SESSION_ROLE: &str = "session";
+
+/// The help role for a `fleet` command line: the node's `FLEET_ROLE` for a fleet run; else, for
+/// `fleet agent ...` run inside Claude Code (`CLAUDECODE`) without a run's token, a joined session
+/// of the owner's ([`SESSION_ROLE`]); else none (a person at a shell sees everything).
+pub fn help_role(
+    fleet_role: Option<String>,
+    has_token: bool,
+    in_claude_code: bool,
+    args: &[std::ffi::OsString],
+) -> Option<String> {
+    if let Some(r) = fleet_role.filter(|r| !r.trim().is_empty()) {
+        return Some(r);
+    }
+    let agent = args.get(1).is_some_and(|a| a == "agent");
+    (agent && !has_token && in_claude_code).then(|| SESSION_ROLE.to_owned())
+}
+
 /// Whether a session of `role` is shown the `fleet agent` command at `path` ("feed share") in
 /// its help.
 ///
@@ -2286,6 +2307,7 @@ async fn attach_file(
 /// `propose-reply`, `tasks` and `projects` on 2026-12-01. Keep it in step with the gates there.
 fn shown(role: &str, path: &str) -> bool {
     use crate::skill::{FEATURE_ROLE, PLANNER_ROLE, RETRO_ROLE, SECRETARY_ROLE, TRIAGE_ROLE};
+    // Keep in step with `SESSION_ASKS` below and the orchestrator's `sessions::gate`.
     // A feature owner's own, besides a worker's (the orchestrator's `features::TOOLS`).
     const FEATURE: &[&str] = &[
         "feature candidates",
@@ -2397,6 +2419,70 @@ fn shown(role: &str, path: &str) -> bool {
         "deliver",
         "read-attachment",
     ];
+    // A joined session of the owner's: what it does directly (reads, its own task's work, its
+    // own task's ticket; `tell` reaches the orchestrator directly, another agent with a tap).
+    const SESSION: &[&str] = &[
+        "milestones",
+        "done",
+        "skip",
+        "ask",
+        "close-question",
+        "link",
+        "external",
+        "attach",
+        "detach",
+        "attachments",
+        "tell",
+        "post",
+        "complete",
+        "feed read",
+        "feed search",
+        "memory retain",
+        "memory recall",
+        "memory reflect",
+        "memory banks",
+        "workflow list",
+        "wake set",
+        "wake list",
+        "wake cancel",
+        "jira issue",
+        "jira search",
+        "jira sprint",
+        "jira check",
+        "jira comment",
+        "jira transition",
+        "people",
+        "tasks",
+        "task-log",
+        "db",
+        "projects",
+        "agents",
+        "item",
+        "standing list",
+        "roadmap show",
+        "roadmap sync",
+        "feature list",
+        "feature show",
+        "propose-reply",
+        "propose-task",
+        "deliver",
+        "read-attachment",
+        "estimate revise",
+    ];
+    // What a joined session may ask for, each asking the owner on a card first (`asked the owner
+    // (Q-n)`), besides every `admin` command.
+    const SESSION_ASKS: &[&str] = &[
+        "create-task",
+        "send-to-task",
+        "stop-task",
+        "feed share",
+        "jira create",
+        "jira update",
+        "standing add",
+        "standing remove",
+        "roadmap estimate",
+        "feature start",
+    ];
     // The orchestrator has every command but the other sessions' own and a task's own lifecycle,
     // which its standing session has none of: it answers the owner with `reply`.
     const NOT_BRAIN: &[&str] = &[
@@ -2422,6 +2508,11 @@ fn shown(role: &str, path: &str) -> bool {
         "watch",
     ];
     match role {
+        // One of the owner's own sessions, joined (the orchestrator's `sessions::gate`): reads
+        // and its own task's work, plus what asks the owner first.
+        SESSION_ROLE => {
+            SESSION.contains(&path) || SESSION_ASKS.contains(&path) || path.starts_with("admin ")
+        }
         SECRETARY_ROLE => READS.contains(&path) || SECRETARY.contains(&path),
         RETRO_ROLE => READS.contains(&path) || RETRO.contains(&path),
         PLANNER_ROLE => PLANNER.contains(&path),
@@ -2454,8 +2545,10 @@ pub fn for_role(cli: clap::Command, role: Option<&str>) -> clap::Command {
         crate::skill::RETRO_ROLE,
         crate::skill::PLANNER_ROLE,
         crate::skill::TRIAGE_ROLE,
+        SESSION_ROLE,
     ]
     .contains(&role.as_str());
+    let session = role == SESSION_ROLE;
     let roots: Vec<String> = cli
         .get_subcommands()
         .map(|c| c.get_name().to_owned())
@@ -2466,8 +2559,9 @@ pub fn for_role(cli: clap::Command, role: Option<&str>) -> clap::Command {
         .before_help("In an agent session, `fleet agent help` lists what you can do.");
     for name in roots {
         // A worker reads its task's secrets with `fleet secret`; nothing else of the node's is
-        // a session's.
-        let keep = name == "agent" || (worker && name == "secret");
+        // a session's. One of the owner's own sessions keeps its own `fleet session` commands.
+        let keep =
+            name == "agent" || (worker && name == "secret") || (session && name == "session");
         cli = cli.mut_subcommand(&name, |c| c.hide(!keep));
     }
     cli.mut_subcommand("agent", |agent| {
@@ -2475,9 +2569,19 @@ pub fn for_role(cli: clap::Command, role: Option<&str>) -> clap::Command {
             .get_subcommands()
             .map(|c| c.get_name().to_owned())
             .collect();
+        let asks = if session {
+            " As one of the owner's own sessions you read freely and work on your own task; these \
+             ask the owner on a card first and answer \"asked the owner (Q-n)\": create-task, \
+             send-to-task, stop-task, feed share, jira create/update, standing add/remove, \
+             roadmap estimate, feature start, every admin command but `admin show`, `tell` to \
+             another agent than the orchestrator, `link`/`external`/`attach --url`/`detach` on \
+             another task, and a comment or move of a ticket not your own task's."
+        } else {
+            ""
+        };
         let mut agent = agent.before_help(format!(
             "Your commands (role: {role}). `fleet agent help <command>` shows one in full, e.g. \
-             `fleet agent help ask` or `fleet agent help feed read`."
+             `fleet agent help ask` or `fleet agent help feed read`.{asks}"
         ));
         for name in names {
             agent = agent.mut_subcommand(&name, |c| {
@@ -2588,6 +2692,63 @@ mod tests {
     fn lists(help: &str, name: &str) -> bool {
         help.lines()
             .any(|l| l.split_whitespace().next() == Some(name))
+    }
+
+    /// One of the owner's own joined sessions (no `FLEET_ROLE`, no run's token, inside Claude
+    /// Code) sees its reads and own task's work, what asks the owner first, and says which those
+    /// are; never the brain's machinery or another session's.
+    #[test]
+    fn a_joined_session_sees_its_commands_and_what_asks_first() {
+        let args = |a: &[&str]| -> Vec<std::ffi::OsString> { a.iter().map(Into::into).collect() };
+        assert_eq!(
+            help_role(None, false, true, &args(&["fleet", "agent", "tasks"])).as_deref(),
+            Some(SESSION_ROLE)
+        );
+        assert_eq!(
+            help_role(None, true, true, &args(&["fleet", "agent"])),
+            None
+        );
+        assert_eq!(
+            help_role(None, false, false, &args(&["fleet", "agent"])),
+            None
+        );
+        assert_eq!(
+            help_role(None, false, true, &args(&["fleet", "node"])),
+            None
+        );
+        assert_eq!(
+            help_role(
+                Some("implementor".into()),
+                false,
+                true,
+                &args(&["fleet", "agent"])
+            )
+            .as_deref(),
+            Some("implementor")
+        );
+        let h = help(Some(SESSION_ROLE), &["agent"]);
+        assert!(h.contains("ask the owner on a card first"), "{h}");
+        for mine in [
+            "tasks",
+            "task-log",
+            "db",
+            "complete",
+            "link",
+            "create-task",
+            "stop-task",
+        ] {
+            assert!(lists(&h, mine), "{mine}: {h}");
+        }
+        for not in [
+            "reply",
+            "secretary-note",
+            "watch",
+            "workflow-finish",
+            "settle",
+            "todo",
+        ] {
+            assert!(!lists(&h, not), "{not}: {h}");
+        }
     }
 
     /// Each session sees its own commands and nothing it would be refused; a person at a shell

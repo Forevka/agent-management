@@ -269,8 +269,10 @@ fn gap(args: &Value) -> Result<String> {
     Ok(gap.to_owned())
 }
 
-/// `fleet agent db "<select ...>" --gap "..."`: the brain's read (see the module's notes).
-pub async fn read(o: &Orchestrator, args: &Value) -> Result<String> {
+/// `fleet agent db "<select ...>" --gap "..."`: the brain's read, or a joined session's of the
+/// owner's (see the module's notes). `actor` is who the audit names: `orchestrator (brain)`, or
+/// `owner (via session F-n)`.
+pub async fn read(o: &Orchestrator, args: &Value, actor: &str) -> Result<String> {
     ensure!(
         o.cfg.brain_db_read,
         "the database read is turned off on this fleet (FLEET_BRAIN_DB_READ)"
@@ -299,21 +301,22 @@ pub async fn read(o: &Orchestrator, args: &Value) -> Result<String> {
         Ok((rows, more)) => json!({"gap": gap, "sql": sql, "rows": rows.len(), "more": more}),
         Err(e) => json!({"gap": gap, "sql": sql, "error": clip(e, 300)}),
     };
-    o.audit("orchestrator (brain)", "brain.db_read", detail)
-        .await;
+    o.audit(actor, "brain.db_read", detail).await;
     let (rows, more) = outcome.map_err(anyhow::Error::msg)?;
     Ok(render(&rows, more, &secrets, &gap, &o.cfg.brain_project))
 }
 
-/// The secret values the vault holds one by one: the secrets manager's, nodes' Claude logins and
-/// bots' tokens (the kit's MCP configs are sealed whole, and denied with their table). None of
-/// their tables or columns is readable, but a value can also turn up in text an agent or a tool
-/// wrote, and what a read returns leaves here without any of them as they are. Fails closed: a
-/// value that cannot be decrypted fails the read rather than being left in.
-async fn vault_values(o: &Orchestrator) -> Result<Vec<String>> {
+/// The secret values the vault holds one by one: the secrets manager's, nodes' Claude logins,
+/// projects' Claude accounts' tokens and keys, and bots' tokens (the kit's MCP configs are sealed
+/// whole, and denied with their table). None of their tables or columns is readable, but a value
+/// can also turn up in text an agent or a tool wrote, and what a read returns leaves here without
+/// any of them as they are. Also what a joined session's transcript loses (`sessions`). Fails
+/// closed: a value that cannot be decrypted fails the read rather than being left in.
+pub(crate) async fn vault_values(o: &Orchestrator) -> Result<Vec<String>> {
     let sealed: Vec<Vec<u8>> = sqlx::query_scalar(
         "select value from secret_items
          union all select auth_secret from nodes where auth_secret is not null
+         union all select secret from claude_accounts where secret is not null
          union all select token from bots",
     )
     .fetch_all(&o.db)

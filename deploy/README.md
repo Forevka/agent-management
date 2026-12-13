@@ -663,15 +663,22 @@ their length in minutes): its projects' tickets are planned in those, separately
 
 A Claude Code session you opened yourself on a machine that runs a node can join
 the fleet: tell it to run `fleet session join` (the node's `fleet` must be on its
-`PATH`, as the Windows installer puts it). You approve the join on a card in the
-fleet's own "needs you" or on the web; the card shows four letters the session
-printed. From then on that session speaks to the fleet with the orchestrator's
-powers on a task of its own, and its work shows on the task's page. Run
-`fleet session setup` once per machine to install the prompt hook, so what the
-fleet writes to a joined session shows when you send your next message (sessions
-started before it see messages only with their fleet commands). `fleet session
-leave --handoff` has the fleet finish the task by resuming the same session once
-you close the window. Nothing to configure on the orchestrator.
+`PATH`, as the Windows installer puts it, and Claude Code must be its native build:
+on Windows `claude.exe`, not an npm install, which runs as `node.exe`). The command
+prints four letters and ends; you approve the join on a card in the fleet's own
+"needs you" or on the web, which shows those letters, the folder and the process
+that asked, and the session waits for your answer with `fleet session status
+--wait`. From then on that session reads the fleet and works on a task of its own,
+and its work shows on the task's page; whatever it does to other tasks or tickets
+asks you on a card first. (The node tells your session apart by its process tree,
+which another process of your Windows user could imitate: your approval is what
+makes it yours.) Run `fleet session setup` once per machine to install the prompt
+hook, so what the fleet writes to a joined session shows when you send your next
+message (sessions started before it see messages only with their fleet commands).
+`fleet session leave --handoff` has the fleet finish the task by resuming the same
+session once you close the window. `fleet session` talks only to the node that
+wrote `ipc.json` in its data folder (`FLEET_DATA_DIR`). Nothing to configure on
+the orchestrator.
 
 ### The Jira page
 

@@ -77,27 +77,56 @@ below is one release. How to add to this file is in `CLAUDE.md`
 - **Nodes update themselves to this release.** A project's own account needs it: an older node is
   given only runs on its own login.
 - **Your own Claude Code sessions can join the fleet.** Tell a session you opened yourself to run
-  `fleet session join`, and approve it on the card in the fleet's "needs you" (or on the web).
-  The card shows the machine, the folder and four letters the session printed.
-  - A joined session speaks to the fleet with the orchestrator's powers. It reads the database
-    and any task, starts, stops and messages tasks, and moves tickets. Admin changes stay
-    proposals you approve. The orchestrator's own Telegram replies, secretary notes, habits and
-    wakeup scripts stay its own.
+  `fleet session join`. It prints four letters the node made up and ends; approve it on the card in
+  the fleet's "needs you" (or on the web), which shows the machine, the folder, the four letters,
+  the `claude` process (pid and executable) and the chain of processes that asked. The session
+  then runs `fleet session status --wait`, which waits up to 100 seconds for your answer (again
+  until it comes; a join lasts 9 minutes). At most one join waits per session and two per machine.
+  - **What it may do is narrow.** Directly, it reads: the database (`fleet agent db`, audited as
+    `owner (via session F-n)`), logs and any task. On its own task it links merge requests, keeps
+    its checklist, completes it, and comments on and moves that task's own ticket (one you or the
+    orchestrator linked, or its roadmap ticket).
+  - **Anything that touches other work asks you first.** Creating, stopping or messaging other
+    tasks, `tell` to another agent, a comment or move of another ticket, admin proposals and
+    `admin link` put a one-tap card in front of you; the command answers "asked the owner
+    (Q-n)". **Do it** performs exactly the call asked, audited `owner (via session F-n)`;
+    **Refuse** tells the session.
+  - Why: the node tells your session apart by its process ancestry, which a process of the same
+    Windows user can forge. So a joined session is treated as a capability that could be
+    borrowed: a strong hint plus your approval of the join, and of each action beyond its own
+    task, never an identity on its own. The orchestrator's own Telegram replies, secretary notes,
+    habits, wakeup scripts and watches are never a session's.
   - It works on a task of its own, with no plan to approve. `fleet session scope --title "..."`,
-    `--ticket KEY` or `--task F-n` say what it works on; `--task` takes over an existing task
-    and closes its fleet run first. A project the fleet does not have is asked of you.
-  - Its work is accounted like a fleet run: the node follows its transcript from the join on,
-    so its messages and tokens show on the task's page. There is no cost, since an interactive
+    `--ticket KEY` or `--task F-n` say what it works on. Taking over a fleet task, or making a
+    ticket the session's own, asks you first (a task a session of yours left waiting does not);
+    the take-over completes once the task's fleet run has stopped (scope again a moment later). A
+    task it moves on from is never deleted: one it took over goes back to its agent, and only the
+    empty placeholder made at the join goes (kept, finished, if it holds links, a checklist or
+    attachments). A project the fleet does not have is asked of you. At most three of a session's
+    requests wait for you at once, and everything it sends loses every secret the vault holds.
+  - Leaving (or a stop) gives a task that is over back to its agent; one still open waits for you.
+  - Its work is accounted like a fleet run: the node follows its transcript from the join on (only
+    a real file under your Claude config's `projects/` folder, never a link), so its messages and
+    tokens show on the task's page. Every secret value the vault holds is taken out of each line
+    on arrival, and long lines are cut as a fleet run's are. There is no cost, since an interactive
     transcript reports none.
-  - What the fleet writes to its task comes back with its next fleet command. Run
-    `fleet session setup` once per machine to have it shown with your next message too.
-  - `fleet session leave` leaves the task waiting for you; a message to it starts nothing.
-    `fleet session leave --handoff` has a worker resume the same session on that machine, in
-    the session's folder, once you close the window.
-  - Only your own sessions can join. The node checks the process tree, and refuses anything
-    running under one of its own sessions or watch checks.
+  - What the fleet writes to its task comes back with its next fleet command. Only your own words
+    are marked as yours; everything else (the orchestrator, agents, feeds) comes quoted as data.
+    Workers cannot write to a session. Run `fleet session setup` once per machine to have it shown
+    with your next message too. `fleet agent --help` in a joined session lists its own commands and
+    which of them ask you first.
+  - `fleet session leave` leaves the task waiting for you with no agent; a message to it starts
+    nothing. Stopping the task ends the session's join the same way. `fleet session leave
+    --handoff` has a worker resume the same session on that machine, in the session's folder (only
+    inside the project's checkout, and only for that run), once you close the window.
+  - Only your own sessions can join, from Claude Code's native build (on Windows `claude.exe`; an
+    npm install runs as `node.exe` and cannot). The node refuses anything running under one of its
+    own sessions or watch checks. `fleet session` talks only to the node process that wrote
+    `ipc.json` (it checks who listens on that port).
 - **Migration 0051** adds `owner_sessions`. After a rollback, joins stop working: the older
-  release doesn't ask nodes for them. Nothing else changes.
+  release doesn't ask nodes for them. A task a session left has no agent, and your session's id is
+  never written into a task until a hand-off, so the older release cannot resume your interactive
+  session as a worker.
 - **Nodes update themselves to this release.** Joining needs it (the new `fleet session` command
   and the node's side of it).
 

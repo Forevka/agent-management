@@ -264,11 +264,15 @@ impl Orchestrator {
                 Body::AgentEvent(ev) => self.agent_event(peer, ev).await?,
                 Body::RunPartial(p) => crate::live::partial(self, p),
                 Body::AccountTested(t) => crate::accounts::tested(t),
-                // One of the owner's own sessions asks to join, or left (see `sessions`).
+                // One of the owner's own sessions asks to join, or left (see `sessions`). Both off
+                // the event loop: a join posts the owner's card, a leave may start a run.
                 Body::SessionJoin(j) => {
-                    if let Err(e) = crate::sessions::join(self, peer, *j).await {
-                        tracing::warn!("a session's join failed: {e:#}");
-                    }
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::sessions::join(&this, peer, *j).await {
+                            tracing::warn!("a session's join failed: {e:#}");
+                        }
+                    });
                 }
                 Body::SessionLeft(l) => {
                     let this = self.clone();
@@ -338,6 +342,9 @@ impl Orchestrator {
             .fetch_all(&self.db)
             .await?;
             self.runs_lost(&ended, "its node restarted").await;
+            // The owner's sessions bound through it went with its memory: their tasks wait for
+            // them (see `sessions`).
+            crate::sessions::node_restarted(self, &id).await;
             let cancelled: Vec<crate::model::HumanItemRow> = sqlx::query_as(
                 "update human_items set state = 'cancelled' where node_id = $1 and state = 'open' and kind in ('plan','question','permission') returning *",
             )
@@ -489,11 +496,16 @@ impl Orchestrator {
             .await?;
         // A run we think is alive that the node no longer has has ended, and its exit event was
         // lost. Runs dispatched in the last minute are spared: this report may predate the spawn.
-        let ended: Vec<TaskRow> = sqlx::query_as(
+        // So is a joined session of the owner's, which no node process runs: the node lists it as
+        // long as it is bound, but an older node, or a report that crossed the binding on the
+        // link, must not end it; its leaving is told by `SessionLeft` (see `sessions`).
+        let ended: Vec<TaskRow> = sqlx::query_as(&format!(
             "update tasks set running = false where node_id = $1 and running
              and not (coalesce(run_id, '') = any($2)) and coalesce(dispatched_at, now()) < now() - interval '60 seconds'
+             and not {}
              returning *",
-        )
+            crate::sessions::IS_SESSION_RUN
+        ))
         .bind(&id)
         .bind(&info.running_runs)
         .fetch_all(&self.db)
@@ -554,6 +566,14 @@ impl Orchestrator {
                 }
             }
             AgentEventKind::Output { json } => {
+                // A joined session's transcript comes from the owner's own window, which the node
+                // does not redact (it has no secrets of the session's to know): every vault value
+                // is taken out here, before anything keeps or reads the line (see `sessions`).
+                let json = if crate::sessions::is_session_agent(&agent_id) {
+                    crate::sessions::clean_line(self, json).await
+                } else {
+                    json
+                };
                 // What the agent says in its own words, kept while the owner waits for an
                 // answer (cheap checks first: most lines are tool traffic, not speech).
                 // Cheap checks first, and no exact punctuation: whether a line is written

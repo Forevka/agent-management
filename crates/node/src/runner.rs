@@ -30,8 +30,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Node, automemory, config::NodeConfig, secrets, tools};
 
-/// Forwarded output lines are capped so one huge tool result cannot exceed the frame limit.
-const MAX_LINE: usize = 512 * 1024;
 /// MCP tool calls normally time out quickly; the permission tool waits for a human, possibly
 /// for hours, so the agent's MCP client must wait far longer (one week, in ms).
 const MCP_TOOL_TIMEOUT_MS: &str = "604800000";
@@ -348,11 +346,11 @@ pub fn start(
     } else if let Some(dir) = spawn
         .work_dir
         .as_deref()
-        .map(PathBuf::from)
-        .filter(|d| d.is_dir())
+        .and_then(|d| hand_off_dir(Path::new(d), &project_dir, data_dir))
     {
         // A joined session handed off to the fleet resumes where it was working (the
-        // orchestrator sets this only from that session's own folder).
+        // orchestrator sets this only from that session's own folder, for the run that resumes
+        // it), checked again here: only a folder of the project's checkout.
         dir
     } else {
         project_dir.clone()
@@ -998,15 +996,39 @@ impl LiveBlock {
     }
 }
 
-fn truncate(line: &mut String) {
-    if line.len() > MAX_LINE {
-        let mut cut = MAX_LINE;
-        while !line.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        line.truncate(cut);
-        line.push_str("…[truncated]");
+/// The folder a handed-off session's run may work in: `dir` if it is the project's checkout or a
+/// folder inside it, and neither holds the node's data folder nor lies in it (unless the checkout
+/// itself does, as a clone root may), nor is a home folder; `None` otherwise, and the run works in
+/// the project's root. Compared resolved, so `..` and links cannot step outside; handed on as
+/// given, since a resolved Windows path (`\\?\`) is not one to start Claude in.
+fn hand_off_dir(dir: &Path, project_dir: &Path, data_dir: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(dir).ok()?;
+    let project = std::fs::canonicalize(project_dir).ok()?;
+    if !real.is_dir() || !real.starts_with(&project) {
+        return None;
     }
+    if let Ok(data) = std::fs::canonicalize(data_dir)
+        && (data.starts_with(&real) || (real.starts_with(&data) && !project.starts_with(&data)))
+    {
+        return None;
+    }
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    };
+    if let Some(home) = home.and_then(|h| std::fs::canonicalize(h).ok())
+        && real == home
+    {
+        return None;
+    }
+    Some(dir.to_path_buf())
+}
+
+/// Forwarded output lines are capped so one huge tool result cannot exceed the frame limit (the
+/// rule a joined session's lines are held to as well, on the orchestrator).
+fn truncate(line: &mut String) {
+    fleet_proto::redact::truncate_line(line);
 }
 
 pub(crate) fn sanitize(s: &str) -> String {
@@ -1038,6 +1060,41 @@ pub fn random_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hand_off_folder_is_only_one_inside_the_checkout() {
+        let root = std::env::temp_dir().join(format!("fleet-ho-{}", random_token()));
+        let project = root.join("repo");
+        let sub = project.join("sub");
+        let data = root.join("data");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(hand_off_dir(&sub, &project, &data), Some(sub.clone()));
+        assert_eq!(
+            hand_off_dir(&project, &project, &data),
+            Some(project.clone())
+        );
+        assert_eq!(
+            hand_off_dir(&data, &project, &data),
+            None,
+            "the data folder"
+        );
+        assert_eq!(
+            hand_off_dir(&root, &project, &data),
+            None,
+            "above the checkout"
+        );
+        assert_eq!(
+            hand_off_dir(&sub.join("..").join("..").join("data"), &project, &data),
+            None,
+            "no climbing out"
+        );
+        assert_eq!(hand_off_dir(&root.join("gone"), &project, &data), None);
+        // A checkout that holds the data folder: its data folder is still not a place to work.
+        let wide = root.clone();
+        assert_eq!(hand_off_dir(&data, &wide, &data), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn spawn() -> SpawnAgent {
         SpawnAgent {

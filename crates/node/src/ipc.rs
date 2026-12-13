@@ -43,8 +43,8 @@ pub async fn serve(node: Arc<Node>) -> Result<SocketAddr> {
                 Ok((stream, peer)) => {
                     let node = node.clone();
                     let caller = crate::session::Caller {
-                        server_port: addr.port(),
-                        peer_port: peer.port(),
+                        client: peer,
+                        server: addr,
                     };
                     tokio::spawn(async move {
                         if let Err(e) = handle(node, stream, caller).await {

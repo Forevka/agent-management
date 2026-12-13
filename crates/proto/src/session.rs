@@ -24,9 +24,14 @@ pub struct SessionJoin {
     /// Claude Code's own session id and transcript file, when the node found them.
     pub session_id: Option<String>,
     pub transcript_path: Option<String>,
-    /// Four letters the session printed, shown on the approval card so the owner can tell their
-    /// session from anything else asking.
+    /// Four letters the node made up for this request and handed the session to print, shown on
+    /// the approval card so the owner can tell their session from anything else asking. Never
+    /// the session's own choice: a code a process picks proves nothing.
     pub code: String,
+    /// The `claude` process's executable name, and the process chain from the asking command up
+    /// to it (`name (pid)`, nearest first), for the card.
+    pub exe: String,
+    pub chain: Vec<String>,
 }
 
 /// Orchestrator -> node: the owner's decision on a join, or a change of what an approved session
@@ -50,9 +55,10 @@ pub struct SessionEnd {
     pub reason: String,
 }
 
-/// Node -> orchestrator: an approved session left (`fleet session leave`), or its `claude`
-/// process exited. A hand-off is asked for with `handoff`, and done once `exited` says the
-/// interactive process is gone.
+/// Node -> orchestrator: an approved session left (`fleet session leave`), its `claude` process
+/// exited, or the orchestrator ended it (a stop; `exited` false). A hand-off is asked for with
+/// `handoff`, and done only once `exited` says the interactive process is gone. Also the node's
+/// answer to an approval for a join it no longer waits for (`exited` true): nothing is bound.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionLeft {
     pub request: String,

@@ -470,6 +470,7 @@ async fn announce_with(
         ),
         "reply" => reply_card(row),
         crate::sessions::SESSION_JOIN => crate::sessions::card(row),
+        crate::sessions::SESSION_ACTION => crate::sessions::action_card(row),
         crate::deliverables::DELIVERABLE => deliverable_card(row),
         crate::policy::PROPOSAL => crate::policy::card(row),
         "sprint_plan" => crate::roadmap::card(p, row.id, link_placeholder(row.id)),
@@ -781,9 +782,13 @@ pub(crate) fn owner_only(row: &HumanItemRow, ans: &Answer) -> Option<&'static st
             | crate::features::FEATURE_PROPOSAL,
             Answer::Accept,
         ) => Some("starting work or changing standing orders is the owner's"),
-        // A session joined speaks with the orchestrator's powers: only the owner lets one in.
+        // A joined session reads the fleet and works in the owner's name: only the owner lets
+        // one in, and only the owner lets one reach beyond its own task (see `sessions`).
         (crate::sessions::SESSION_JOIN, _) => {
             Some("letting a session join the fleet is the owner's")
+        }
+        (crate::sessions::SESSION_ACTION, _) => {
+            Some("what a joined session does to other work is the owner's to allow")
         }
         // A feature's plan decides what a feature owner starts and whose plans it approves from
         // then on (see `features`): the owner's alone, whatever a gate or a habit would do.
@@ -1293,13 +1298,20 @@ async fn apply(
         }
         // One of the owner's own Claude Code sessions asked to join (see `sessions`).
         (crate::sessions::SESSION_JOIN, Answer::Accept | Answer::Approve | Answer::Allow) => {
-            let said = crate::sessions::approve(o, row).await?;
-            Ok((said, json!({"joined": true})))
+            // A join that cannot be made is refused (and its session told so) rather than an
+            // error that would open the card again for a session no longer waiting on it.
+            let (said, joined) = crate::sessions::approve(o, row).await?;
+            Ok((said, json!({"joined": joined})))
         }
         (crate::sessions::SESSION_JOIN, _) => {
             crate::sessions::refuse(o, row, "the owner refused this session's join").await?;
             Ok(("refused".into(), json!({"joined": false})))
         }
+        // A joined session's action on other work: done exactly as asked, or refused.
+        (crate::sessions::SESSION_ACTION, Answer::Accept | Answer::Approve | Answer::Allow) => {
+            crate::sessions::perform(o, row).await
+        }
+        (crate::sessions::SESSION_ACTION, _) => crate::sessions::refuse_action(o, row).await,
         // The item was claimed before this runs, so an approved change runs at most once. From
         // here on nothing may fail: an error would re-open the item and allow a second run.
         ("admin_change", ans) => {

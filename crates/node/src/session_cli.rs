@@ -3,21 +3,25 @@
 //! Run from inside an interactive session (the owner tells it "connect to the fleet"). The node
 //! decides who is asking from the process tree, so nothing here is a credential: the commands only
 //! say where the session is and which Claude Code session it is (see the node's `session`).
+//!
+//! Joining is two commands, because Claude Code's Bash tool shows a command's output only when it
+//! ends, and stops waiting for it after two minutes: `join` prints the code the owner's card
+//! shows and ends at once; `status --wait` waits a while for the owner's answer.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use rand::Rng;
 use serde_json::{Value, json};
 
 use crate::ipc::{self, IpcRequest};
 
 #[derive(Debug, Subcommand)]
 pub enum SessionCmd {
-    /// Ask to join the fleet. The owner approves it on a card (Telegram, the web) showing the
-    /// four letters this prints; then this session speaks to the fleet as the orchestrator does,
-    /// on a task of its own, and its work is accounted there.
+    /// Ask to join the fleet. Prints the four letters the owner's card (Telegram, the web) shows,
+    /// and ends; `fleet session status --wait` then waits for their answer. Once joined this
+    /// session reads the fleet and works on a task of its own, its work accounted there; what it
+    /// does to other tasks or tickets asks the owner first.
     Join,
     /// Say what this session works on: a new task (`--title`, in this folder's project or
     /// `--project`), a Jira ticket (`--ticket BIOINS-6250`), or an existing task (`--task F-2240`,
@@ -41,8 +45,12 @@ pub enum SessionCmd {
         #[arg(long)]
         handoff: bool,
     },
-    /// Whether this session is joined, and on what.
-    Status,
+    /// Whether this session is joined, and on what; with `--wait`, waits up to 100 seconds for
+    /// the owner's answer to a join (run it again until it comes).
+    Status {
+        #[arg(long)]
+        wait: bool,
+    },
     /// Install the prompt hook (once per machine): what the fleet writes to a joined session's
     /// task then shows when you send your next message. Sessions started before it get messages
     /// only with their fleet commands.
@@ -83,12 +91,6 @@ pub async fn run(cmd: SessionCmd) -> Result<i32> {
     let addr = node_addr()?;
     let (tool, args) = match cmd {
         SessionCmd::Join => {
-            let code: String = {
-                let mut rng = rand::rng();
-                (0..4)
-                    .map(|_| rng.random_range(b'A'..=b'Z') as char)
-                    .collect()
-            };
             let cwd = std::env::current_dir()
                 .map(|d| d.display().to_string())
                 .unwrap_or_default();
@@ -96,10 +98,7 @@ pub async fn run(cmd: SessionCmd) -> Result<i32> {
             let transcript = session_id
                 .as_deref()
                 .and_then(|sid| transcript_path(Path::new(&cwd), sid));
-            eprintln!(
-                "Asking the owner to let this session join the fleet. The card shows the code \
-                 {code}; waiting up to 10 minutes for the answer..."
-            );
+            // Hints only: the node checks each against what the OS says.
             (
                 "session_join",
                 json!({
@@ -107,7 +106,6 @@ pub async fn run(cmd: SessionCmd) -> Result<i32> {
                     "claude_pid": std::env::var("CLAUDE_PID").ok().and_then(|p| p.parse::<u64>().ok()),
                     "session_id": session_id,
                     "transcript": transcript.map(|t| t.display().to_string()),
-                    "code": code,
                 }),
             )
         }
@@ -136,7 +134,7 @@ pub async fn run(cmd: SessionCmd) -> Result<i32> {
             )
         }
         SessionCmd::Leave { handoff } => ("session_leave", json!({"handoff": handoff})),
-        SessionCmd::Status => ("session_status", json!({})),
+        SessionCmd::Status { wait } => ("session_status", json!({"wait": wait})),
         SessionCmd::Setup | SessionCmd::Hook => unreachable!(),
     };
     let r = call(&addr, tool, args).await?;
@@ -162,15 +160,41 @@ async fn call(addr: &str, tool: &str, args: Value) -> Result<ipc::IpcResponse> {
     .with_context(|| format!("the fleet node at {addr} did not answer"))
 }
 
-/// Where this machine's node listens: `FLEET_IPC_ADDR` when set (a test), else the address the
-/// node writes into its data directory (`FLEET_DATA_DIR`, which the Windows installer sets for
-/// the user, or the default places).
+/// Where this machine's node listens, for one of the owner's own sessions: the address the node
+/// writes into its data directory (`FLEET_DATA_DIR`, which the Windows installer sets for the
+/// user, or the default places), and only once the OS confirms that the process listening there
+/// is the node that wrote it (the pid it names, a `fleet` executable). A session's fleet commands
+/// carry what it is working on, so they must not go to whatever process an agent put on a port
+/// and named in a file or in `FLEET_IPC_ADDR`; that variable is taken only when it names the
+/// same address.
 pub fn node_addr() -> Result<String> {
+    let (addr, pid) = written_addr()?;
     if let Ok(a) = std::env::var("FLEET_IPC_ADDR")
         && !a.is_empty()
+        && a != addr
     {
-        return Ok(a);
+        bail!(
+            "FLEET_IPC_ADDR ({a}) is not where this machine's node says it listens ({addr}): \
+             not talking to it"
+        );
     }
+    let at: std::net::SocketAddr = addr
+        .parse()
+        .with_context(|| format!("{} names no address", crate::session::IPC_FILE))?;
+    let listener = crate::procs::listener_pid(at);
+    let name = listener.and_then(crate::procs::name_of).unwrap_or_default();
+    if listener != Some(pid) || !name.starts_with("fleet") {
+        bail!(
+            "the process listening at {addr} is not the fleet node that wrote {} (pid {pid}): \
+             not talking to it",
+            crate::session::IPC_FILE
+        );
+    }
+    Ok(addr)
+}
+
+/// The address and pid the node wrote into its data directory.
+fn written_addr() -> Result<(String, u32)> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("FLEET_DATA_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
@@ -189,8 +213,9 @@ pub fn node_addr() -> Result<String> {
         if let Ok(text) = std::fs::read_to_string(d.join(crate::session::IPC_FILE))
             && let Ok(v) = serde_json::from_str::<Value>(&text)
             && let Some(addr) = v["addr"].as_str()
+            && let Some(pid) = v["pid"].as_u64()
         {
-            return Ok(addr.to_owned());
+            return Ok((addr.to_owned(), pid as u32));
         }
     }
     bail!(

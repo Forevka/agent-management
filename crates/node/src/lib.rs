@@ -962,7 +962,10 @@ impl Node {
             )
         };
         // A run waiting for its project's clone is running as far as the orchestrator is
-        // concerned: it must not take it for one that ended.
+        // concerned: it must not take it for one that ended. So is a joined session's run (see
+        // `session`), for as long as its binding lasts: no process of the node's is behind it,
+        // and it takes no slot (`running_agents` leaves it out).
+        let sessions = self.session_runs();
         let (running_agents, running_runs) = {
             let agents = self.agents.lock().unwrap();
             let preparing = self.preparing.lock().unwrap();
@@ -972,6 +975,7 @@ impl Node {
                     .values()
                     .map(|h| h.run_id.clone())
                     .chain(preparing.values().map(|p| p.run_id.clone()))
+                    .chain(sessions)
                     .collect(),
             )
         };

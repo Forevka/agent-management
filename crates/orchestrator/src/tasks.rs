@@ -1607,11 +1607,12 @@ pub(crate) async fn build_spawn(
         (mode.to_owned(), Some(model), extra)
     };
     // A task one of the owner's own sessions handed over resumes in that session's folder (see
-    // `sessions`): only on a node that reads the field, and never for the sealed sessions.
+    // `sessions`): only the run that resumes that session, once, inside the project's checkout;
+    // only on a node that reads the field, and never for the sealed sessions.
     let work_dir = if sealed || !fleet_proto::node_is_current(&node.app_version) {
         None
     } else {
-        crate::sessions::work_dir(o, &task.id).await?
+        crate::sessions::work_dir(o, task, node, resume.as_deref(), &run_id).await?
     };
     Ok(SpawnAgent {
         agent_id: agent.id.clone(),
@@ -1812,6 +1813,13 @@ pub async fn redact_project_json(o: &Orchestrator, project: &str, v: &mut Value)
     Ok(())
 }
 
+/// [`redact_project_json`] with the given values (a joined session's: every vault value).
+pub(crate) fn redact_json_with(v: &mut Value, values: &[String]) {
+    if !values.is_empty() {
+        redact_free_text(v, values);
+    }
+}
+
 /// Redacts every string under a [`FREE_TEXT_FIELDS`] key, at any depth (a proposal's `params`
 /// included); strings one by one, so the JSON stays intact whatever the values are.
 fn redact_free_text(v: &mut Value, values: &[String]) {
@@ -2002,7 +2010,17 @@ async fn deliver_locked(
     text: String,
     origin: Origin,
 ) -> Result<Delivered> {
-    let agent_id = task.agent_id.clone().context("task has no agent")?;
+    // A task one of the owner's own sessions left holding has no agent (see `sessions`): what is
+    // sent to it waits in its queue for the session to come back (`dispatch_locked` queues it).
+    let agent_id = match task.agent_id.clone() {
+        Some(a) => a,
+        None if crate::sessions::waits_for_owner(o, &task).await? => String::new(),
+        None => bail!("task {} has no agent", task.id),
+    };
+    // A joined session's run takes each text into its inbox, framed for it: the owner's own words
+    // marked as theirs, anything else quoted as data (see `sessions::frame`).
+    let to_session = crate::sessions::is_session_agent(&agent_id);
+    let from_owner = matches!(origin, Origin::Owner(_));
     // Only the owner's own words may settle the owner's question (the orchestrator's follow-up
     // adds the note itself, in `send_to_task`): another agent's message, a wakeup or a feed
     // event is never a reason to close it.
@@ -2039,6 +2057,11 @@ async fn deliver_locked(
         let (true, Some(node), Some(run_id)) = (task.running, &task.node_id, &task.run_id) else {
             return Ok(false);
         };
+        let text = if to_session {
+            crate::sessions::frame(&text, from_owner)
+        } else {
+            text
+        };
         // Addressed to this run: if it is gone by the time this arrives, the node hands the
         // text back (`Undelivered` with this run id) and it is redelivered by resuming.
         o.server.send(
@@ -2066,13 +2089,18 @@ async fn deliver_locked(
     };
     // A live session grown past `FLEET_COMPACT_AT_TOKENS`, idle between turns, is compacted
     // before the text goes: `/compact`, then the text with a note (see `compact`). Never under a
-    // turn in progress, which the text joins as it is.
-    let compact = crate::compact::due_live(o, &task)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("reading {}'s context failed: {e:#}", task.id);
-            None
-        });
+    // turn in progress, which the text joins as it is. Never a joined session's: the owner's own
+    // window is theirs to compact.
+    let compact = if to_session {
+        None
+    } else {
+        crate::compact::due_live(o, &task)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("reading {}'s context failed: {e:#}", task.id);
+                None
+            })
+    };
     if let Some(tokens) = compact
         && send(&task, crate::compact::COMMAND.to_owned())?
     {
@@ -2547,9 +2575,13 @@ pub(crate) fn stop_run(o: &Orchestrator, task: &TaskRow, graceful: bool) -> Resu
 
 /// Tries every queued task (after a node connects or an agent frees up).
 pub async fn dispatch_queued(o: &Arc<Orchestrator>) {
-    let queued: Vec<TaskRow> = match sqlx::query_as(
-        "select * from tasks where status = 'queued' and not running order by created_at",
-    )
+    // Not a task one of the owner's own sessions holds: it starts only when the session comes back
+    // to it, and trying it every pass would post its queue note every pass (see `sessions`).
+    let queued: Vec<TaskRow> = match sqlx::query_as(&format!(
+        "select * from tasks where status = 'queued' and not running and not {}
+          order by created_at",
+        crate::sessions::HELD_BY_SESSION
+    ))
     .fetch_all(&o.db)
     .await
     {
