@@ -211,6 +211,77 @@ function CopyText({ text }: { text: string }) {
   )
 }
 
+/// Putting an agent's request off, or closing it as not needed (`snooze`): the same three
+/// choices as its Telegram reminder. Not needed asks first, as it cannot be undone.
+function Snooze({ item, path, onDone }: { item: ItemT; path: string; onDone: (said: string) => void }) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [confirm, setConfirm] = useState(false)
+  const run = async (op: string, body: Record<string, unknown> = {}) => {
+    setBusy(op + (body.until ?? ''))
+    setError(null)
+    try {
+      const r = await api.act<{ done: string }>(path, op, body)
+      onDone(r.done)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+  const until = item.snoozed_until ? new Date(item.snoozed_until) : null
+  return (
+    <Stack gap="2">
+      {until && (
+        <Note tone="info">
+          Snoozed until {until.toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })}: no
+          reminder before then.
+        </Note>
+      )}
+      {confirm ? (
+        <Note tone="warning" title={`Close Q-${item.id} as not needed?`}>
+          <Stack gap="2">
+            <Text size="2">
+              {item.kind === 'permission'
+                ? 'The action is denied and its agent finds another way.'
+                : 'It is closed and its agent goes on without the answer.'}{' '}
+              This cannot be undone.
+            </Text>
+            <Row gap="2">
+              <Button variant="destructive" onClick={() => void run('not_needed')} loading={busy === 'not_needed'}>
+                Yes, close it
+              </Button>
+              <Button variant="secondary" onClick={() => setConfirm(false)}>
+                Keep it
+              </Button>
+            </Row>
+          </Stack>
+        </Note>
+      ) : (
+        <Row gap="2">
+          <Button variant="secondary" size="sm" onClick={() => void run('snooze', { until: '2h' })} loading={busy === 'snooze2h'}>
+            Remind in 2h
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void run('snooze', { until: 'tomorrow' })}
+            loading={busy === 'snoozetomorrow'}
+          >
+            Tomorrow 09:00
+          </Button>
+          {item.closable && (
+            <Button variant="ghost" size="sm" onClick={() => setConfirm(true)}>
+              Not needed
+            </Button>
+          )}
+        </Row>
+      )}
+      {error && <ErrorNote>{error}</ErrorNote>}
+    </Stack>
+  )
+}
+
 export default function Item() {
   const { id = '' } = useParams()
   const path = `/api/items/${encodeURIComponent(id)}`
@@ -298,6 +369,7 @@ export default function Item() {
               />
 
               {it.state && it.state !== 'open' && <Note tone="info">This was already {it.state}.</Note>}
+              {it.snoozable && <Snooze item={it} path={path} onDone={(said) => setDone([said])} />}
 
               {error && <ErrorNote>{error}</ErrorNote>}
 

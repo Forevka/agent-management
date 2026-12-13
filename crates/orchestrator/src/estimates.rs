@@ -789,9 +789,19 @@ pub async fn ask(
             tracing::warn!("asking the planners for estimates failed: {e:#}");
             Default::default()
         });
+    // A project under its own Claude account is never read under the brain's (the owner's
+    // personal login, see `accounts`): a ticket of one that no planner took waits for the owner.
+    let mut owned: Vec<(String, String)> = Vec::new();
+    for t in &tickets {
+        if !planned.contains(t) && crate::accounts::client_owned(o, &t.0).await? {
+            owned.push(t.clone());
+        }
+    }
     for (project, key) in &tickets {
         let of = if planned.contains(&(project.clone(), key.clone())) {
             "planner"
+        } else if owned.contains(&(project.clone(), key.clone())) {
+            "owner"
         } else {
             "brain"
         };
@@ -816,7 +826,10 @@ pub async fn ask(
         .execute(&o.db)
         .await?;
     }
-    let brain: Vec<&(String, String)> = tickets.iter().filter(|t| !planned.contains(*t)).collect();
+    let brain: Vec<&(String, String)> = tickets
+        .iter()
+        .filter(|t| !planned.contains(*t) && !owned.contains(*t))
+        .collect();
     if !brain.is_empty() {
         let projects: Vec<&str> = brain.iter().map(|t| t.0.as_str()).collect();
         let keys: Vec<&str> = brain.iter().map(|t| t.1.as_str()).collect();
@@ -883,13 +896,31 @@ pub async fn ask(
             "by": by,
             "planner": planned.iter().map(|t| &t.1).collect::<Vec<_>>(),
             "brain": brain.iter().map(|t| &t.1).collect::<Vec<_>>(),
+            "owner": owned.iter().map(|t| &t.1).collect::<Vec<_>>(),
         }),
     )
     .await;
-    Ok(match (planned.len(), brain.len()) {
-        (0, b) => format!("asked the orchestrator to estimate {b}"),
-        (p, 0) => format!("asked the planner to estimate {p}"),
-        (p, b) => format!("asked the planner to estimate {p} and the orchestrator {b}"),
+    let asked = match (planned.len(), brain.len()) {
+        (0, 0) => None,
+        (0, b) => Some(format!("asked the orchestrator to estimate {b}")),
+        (p, 0) => Some(format!("asked the planner to estimate {p}")),
+        (p, b) => Some(format!(
+            "asked the planner to estimate {p} and the orchestrator {b}"
+        )),
+    };
+    let left = (!owned.is_empty()).then(|| {
+        format!(
+            "{} wait{} for your estimate (its project runs under its own Claude account, and no \
+             planner serves it)",
+            owned.len(),
+            if owned.len() == 1 { "s" } else { "" }
+        )
+    });
+    Ok(match (asked, left) {
+        (Some(a), Some(l)) => format!("{a}; {l}"),
+        (Some(a), None) => a,
+        (None, Some(l)) => l,
+        (None, None) => "nothing to estimate".into(),
     })
 }
 
@@ -932,7 +963,7 @@ pub async fn sweep(o: &std::sync::Arc<Orchestrator>) -> Result<()> {
     .await?;
     let late: Vec<(String, String, i32)> = sqlx::query_as(
         "select project, jira_key, attempts from estimate_requests
-          where state = 'asked' and (asked_of = 'planner' or not $3)
+          where state = 'asked' and asked_of <> 'owner' and (asked_of = 'planner' or not $3)
             and asked_at < now() - make_interval(mins => case when asked_of = 'planner'
                                                                then $1 else $2 end)
           order by asked_at limit 100",
@@ -962,6 +993,29 @@ pub async fn sweep(o: &std::sync::Arc<Orchestrator>) -> Result<()> {
     if !again.is_empty() {
         let tickets: Vec<(String, String)> = again.into_iter().map(|t| (t.0, t.1)).collect();
         ask(o, &tickets, "retry").await?;
+    }
+    // Tickets left to the owner because their project ran under its own Claude account with no
+    // planner to read them: asked again once that is no longer so (the project is back on
+    // Personal, or a planner serves it now). Not more than every half hour, so a planner whose
+    // day is full is not asked on every tick.
+    let owners: Vec<(String, String)> = sqlx::query_as(
+        "select project, jira_key from estimate_requests
+          where state = 'asked' and asked_of = 'owner' and asked_at < now() - interval '30 minutes'
+          order by asked_at limit 100",
+    )
+    .fetch_all(&o.db)
+    .await?;
+    if !owners.is_empty() {
+        let servable = crate::planner::servable(o).await?;
+        let mut free = Vec::new();
+        for (project, key) in owners {
+            if servable.contains(&project) || !crate::accounts::client_owned(o, &project).await? {
+                free.push((project, key));
+            }
+        }
+        if !free.is_empty() {
+            ask(o, &free, "retry").await?;
+        }
     }
     Ok(())
 }

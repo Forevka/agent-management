@@ -3,7 +3,8 @@
 //! One request per TCP connection, as a JSON line `{"token", "tool", "args"}`, answered with a
 //! JSON line `{"ok", "result"}`. The token, issued per agent process, is the only thing that
 //! identifies the caller: an agent cannot speak for another agent even though every agent can
-//! reach the port.
+//! reach the port. A request with no token is one of the owner's own sessions (see `session`),
+//! identified by which process owns the connection.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -39,10 +40,14 @@ pub async fn serve(node: Arc<Node>) -> Result<SocketAddr> {
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
                     let node = node.clone();
+                    let caller = crate::session::Caller {
+                        client: peer,
+                        server: addr,
+                    };
                     tokio::spawn(async move {
-                        if let Err(e) = handle(node, stream).await {
+                        if let Err(e) = handle(node, stream, caller).await {
                             tracing::debug!("ipc connection failed: {e:#}");
                         }
                     });
@@ -54,7 +59,7 @@ pub async fn serve(node: Arc<Node>) -> Result<SocketAddr> {
     Ok(addr)
 }
 
-async fn handle(node: Arc<Node>, stream: TcpStream) -> Result<()> {
+async fn handle(node: Arc<Node>, stream: TcpStream, caller: crate::session::Caller) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read.take(MAX_REQUEST as u64));
     let mut line = String::new();
@@ -67,6 +72,9 @@ async fn handle(node: Arc<Node>, stream: TcpStream) -> Result<()> {
             ok: false,
             result: format!("{} is the node's, not an agent's", req.tool),
         },
+        // No token: one of the owner's own Claude Code sessions, told apart by the process
+        // tree, never by anything it says (see `session`).
+        Ok(req) if req.token.is_empty() => node.session_call(caller, req.tool, req.args).await,
         Ok(req) => {
             let r = node.call_tool(&req.token, req.tool, req.args).await;
             IpcResponse {

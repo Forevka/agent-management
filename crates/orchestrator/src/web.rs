@@ -319,6 +319,8 @@ mod tests {
             about_task: None,
             route: None,
             carded_at: None,
+            snoozed_until: None,
+            reminder_msg: None,
         }
     }
 

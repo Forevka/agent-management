@@ -419,6 +419,8 @@ mod tests {
             extra_mcp_servers: None,
             secret_files: vec![],
             run_id: "r".into(),
+            account: None,
+            work_dir: None,
         };
         assert_eq!(key(&s).as_deref(), Some("agent-brain"));
         assert!(sends_seeded(&s));

@@ -30,8 +30,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Node, automemory, config::NodeConfig, secrets, tools};
 
-/// Forwarded output lines are capped so one huge tool result cannot exceed the frame limit.
-const MAX_LINE: usize = 512 * 1024;
 /// MCP tool calls normally time out quickly; the permission tool waits for a human, possibly
 /// for hours, so the agent's MCP client must wait far longer (one week, in ms).
 const MCP_TOOL_TIMEOUT_MS: &str = "604800000";
@@ -78,6 +76,9 @@ pub struct AgentHandle {
     pub run_id: String,
     /// Authenticates this agent's `fleet agent` calls and MCP shim on the node's IPC port.
     pub ipc_token: String,
+    /// The run's `claude` process: nothing started under it can join the fleet as one of the
+    /// owner's sessions (see `session`).
+    pub pid: Option<u32>,
     /// Dropping the sender closes Claude's stdin, which ends the session after its turn.
     stdin: Mutex<Option<mpsc::UnboundedSender<String>>>,
     kill: CancellationToken,
@@ -318,6 +319,8 @@ pub fn start(
             .iter()
             .flat_map(|f| secrets::parse_env(&f.content).into_values())
             .chain(crate::kit::mcp_secret_values(&kit_servers))
+            // The account's token or key, too.
+            .chain(spawn.account.iter().map(|a| a.secret().to_owned()))
             .collect(),
     );
     let plugin_dir = crate::skill::write_plugin(data_dir, &role)?;
@@ -340,6 +343,15 @@ pub fn start(
         let d = agent_dir.join("work");
         std::fs::create_dir_all(&d)?;
         d
+    } else if let Some(dir) = spawn
+        .work_dir
+        .as_deref()
+        .and_then(|d| hand_off_dir(Path::new(d), &project_dir, data_dir))
+    {
+        // A joined session handed off to the fleet resumes where it was working (the
+        // orchestrator sets this only from that session's own folder, for the run that resumes
+        // it), checked again here: only a folder of the project's checkout.
+        dir
     } else {
         project_dir.clone()
     };
@@ -436,14 +448,21 @@ pub fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match &settings.auth {
-        ClaudeAuth::Default => {}
-        ClaudeAuth::OAuthToken(t) => {
-            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
-        }
-        ClaudeAuth::ApiKey(k) => {
-            cmd.env("ANTHROPIC_API_KEY", k);
-        }
+    match &spawn.account {
+        // The project's own account (the orchestrator's `accounts`): every login the node or its
+        // environment would bring is removed first, since Claude takes a cloud provider, then
+        // `ANTHROPIC_AUTH_TOKEN`, then `ANTHROPIC_API_KEY`, then `CLAUDE_CODE_OAUTH_TOKEN` (the
+        // documented precedence), and the run must sign in with this one only.
+        Some(account) => sign_in(&mut cmd, account),
+        None => match &settings.auth {
+            ClaudeAuth::Default => {}
+            ClaudeAuth::OAuthToken(t) => {
+                cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+            }
+            ClaudeAuth::ApiKey(k) => {
+                cmd.env("ANTHROPIC_API_KEY", k);
+            }
+        },
     }
     // Claude starts helpers (shells, MCP servers, wrapper scripts). They live in their own
     // process group so a stop takes the whole tree down, not just the direct child.
@@ -471,6 +490,7 @@ pub fn start(
         }
     };
     let tree = ProcessTree::adopt(&child);
+    let child_pid = child.id();
 
     let (agent_id, task_id, run_id) = (
         spawn.agent_id.clone(),
@@ -510,6 +530,12 @@ pub fn start(
         background: Mutex::new(HashSet::new()),
     });
     let stdout = child.stdout.take().context("no stdout")?;
+    let kill = CancellationToken::new();
+    // A run signed in with a project's account is stopped at its `init` line when Claude says it
+    // used another login: a key or helper in this machine's Claude settings beats the account's
+    // token (see `signed_in_with`), and the client's work must not run on it.
+    let login_check = spawn.account.clone();
+    let kill_out = kill.clone();
     let (ev_out, act, red) = (ev.clone(), activity.clone(), redact.clone());
     let (live_node, live_task, live_run) = (node.clone(), task_id.clone(), run_id.clone());
     let sync_after_turn = sync_memory.clone();
@@ -517,10 +543,23 @@ pub fn start(
         let mut lines = BufReader::new(stdout).lines();
         let mut session_sent = false;
         let mut live = LiveBlock::default();
+        let mut login_checked = login_check.is_none();
         while let Ok(Some(mut line)) = lines.next_line().await {
             if !session_sent && let Some(id) = session_id(&line) {
                 session_sent = true;
                 ev_out(AgentEventKind::Session { session_id: id });
+            }
+            if !login_checked
+                && let Some(account) = &login_check
+                && let Some(source) = init_api_key_source(&line)
+            {
+                login_checked = true;
+                if !signed_in_with(account, &source) {
+                    let reason = wrong_login_reason(account, &source);
+                    tracing::warn!("stopping a run: {reason}");
+                    ev_out(AgentEventKind::SpawnFailed { reason });
+                    kill_out.cancel();
+                }
             }
             if is_noise(&line) {
                 // Claude's token-by-token output, which only someone watching the session
@@ -566,13 +605,13 @@ pub fn start(
         }
     });
 
-    let kill = CancellationToken::new();
     let closed_at = Arc::new(Mutex::new(None));
     let handle = AgentHandle {
         agent_id: agent_id.clone(),
         task_id: task_id.clone(),
         run_id: run_id.clone(),
         ipc_token: ipc_token.clone(),
+        pid: child_pid,
         stdin: Mutex::new(Some(stdin_tx)),
         kill: kill.clone(),
         after_plan_mode: spawn.after_plan_mode.clone(),
@@ -738,6 +777,81 @@ fn extra_servers(extra: Option<&str>) -> Result<serde_json::Map<String, serde_js
     }
 }
 
+/// The environment variables that choose how Claude signs in, besides the node's own `claude
+/// login`: every one is removed before a run signs in with a project's account.
+const AUTH_VARS: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+/// The prefixes of provider settings a cloud login reads (Foundry's resource, the pinned
+/// deployments): removed too, so nothing of another login leaks into the run.
+const AUTH_PREFIXES: [&str; 2] = ["ANTHROPIC_FOUNDRY_", "ANTHROPIC_DEFAULT_"];
+
+/// Signs a run in with `account` and nothing else.
+pub(crate) fn sign_in(cmd: &mut Command, account: &fleet_proto::RunAccount) {
+    for var in AUTH_VARS {
+        cmd.env_remove(var);
+    }
+    for (var, _) in std::env::vars_os() {
+        let name = var.to_string_lossy();
+        if AUTH_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            cmd.env_remove(&var);
+        }
+    }
+    match account {
+        fleet_proto::RunAccount::Token { token, .. } => {
+            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+        }
+        fleet_proto::RunAccount::ApiKey { key, .. } => {
+            cmd.env("ANTHROPIC_API_KEY", key);
+        }
+    }
+}
+
+/// The `apiKeySource` of Claude's `init` line, which says which login the session uses; `None`
+/// for any other line, or an `init` line without it.
+pub(crate) fn init_api_key_source(line: &str) -> Option<String> {
+    if !line.contains("\"init\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    (v["type"] == "system" && v["subtype"] == "init")
+        .then(|| v["apiKeySource"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+/// Whether a session whose `init` line gave `source` signed in with `account`. Verified against
+/// the real CLI (2.1.268): an API key in `ANTHROPIC_API_KEY` shows `ANTHROPIC_API_KEY`; a
+/// `claude setup-token` token in `CLAUDE_CODE_OAUTH_TOKEN` shows `none`, exactly as the machine's
+/// own `/login` does, so a token can be told only from every other source, never from that one;
+/// an `apiKeyHelper` in the settings shows `apiKeyHelper`, and a key in a settings file's `env`
+/// shows `ANTHROPIC_API_KEY`, and both beat the token.
+pub fn signed_in_with(account: &fleet_proto::RunAccount, source: &str) -> bool {
+    match account {
+        fleet_proto::RunAccount::Token { .. } => source == "none",
+        fleet_proto::RunAccount::ApiKey { .. } => source == "ANTHROPIC_API_KEY",
+    }
+}
+
+/// Why a run was stopped at its `init` line (no secret in it: only the account's name).
+fn wrong_login_reason(account: &fleet_proto::RunAccount, source: &str) -> String {
+    let what = match account {
+        fleet_proto::RunAccount::Token { .. } => "token",
+        fleet_proto::RunAccount::ApiKey { .. } => "API key",
+    };
+    format!(
+        "Claude signed in with {source} instead of the Claude account {}'s {what}: a login in \
+         this node's Claude settings (an apiKeyHelper, or a key in their env) takes precedence. \
+         Remove it there; the run was stopped before it could work under the wrong login",
+        account.name()
+    )
+}
+
 pub(crate) fn resolve_program(program: &str) -> Result<PathBuf> {
     // `which` honours PATHEXT on Windows, so "claude" finds claude.exe or claude.cmd.
     which::which(program).with_context(|| {
@@ -882,15 +996,39 @@ impl LiveBlock {
     }
 }
 
-fn truncate(line: &mut String) {
-    if line.len() > MAX_LINE {
-        let mut cut = MAX_LINE;
-        while !line.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        line.truncate(cut);
-        line.push_str("…[truncated]");
+/// The folder a handed-off session's run may work in: `dir` if it is the project's checkout or a
+/// folder inside it, and neither holds the node's data folder nor lies in it (unless the checkout
+/// itself does, as a clone root may), nor is a home folder; `None` otherwise, and the run works in
+/// the project's root. Compared resolved, so `..` and links cannot step outside; handed on as
+/// given, since a resolved Windows path (`\\?\`) is not one to start Claude in.
+fn hand_off_dir(dir: &Path, project_dir: &Path, data_dir: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(dir).ok()?;
+    let project = std::fs::canonicalize(project_dir).ok()?;
+    if !real.is_dir() || !real.starts_with(&project) {
+        return None;
     }
+    if let Ok(data) = std::fs::canonicalize(data_dir)
+        && (data.starts_with(&real) || (real.starts_with(&data) && !project.starts_with(&data)))
+    {
+        return None;
+    }
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    };
+    if let Some(home) = home.and_then(|h| std::fs::canonicalize(h).ok())
+        && real == home
+    {
+        return None;
+    }
+    Some(dir.to_path_buf())
+}
+
+/// Forwarded output lines are capped so one huge tool result cannot exceed the frame limit (the
+/// rule a joined session's lines are held to as well, on the orchestrator).
+fn truncate(line: &mut String) {
+    fleet_proto::redact::truncate_line(line);
 }
 
 pub(crate) fn sanitize(s: &str) -> String {
@@ -923,6 +1061,41 @@ pub fn random_token() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_hand_off_folder_is_only_one_inside_the_checkout() {
+        let root = std::env::temp_dir().join(format!("fleet-ho-{}", random_token()));
+        let project = root.join("repo");
+        let sub = project.join("sub");
+        let data = root.join("data");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(hand_off_dir(&sub, &project, &data), Some(sub.clone()));
+        assert_eq!(
+            hand_off_dir(&project, &project, &data),
+            Some(project.clone())
+        );
+        assert_eq!(
+            hand_off_dir(&data, &project, &data),
+            None,
+            "the data folder"
+        );
+        assert_eq!(
+            hand_off_dir(&root, &project, &data),
+            None,
+            "above the checkout"
+        );
+        assert_eq!(
+            hand_off_dir(&sub.join("..").join("..").join("data"), &project, &data),
+            None,
+            "no climbing out"
+        );
+        assert_eq!(hand_off_dir(&root.join("gone"), &project, &data), None);
+        // A checkout that holds the data folder: its data folder is still not a place to work.
+        let wide = root.clone();
+        assert_eq!(hand_off_dir(&data, &wide, &data), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn spawn() -> SpawnAgent {
         SpawnAgent {
             agent_id: "a1".into(),
@@ -939,6 +1112,8 @@ mod tests {
             extra_mcp_servers: Some(r#"{"other":{"type":"http","url":"http://h/mcp"}}"#.into()),
             secret_files: vec![],
             run_id: "r1".into(),
+            account: None,
+            work_dir: None,
         }
     }
 
@@ -1082,6 +1257,42 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["mcpServers"]["fleet"]["env"]["FLEET_IPC_TOKEN"], "tok");
         assert_eq!(v["mcpServers"]["other"]["url"], "http://h/mcp");
+    }
+
+    #[test]
+    fn a_run_under_an_account_must_have_signed_in_with_it() {
+        use fleet_proto::RunAccount;
+        let token = RunAccount::Token {
+            name: "Work".into(),
+            token: "sk-ant-oat01-x".into(),
+        };
+        let key = RunAccount::ApiKey {
+            name: "Credits".into(),
+            key: "sk-ant-api03-x".into(),
+        };
+        // As 2.1.268 prints it.
+        let init = |source: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"init","cwd":"C:\\x","session_id":"s","apiKeySource":"{source}"}}"#
+            )
+        };
+        assert_eq!(init_api_key_source(&init("none")).as_deref(), Some("none"));
+        assert_eq!(init_api_key_source(r#"{"type":"assistant"}"#), None);
+        assert_eq!(
+            init_api_key_source(r#"{"type":"system","subtype":"init"}"#),
+            None,
+            "a CLI that does not say is not refused"
+        );
+        assert!(signed_in_with(&token, "none"));
+        assert!(!signed_in_with(&token, "apiKeyHelper"));
+        assert!(!signed_in_with(&token, "ANTHROPIC_API_KEY"));
+        assert!(signed_in_with(&key, "ANTHROPIC_API_KEY"));
+        assert!(!signed_in_with(&key, "none"));
+        assert!(!signed_in_with(&key, "apiKeyHelper"));
+        let why = wrong_login_reason(&token, "apiKeyHelper");
+        assert!(why.contains("Work") && !why.contains("sk-ant"), "{why}");
+        // Nor does a spawn logged with `{:?}` show the token.
+        assert!(!format!("{token:?}").contains("sk-ant"));
     }
 
     #[test]

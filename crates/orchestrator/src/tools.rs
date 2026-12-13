@@ -32,7 +32,6 @@ pub async fn handle(
     node: EndpointId,
     call: ToolCall,
 ) -> Result<Option<ToolResult>> {
-    let mut args: Value = serde_json::from_str(&call.args).unwrap_or(json!({}));
     let task = o
         .task(&call.task_id)
         .await?
@@ -52,9 +51,51 @@ pub async fn handle(
         .bind(&call.agent_id)
         .fetch_one(&o.db)
         .await?;
+    act(o, node, call, task, agent, None).await
+}
+
+/// A tool call of `agent` on `task`, whose identity the caller has settled: [`handle`] for a
+/// call from a node, or `sessions::perform` for a joined session's call the owner approved on
+/// its card (`approved`: the card's id), which is then done as asked without being asked again.
+pub(crate) async fn act(
+    o: &Arc<Orchestrator>,
+    node: EndpointId,
+    call: ToolCall,
+    task: TaskRow,
+    agent: AgentRow,
+    approved: Option<i64>,
+) -> Result<Option<ToolResult>> {
+    let mut args: Value = serde_json::from_str(&call.args).unwrap_or(json!({}));
     let is_brain = agent.id == BRAIN_AGENT;
     let is_secretary = agent.id == SECRETARY_AGENT;
     let is_retro = agent.id == RETRO_AGENT;
+    // One of the owner's own Claude Code sessions, joined on their approval (see `sessions`). Its
+    // node forwards only that session's commands as this agent's, but that binding is a strong
+    // hint, not an unforgeable identity, so its powers are narrow: reads and its own task's work
+    // directly, anything touching other work only after the owner's tap (`sessions::gate`,
+    // below). Its own calls count only while its join is active and it is on this task; one the
+    // owner approved is done whatever became of the session since.
+    let is_session = agent.role == crate::model::SESSION_ROLE;
+    if is_session && approved.is_none() {
+        let joined = crate::sessions::bound(o, &agent.id).await?;
+        ensure!(
+            joined
+                .as_ref()
+                .is_some_and(|s| s.task_id.as_deref() == Some(task.id.as_str())),
+            "this session is no longer joined to the fleet: `fleet session join` asks the owner again"
+        );
+    }
+    // Who may act across the fleet: the brain, and a joined session of the owner's (within what
+    // `sessions::gate` lets through, or the owner approved).
+    let orch = is_brain || is_session;
+    // Who the audit names for what this call does in the owner's name.
+    let actor = if is_brain {
+        "owner (via brain)".to_owned()
+    } else if is_session {
+        crate::sessions::actor(&task)
+    } else {
+        format!("owner (via agent {})", agent.name)
+    };
     // The secretary reads third parties' messages all day, and the retrospective reads a whole
     // day of them: each gets its own tools, the read-only feed and memory tools and nothing else
     // (no tasks, replies, messages to agents, admin). The retrospective additionally reads the
@@ -118,6 +159,13 @@ pub async fn handle(
     // makes, and must stay what the agent wrote.
     if call.tool != "permission" {
         tasks::redact_project_json(o, &task.project, &mut args).await?;
+        // A joined session of the owner's may have read any project's secrets (it is the owner's
+        // own window), so what it sends on loses every value the vault holds, as its transcript
+        // does; the owner's card for an action shows its arguments too.
+        if is_session {
+            let values = crate::sessions::secret_values(o).await?;
+            tasks::redact_json_with(&mut args, &values);
+        }
     }
     let ok = |text: String| {
         Ok(Some(ToolResult {
@@ -126,6 +174,22 @@ pub async fn handle(
             result: text,
         }))
     };
+    // A joined session's call that reaches beyond its own task waits for the owner's tap, kept as
+    // it was made (its free text redacted above); what is never a session's is refused even when
+    // approved, which a card can never be for.
+    if is_session {
+        match crate::sessions::gate(o, &call.tool, &args, &task).await? {
+            crate::sessions::Gate::Refuse(why) => {
+                bail!("{} is not for a joined session: {why}", call.tool)
+            }
+            crate::sessions::Gate::Confirm if approved.is_none() => {
+                return ok(
+                    crate::sessions::ask(o, node, &task, &agent.id, &call.tool, &args).await?,
+                );
+            }
+            _ => {}
+        }
+    }
 
     // The tools through which an agent reaches the owner. Anything else it does leaves them
     // with nothing to read, so a turn that only did those owes them an answer (see `working`,
@@ -165,10 +229,21 @@ pub async fn handle(
     }
     match call.tool.as_str() {
         "permission" => Ok(permission(o, node, &call, &task, &agent, &args).await?),
+        // What a joined session works on (`fleet session scope`, see `sessions`).
+        "session_scope" => {
+            ensure!(
+                is_session,
+                "session_scope is for one of the owner's own joined sessions (`fleet session scope`)"
+            );
+            let s = crate::sessions::bound(o, &agent.id)
+                .await?
+                .context("this session is no longer joined")?;
+            ok(crate::sessions::scope(o, &s, &task, &args).await?)
+        }
         // Its own estimates bank, or its project's with `--shared`; never written, never another.
         "memory_recall" if is_planner => ok(crate::planner::recall(o, &task, &args).await?),
         // The orchestrator reads any request it is told about (Q-n), as triage's packet shows it.
-        "triage_item" if is_brain => ok(crate::triage::item_for_brain(o, &args).await?),
+        "triage_item" if orch => ok(crate::triage::item_for_brain(o, &args).await?),
         // Deciding agents' requests (see `triage`): only its session's.
         name if crate::triage::TOOLS.contains(&name) => {
             if !is_triage {
@@ -187,7 +262,7 @@ pub async fn handle(
             ok(crate::features::tool(o, &task, &agent, name, &args).await?)
         }
         name if crate::features::BRAIN_TOOLS.contains(&name) => {
-            if !is_brain {
+            if !orch {
                 bail!("{name} is only available to the orchestrator");
             }
             ok(crate::features::brain_tool(o, name, &args).await?)
@@ -410,13 +485,23 @@ pub async fn handle(
             if target.id == agent.id {
                 bail!("you cannot message yourself");
             }
+            // A joined session is the owner's own window: an agent's words would reach it beside
+            // the owner's. Only the orchestrator writes to one, and even its words arrive there
+            // quoted as data (`sessions::frame`).
+            if target.role == crate::model::SESSION_ROLE && !is_brain {
+                bail!(
+                    "{} is the owner's own Claude Code session: tell the orchestrator instead \
+                     (`fleet agent tell orchestrator \"...\"`)",
+                    target.name
+                );
+            }
             // Agents talk within their project; the orchestrator is reached as above, and the
             // secretary through the brain's `secretary-note`.
             if target.id == SECRETARY_AGENT {
                 bail!("the secretary takes notes only from the orchestrator (secretary-note)");
             }
             if crate::model::is_builtin_agent(&target.id)
-                || (!is_brain && target.project != agent.project)
+                || (!orch && target.project != agent.project)
             {
                 bail!("{} is not an agent of your project", target.name);
             }
@@ -607,8 +692,10 @@ pub async fn handle(
                 )
                 .await;
             }
-            // The session ends after this turn, freeing the node; follow-ups resume it.
-            if let Err(e) = tasks::stop(o, &task, true).await {
+            // The session ends after this turn, freeing the node; follow-ups resume it. Not a
+            // joined session of the owner's: it stays joined, to scope on to other work (a stop
+            // would end its binding, and joining again needs the owner).
+            if !is_session && let Err(e) = tasks::stop(o, &task, true).await {
                 tracing::warn!("ending {}'s session failed: {e:#}", task.id);
             }
             ok(format!(
@@ -707,7 +794,7 @@ pub async fn handle(
         // retrospective keeps the people records from what colleagues wrote, and its project
         // (the fleet's own) maps no channel, so without this it saw none.
         "feed_read" | "feed_search" => {
-            let scope = if is_brain || is_secretary || is_retro || is_triage {
+            let scope = if orch || is_secretary || is_retro || is_triage {
                 crate::feeds::Scope::All
             } else {
                 crate::feeds::Scope::Task {
@@ -739,7 +826,8 @@ pub async fn handle(
             ok(format!("Handed over as Q-{}.", row.id))
         }
         // A follow-up Jira ticket of its own project, for the owner to approve (`admin`).
-        "admin_propose" if !is_brain && !is_secretary && !is_retro => {
+        // (A joined session's proposals are the orchestrator's kind, once the owner let it ask.)
+        "admin_propose" if !orch && !is_secretary && !is_retro => {
             ok(admin::propose_for_task(o, &task, &agent, &args).await?)
         }
         // Who a colleague is, before writing to them: every agent's, read-only. The records are
@@ -796,7 +884,7 @@ pub async fn handle(
         // Orchestration tools: the brain only. Administration is refused by name, so an agent
         // that learned of it gets a clear answer instead of "unknown tool".
         "admin_read" | "admin_propose" | "web_link" | "secretary_note" | "habit_report"
-            if !is_brain =>
+            if !orch =>
         {
             bail!("{} is only available to the orchestrator", call.tool)
         }
@@ -812,7 +900,7 @@ pub async fn handle(
                 .as_str()
                 .context("ref required: a ticket (BIOINS-5068), a merge request (!940), a pull request (#482), or a URL")?;
             // The brain may say which task; an agent only ever links its own.
-            let target = &acted_on(o, is_brain, &args, &task, "you link").await?;
+            let target = &acted_on(o, orch, &args, &task, "you link").await?;
             let who = if is_brain { "orchestrator" } else { &agent.id };
             if call.tool == "link_remove" {
                 let gone = crate::links::remove(o, target, reference, who).await?;
@@ -849,7 +937,7 @@ pub async fn handle(
         // reply (see `external`). The agent is the one that knows, for its own task; the brain may
         // say it of any. Said with a note, so the owner's board names who and what for.
         "external_set" | "external_clear" => {
-            let target = &acted_on(o, is_brain, &args, &task, "you speak for").await?;
+            let target = &acted_on(o, orch, &args, &task, "you speak for").await?;
             let who = if is_brain { "orchestrator" } else { &agent.id };
             if call.tool == "external_clear" {
                 let (t, was) = crate::external::clear(o, target, who).await?;
@@ -913,7 +1001,7 @@ pub async fn handle(
                 .task(&a.task_id)
                 .await?
                 .with_context(|| format!("A-{id}'s task is gone"))?;
-            if !is_brain && of.project != task.project {
+            if !orch && of.project != task.project {
                 bail!("A-{id} belongs to another project's task");
             }
             let (text, cut) = crate::attachments::read_text(o, &a).await?;
@@ -937,10 +1025,10 @@ pub async fn handle(
             // Listing another task's attachments is reading: an agent may, within its project
             // (a brief that says "see F-7's attachments" is the usual reason). Changing them is
             // for its own task only.
-            let target = &if call.tool == "attachments" && !is_brain {
+            let target = &if call.tool == "attachments" && !orch {
                 readable_task(o, &args, &task).await?
             } else {
-                acted_on(o, is_brain, &args, &task, "you attach to and detach from").await?
+                acted_on(o, orch, &args, &task, "you attach to and detach from").await?
             };
             let who = if is_brain { "orchestrator" } else { &agent.id };
             let upload = || args["upload"].as_i64().context("upload required");
@@ -1043,7 +1131,7 @@ pub async fn handle(
         // owner approves. Everything a ticket says is written by whoever filed it: untrusted data.
         "jira_issue" | "jira_search" | "jira_sprint" | "jira_check" | "jira_comment"
         | "jira_transition" => {
-            if call.tool == "jira_transition" && !is_brain {
+            if call.tool == "jira_transition" && !orch {
                 let issue = args["issue"].as_str().context("issue required")?.trim();
                 // Its own roadmap item, or one still planned that no task has taken yet (the
                 // roadmap adopts the current sprint's only): both are the roadmap's to move.
@@ -1092,7 +1180,7 @@ pub async fn handle(
             // project's agents cannot read another's tracker.
             let project = args["project"]
                 .as_str()
-                .filter(|_| is_brain || is_triage)
+                .filter(|_| orch || is_triage)
                 .map(str::to_owned)
                 .unwrap_or_else(|| task.project.clone());
             let j = crate::jira::for_project(o, &project).await?;
@@ -1113,11 +1201,7 @@ pub async fn handle(
                     let body = args["body"].as_str().context("body required")?;
                     let out = j.comment(issue, body).await?;
                     o.audit(
-                        &if is_brain {
-                            "owner (via brain)".to_owned()
-                        } else {
-                            format!("owner (via agent {})", agent.name)
-                        },
+                        &actor,
                         "jira.comment",
                         json!({"project": project, "issue": issue, "task": task.id}),
                     )
@@ -1129,11 +1213,7 @@ pub async fn handle(
                     let to = args["to"].as_str().context("to required")?;
                     let out = j.transition(issue, to).await?;
                     o.audit(
-                        &if is_brain {
-                            "owner (via brain)".to_owned()
-                        } else {
-                            format!("owner (via agent {})", agent.name)
-                        },
+                        &actor,
                         "jira.transition",
                         json!({"project": project, "issue": issue, "to": to, "task": task.id}),
                     )
@@ -1195,7 +1275,7 @@ pub async fn handle(
         // triage's, which judges requests from every project. A worker has its own task in its
         // session already, and other tasks' pages are not its to read.
         "task_log" => {
-            if !is_brain && !is_triage {
+            if !orch && !is_triage {
                 bail!(
                     "task_log is only available to the orchestrator and triage; ask the human \
                      (`fleet agent ask`) if you need it done"
@@ -1221,7 +1301,7 @@ pub async fn handle(
         // may do for its own project (a brief that says "find F-7's report" is the usual
         // reason). Said as what it is, not as an unknown tool: an agent that read about a command
         // in `--help` should learn it is not its own, rather than that it does not exist.
-        _ if !is_brain && call.tool != "list_tasks" => bail!(
+        _ if !orch && call.tool != "list_tasks" => bail!(
             "{} is only available to the orchestrator; ask the human (`fleet agent ask`) if you \
              need it done",
             call.tool
@@ -1237,8 +1317,13 @@ pub async fn handle(
         // above, by its own gate or the orchestrator's; said again here, since this one reads
         // across every project.
         "db_read" => {
-            ensure!(is_brain, "db_read is only available to the orchestrator");
-            ok(crate::db_read::read(o, &args).await?)
+            ensure!(orch, "db_read is only available to the orchestrator");
+            let who = if is_brain {
+                "orchestrator (brain)"
+            } else {
+                actor.as_str()
+            };
+            ok(crate::db_read::read(o, &args, who).await?)
         }
         // Reads are free; every change waits for the owner's tap (see `admin`).
         "admin_read" => ok(admin::read(
@@ -1274,7 +1359,7 @@ pub async fn handle(
         // orchestrator with Undo; otherwise a proposal. Retiring one is always a proposal: a rule
         // like "never force-push" taken away by text the brain read is the worse mistake, and the
         // owner retires one themselves at once (Undo, the web).
-        "standing_add" => match crate::secretary::brain_owner_turn(o) {
+        "standing_add" => match crate::secretary::brain_owner_turn(o).filter(|_| is_brain) {
             Some(words) => {
                 let r = crate::agent_rules::add(
                     o,
@@ -1371,7 +1456,7 @@ pub async fn handle(
                 &crate::search::Filter {
                     // An agent's own project, whatever it names: one project's agents do not
                     // read another's work. Triage judges requests from every project.
-                    project: if is_brain || is_triage {
+                    project: if orch || is_triage {
                         text("project")
                     } else {
                         Some(task.project.clone())

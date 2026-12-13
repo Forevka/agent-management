@@ -183,7 +183,30 @@ out({"type": "system", "subtype": "init", "session_id": session, "model": arg("-
      # How long the CLI lets an MCP call run, and stay silent, before aborting it: a plan waits on
      # the owner silently, so both must outlast them.
      "mcp_timeouts": {"call": os.environ.get("MCP_TOOL_TIMEOUT"),
-                      "idle": os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")}})
+                      "idle": os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")},
+     # Which logins it was given (names only, never values): a project's Claude account signs
+     # the run in with exactly one (see the orchestrator's `accounts`).
+     "auth_env": sorted(n for n in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                                    "CLAUDE_CODE_OAUTH_TOKEN") if os.environ.get(n)),
+     # Which login it used, as 2.1.268 says it: `none` for a setup-token token (as for the
+     # machine's own /login), `ANTHROPIC_API_KEY` for a key. One token stands for a machine whose
+     # Claude settings carry an apiKeyHelper, which beats the token.
+     "apiKeySource": ("apiKeyHelper" if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "sk-ant-oat01-helper"
+                      else "ANTHROPIC_API_KEY" if os.environ.get("ANTHROPIC_API_KEY") else "none")})
+# A run cut off by its account's usage limit (the e2e's accounts flow): the CLI's own words.
+if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "sk-ant-oat01-exhausted":
+    out({"type": "result", "subtype": "error_during_execution", "is_error": True,
+         "result": "Claude AI usage limit reached|%d" % (time.time() + 7200), "total_cost_usd": 0.0})
+    sys.exit(0)
+# A token the API refuses, as 2.1.268 words it. The session stays open, refusing every turn, and
+# exits with an error once its input closes.
+if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "sk-ant-oat01-refused":
+    refused = {"type": "result", "subtype": "success", "is_error": True, "total_cost_usd": 0.0,
+               "result": "Failed to authenticate. API Error: 401 Invalid bearer token"}
+    for line in sys.stdin:
+        if json.loads(line).get("type") == "user":
+            out(refused)
+    sys.exit(1)
 # The kit's servers' env as the session sees it: a careless session printing it must not get the
 # values into the transcript.
 out({"type": "mcp_env", "env": {n: s.get("env", {}) for n, s in mcp_servers.items() if n != "fleet"}})
@@ -200,12 +223,27 @@ def jira_token():
     return [l.split("=", 1)[1] for l in jira.splitlines() if l.startswith("JIRA_API_TOKEN=")][0]
 
 
+cut_off = False
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("type") == "control_request":
         out({"type": "control_seen", "request": msg["request"]})
         continue
     text = msg["message"]["content"]
+    # The machine's own login running out mid-session (the accounts flow), as 2.1.331 reports it:
+    # a `rate_limit_event` saying `rejected`, and a turn that ends in an error saying so. The real
+    # CLI keeps such a session open, signed in with the login that ran out; this one exits with an
+    # error once its input closes, as a cut-off CLI may.
+    if "node-limit-probe" in text:
+        cut_off = True
+        resets = int(time.time()) + 3600
+        out({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": resets, "rateLimitType": "five_hour",
+            "unifiedWindows": {"five_hour": {"utilization": 1.0, "status": "rejected",
+                                             "resetsAt": resets}}}})
+        out({"type": "result", "subtype": "success", "is_error": True,
+             "result": "You've hit your limit · resets 3pm", "total_cost_usd": 0.0})
+        continue
     out({"type": "assistant", "message": {"content": [{"type": "text", "text": "got: " + text[:400]}]}})
     # A planner reviewing its own estimate: words only, and the numbers it tries to give anyway
     # must be left out. Before the estimate request: a fresh review session gets the digest alone.
@@ -351,6 +389,22 @@ for line in sys.stdin:
     # The compaction flow. `/compact` as Claude 2.1.341 answers it in stream-json: a status line
     # while it compacts, one with the outcome, the boundary with the sizes before and after, and a
     # `result` of no turns.
+    # A fleet run trying to join the fleet as one of the owner's own sessions (no token): the node
+    # must refuse it, whatever it says about itself.
+    if "session-join-probe" in text:
+        s = socket.create_connection((host, int(port)))
+        s.sendall((json.dumps({"token": "", "tool": "session_join",
+                               "args": json.dumps({"cwd": os.getcwd(), "claude_pid": os.getpid()})}) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        out({"type": "join_probe", "answer": json.loads(data)})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+        continue
     if text.startswith("/compact "):
         out({"type": "system", "subtype": "status", "status": "compacting", "session_id": session})
         out({"type": "system", "subtype": "status", "status": None, "compact_result": "success",
@@ -588,3 +642,5 @@ for line in sys.stdin:
         out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
     else:
         out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+if cut_off:
+    sys.exit(1)

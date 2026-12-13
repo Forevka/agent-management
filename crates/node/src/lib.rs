@@ -4,6 +4,7 @@
 //! how to start Claude), the agent processes it supervises, and a loopback IPC endpoint that the
 //! `fleet mcp` shim inside each agent uses to reach the orchestrator.
 
+pub mod account;
 pub mod agent_cli;
 pub mod automemory;
 pub mod checkout;
@@ -14,8 +15,11 @@ pub use fleet_node_config as config;
 pub mod ipc;
 pub mod kit;
 pub mod mcp;
+pub mod procs;
 pub mod runner;
 pub mod secrets;
+pub mod session;
+pub mod session_cli;
 pub mod skill;
 pub mod tools;
 pub mod update;
@@ -31,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use fleet_net::{Client, Inbound};
 use fleet_proto::{
     AgentEvent, AgentEventKind, Body, Kit, KitCapture, KitContent, KitItemStatus, KitSkipped,
@@ -46,7 +50,7 @@ use crate::{
 
 /// Ordinary tool calls answer within seconds; one that does not is reported as failed so the
 /// agent's command returns instead of hanging. Permission prompts wait for the human instead.
-const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How often the node reports its free disk space (besides on every connect). A busy session
 /// writes transcripts fast, but not gigabytes in minutes, so this sees a disk filling up in time.
@@ -55,15 +59,15 @@ const DISK_REPORT_EVERY: Duration = Duration::from_secs(300);
 const DISK_MEASURE_LIMIT: Duration = Duration::from_secs(120);
 
 /// A tool call waiting for the orchestrator's answer.
-struct PendingCall {
-    reply: oneshot::Sender<ToolResult>,
-    agent_id: String,
-    run_id: String,
+pub(crate) struct PendingCall {
+    pub(crate) reply: oneshot::Sender<ToolResult>,
+    pub(crate) agent_id: String,
+    pub(crate) run_id: String,
     /// Set for the permission tool, so an approved `ExitPlanMode` can switch the session's mode.
-    permission_tool: Option<String>,
+    pub(crate) permission_tool: Option<String>,
     /// Kept for permission prompts: they are sent again after every reconnect, because a
     /// restarted orchestrator may have lost them (it answers duplicates idempotently).
-    resend: Option<ToolCall>,
+    pub(crate) resend: Option<ToolCall>,
 }
 
 /// What `status.json` reports besides the node's identity.
@@ -86,6 +90,9 @@ pub struct Node {
     /// Held while `status.json` is written, so writes land in the order of the events.
     status: Mutex<LinkStatus>,
     config: Mutex<NodeConfig>,
+    /// The projects that run only under named Claude accounts (see `guard_refusal`), kept in a
+    /// file of the node's own (`config::AccountGuard`), never in `node.json`.
+    account_guard: Mutex<Vec<fleet_proto::ProjectAccount>>,
     agents: Mutex<HashMap<String, AgentHandle>>,
     pending: Mutex<HashMap<String, PendingCall>>,
     next_call: AtomicU64,
@@ -146,6 +153,11 @@ pub struct Node {
     /// written (`Body::RunPartial`). Cleared on every disconnect, like `disk_wanted`: only an
     /// orchestrator that asked on the current connection reads a partial.
     watching: Mutex<HashSet<String>>,
+    /// The owner's own Claude Code sessions joined to the fleet (see `session`).
+    sessions: Mutex<session::Sessions>,
+    /// The orchestrator on the current connection takes joins (`Body::SessionsWanted`). Cleared
+    /// on every disconnect, like `disk_wanted`.
+    sessions_wanted: AtomicBool,
 }
 
 impl Node {
@@ -156,6 +168,9 @@ impl Node {
         node_name: String,
     ) -> Result<Arc<Self>> {
         let config = NodeConfig::load(&data_dir)?;
+        let account_guard = config::AccountGuard::load_or_move(&data_dir, &config)
+            .context("the Claude accounts guard (delete the file to have the orchestrator send it again)")?
+            .projects;
         // A run's MCP config (it holds the kit's secrets) is deleted when the run exits; one a
         // crashed node process left behind belongs to no run now, so it goes at start.
         let _ = std::fs::remove_dir_all(data_dir.join("mcp"));
@@ -169,6 +184,7 @@ impl Node {
             started: config::process::start_time(std::process::id()),
             status: Mutex::new(LinkStatus::default()),
             config: Mutex::new(config),
+            account_guard: Mutex::new(account_guard),
             agents: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_call: AtomicU64::new(1),
@@ -190,6 +206,8 @@ impl Node {
             link_gen: AtomicU64::new(0),
             strict_mcp: Mutex::new(None),
             watching: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(Default::default()),
+            sessions_wanted: AtomicBool::new(false),
         });
         // Replaces whatever a previous node process left, so the tray sees this pid at once.
         node.update_status(|_| {});
@@ -549,6 +567,17 @@ impl Node {
     pub async fn run(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<Inbound>) -> Result<()> {
         let addr = ipc::serve(self.clone()).await?;
         *self.ipc_addr.lock().unwrap() = Some(addr);
+        // Where the owner's own sessions find this node (`fleet session ...`, see `session`): the
+        // address only, which is no secret; a joined session is told apart by the process tree.
+        if let Err(e) = config::write_private(
+            &self.data_dir.join(session::IPC_FILE),
+            serde_json::to_string(
+                &serde_json::json!({"addr": addr.to_string(), "pid": std::process::id()}),
+            )?
+            .as_bytes(),
+        ) {
+            tracing::warn!("could not write where the owner's sessions find this node: {e:#}");
+        }
         tokio::spawn(self.clone().watch_config());
         tokio::spawn(self.clone().report_disk_periodically());
 
@@ -566,6 +595,7 @@ impl Node {
                     self.disk_wanted.store(false, Ordering::Release);
                     self.assignments_heard.store(false, Ordering::Release);
                     self.watching.lock().unwrap().clear();
+                    self.sessions_wanted.store(false, Ordering::Release);
                     self.update_status(|s| s.connected = false);
                 }
                 Inbound::Message { body, .. } => {
@@ -598,6 +628,10 @@ impl Node {
                     return;
                 }
                 drop(agents);
+                // One of the owner's joined sessions: it is let go (the owner stopped its task).
+                if self.session_stopped(&stop.agent_id, &stop.task_id, &stop.run_id) {
+                    return;
+                }
                 // A run still waiting for its clone never starts; it ends as a killed one does,
                 // once the git it alone was waiting for is stopped.
                 self.stop_waiting(&stop);
@@ -647,6 +681,8 @@ impl Node {
                             .filter(|p| p.task_id == task_id && p.run_id == run_id)
                             .map(|p| p.texts.push(text.clone()))
                             .is_some()
+                        // A joined session's run keeps it for the session's next command.
+                        || self.session_text(&task_id, &run_id, &text)
                 };
                 if !delivered {
                     self.event(
@@ -697,11 +733,39 @@ impl Node {
                 *self.watching.lock().unwrap() = tasks.into_iter().collect();
             }
             Body::WatchCheck(check) => self.watch_check(*check),
+            Body::ProjectAccounts(guard) => {
+                let mut held = self.account_guard.lock().unwrap();
+                let file = config::AccountGuard {
+                    projects: guard.clone(),
+                };
+                if let Err(e) = file.save(&self.data_dir) {
+                    // Still enforced for this process; the file keeps the last guard it saved.
+                    tracing::warn!("could not save the accounts guard: {e:#}");
+                }
+                *held = guard;
+            }
+            Body::AccountTest(t) => self.account_test(*t),
+            Body::SessionsWanted => self.sessions_wanted_now(),
+            Body::SessionDecision(d) => self.session_decision(*d),
+            Body::SessionEnd(e) => self.session_end(&e.request, &e.reason),
             other => tracing::warn!("unexpected message for a node: {other:?}"),
         }
     }
 
     fn spawn_agent(self: &Arc<Self>, spawn: SpawnAgent) {
+        // A client's project never runs on this node's own login (the orchestrator's
+        // `accounts`), whatever the orchestrator that sent it knows.
+        let refusal = guard_refusal(&self.account_guard.lock().unwrap(), &spawn);
+        if let Some(reason) = refusal {
+            tracing::warn!("refusing a run: {reason}");
+            self.event(
+                &spawn.agent_id,
+                &spawn.task_id,
+                &spawn.run_id,
+                AgentEventKind::SpawnFailed { reason },
+            );
+            return;
+        }
         match self.clone_source(&spawn.project) {
             Some((root, url)) => self.prepare_then_spawn(spawn, root, url),
             None => self.start_agent(spawn),
@@ -823,14 +887,17 @@ impl Node {
             agents.remove(agent_id);
         }
         drop(agents);
-        // Fail any tool call the dead process was waiting on, so nothing leaks.
-        let live: Vec<String> = self
+        // Fail any tool call the dead process was waiting on, so nothing leaks. A joined session's
+        // calls are not a process of this node's (see `session`): they stay, or the session
+        // taking over a task would lose its own call the moment that task's run exited.
+        let mut live: Vec<String> = self
             .agents
             .lock()
             .unwrap()
             .values()
             .map(|h| h.run_id.clone())
             .collect();
+        live.extend(self.session_runs());
         self.pending
             .lock()
             .unwrap()
@@ -895,7 +962,10 @@ impl Node {
             )
         };
         // A run waiting for its project's clone is running as far as the orchestrator is
-        // concerned: it must not take it for one that ended.
+        // concerned: it must not take it for one that ended. So is a joined session's run (see
+        // `session`), for as long as its binding lasts: no process of the node's is behind it,
+        // and it takes no slot (`running_agents` leaves it out).
+        let sessions = self.session_runs();
         let (running_agents, running_runs) = {
             let agents = self.agents.lock().unwrap();
             let preparing = self.preparing.lock().unwrap();
@@ -905,6 +975,7 @@ impl Node {
                     .values()
                     .map(|h| h.run_id.clone())
                     .chain(preparing.values().map(|p| p.run_id.clone()))
+                    .chain(sessions)
                     .collect(),
             )
         };
@@ -1245,6 +1316,27 @@ impl Node {
     }
 }
 
+/// Why the guard refuses `spawn`: its project runs only under named accounts, and the spawn
+/// brings none of them.
+pub fn guard_refusal(guard: &[fleet_proto::ProjectAccount], spawn: &SpawnAgent) -> Option<String> {
+    let g = guard.iter().find(|g| g.project == spawn.project)?;
+    match &spawn.account {
+        Some(a) if g.allowed.iter().any(|n| n == a.name()) => None,
+        Some(a) => Some(format!(
+            "project {} runs only under the Claude account {}, not {}",
+            spawn.project,
+            g.allowed.join(" or "),
+            a.name()
+        )),
+        None => Some(format!(
+            "project {} runs only under the Claude account {}, and this run brought none \
+             (an orchestrator older than accounts?): it does not run on this node's own login",
+            spawn.project,
+            g.allowed.join(" or ")
+        )),
+    }
+}
+
 /// Saves settings pushed by the orchestrator into `node.json` and returns whether the mapped
 /// projects in memory changed.
 ///
@@ -1285,6 +1377,42 @@ mod tests {
             auth: ClaudeAuth::Default,
             max_agents,
         }
+    }
+
+    #[test]
+    fn a_guarded_project_never_runs_on_the_nodes_own_login() {
+        let guard = vec![fleet_proto::ProjectAccount {
+            project: "client".into(),
+            allowed: vec!["Work".into()],
+        }];
+        let spawn = |project: &str, account: Option<&str>| SpawnAgent {
+            agent_id: "a".into(),
+            task_id: "t".into(),
+            project: project.into(),
+            role: "implementor".into(),
+            prompt: String::new(),
+            append_system_prompt: None,
+            resume_session_id: None,
+            permission_mode: "plan".into(),
+            after_plan_mode: None,
+            model: None,
+            extra_args: vec![],
+            extra_mcp_servers: None,
+            secret_files: vec![],
+            run_id: "r".into(),
+            account: account.map(|n| fleet_proto::RunAccount::Token {
+                name: n.into(),
+                token: "t".into(),
+            }),
+            work_dir: None,
+        };
+        assert!(guard_refusal(&guard, &spawn("client", None)).is_some());
+        assert!(guard_refusal(&guard, &spawn("client", Some("Other"))).is_some());
+        assert!(guard_refusal(&guard, &spawn("client", Some("Work"))).is_none());
+        assert!(
+            guard_refusal(&guard, &spawn("mine", None)).is_none(),
+            "not guarded"
+        );
     }
 
     #[test]

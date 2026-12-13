@@ -53,10 +53,12 @@ pub mod kit;
 pub mod node;
 pub mod redact;
 pub mod repo;
+pub mod session;
 pub mod watch;
 
 pub use agent::{
-    AgentEvent, AgentEventKind, RunPartial, SecretFile, SpawnAgent, StopAgent, ToolCall, ToolResult,
+    AccountTest, AccountTested, AgentEvent, AgentEventKind, ProjectAccount, RunAccount, RunPartial,
+    SecretFile, SpawnAgent, StopAgent, ToolCall, ToolResult,
 };
 pub use kit::{
     Kit, KitCapture, KitCaptureRequest, KitContent, KitFile, KitItemStatus, KitMcp, KitPlugin,
@@ -214,6 +216,30 @@ pub enum Body {
     WatchCheck(Box<watch::WatchCheck>),
     /// Node -> orchestrator: what that check found, and whether to wake the agent.
     WatchChecked(Box<watch::WatchChecked>),
+
+    // Claude accounts per project (the orchestrator's `accounts`). Appended after release
+    // v0.2.55: the orchestrator sends its two only to a node that [`node_is_current`], and a node
+    // sends `AccountTested` only in answer to an `AccountTest`.
+    /// Orchestrator -> node: the projects that run only under named accounts (the node's guard).
+    /// Replaces the previous list; sent on connect and after every change.
+    ProjectAccounts(Vec<ProjectAccount>),
+    /// Orchestrator -> node: try this account with one short call.
+    AccountTest(Box<AccountTest>),
+    /// Node -> orchestrator: how the try went.
+    AccountTested(AccountTested),
+    // The owner's own sessions joined to the fleet (see [`session`]). Appended after release
+    // v0.2.55: the orchestrator sends its three only to a node that [`node_is_current`], and a
+    // node sends its two only after `SessionsWanted` on the current connection.
+    /// Orchestrator -> node, on connect: this orchestrator takes joins; report them.
+    SessionsWanted,
+    /// Node -> orchestrator: a session asks to join.
+    SessionJoin(Box<session::SessionJoin>),
+    /// Orchestrator -> node: the owner's decision, or what an approved session now works on.
+    SessionDecision(Box<session::SessionDecision>),
+    /// Orchestrator -> node: the session is no longer the fleet's.
+    SessionEnd(session::SessionEnd),
+    /// Node -> orchestrator: an approved session left, or its process exited.
+    SessionLeft(session::SessionLeft),
 }
 
 /// Which release a node should move to, and where to fetch it.
@@ -319,9 +345,25 @@ impl Body {
     /// — which is also what keeps them from an older release a rollback puts in its place, which
     /// could not decode them and would drop the link for good.
     pub fn is_ephemeral(&self) -> bool {
+        // The accounts guard is sent again on every connect, and a Test is waited on for a few
+        // minutes at most: neither is worth anything to another process.
+        // A join's messages too: a request is the asking process's, which a restarted peer knows
+        // nothing of (the session asks again), and the node reports what is still bound when the
+        // orchestrator says `SessionsWanted` again.
         matches!(
             self,
-            Body::RunPartial(_) | Body::WatchTasks(_) | Body::WatchCheck(_) | Body::WatchChecked(_)
+            Body::RunPartial(_)
+                | Body::WatchTasks(_)
+                | Body::WatchCheck(_)
+                | Body::WatchChecked(_)
+                | Body::ProjectAccounts(_)
+                | Body::AccountTest(_)
+                | Body::AccountTested(_)
+                | Body::SessionsWanted
+                | Body::SessionJoin(_)
+                | Body::SessionDecision(_)
+                | Body::SessionEnd(_)
+                | Body::SessionLeft(_)
         )
     }
 
@@ -598,6 +640,11 @@ mod tests {
                     name: "jira".into(),
                     content: "JIRA_TOKEN=x\n".into(),
                 }],
+                account: Some(RunAccount::Token {
+                    name: "work".into(),
+                    token: "sk-ant-oat01-x".into(),
+                }),
+                work_dir: Some("C:/Users/me".into()),
             })),
         });
         roundtrip(Envelope {

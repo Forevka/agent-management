@@ -68,6 +68,11 @@ export type Item = {
   payload?: Record<string, unknown>
   task_title?: string
   related?: Item[]
+  /// An agent's request the owner put off (`snooze`): no reminder before this time.
+  snoozed_until?: string | null
+  /// Whether it can be snoozed, and closed as not needed (a plan cannot be closed).
+  snoozable?: boolean
+  closable?: boolean
 }
 
 /** One thing a task belongs to in somebody else's tracker. */
@@ -141,7 +146,50 @@ export type Task = {
   ticket?: TaskTicket | null
   /** Whom it waits on outside the fleet, other than the owner; `null` while it waits on nobody. */
   external?: TaskExternal | null
+  /** The Claude account its newest run signed in with; `null` while no project has an account. */
+  account?: TaskAccount | null
 }
+
+/** Which Claude account a task runs under (`accounts`): its label, in the account's hue, and
+ *  whether that is its project's fallback rather than its primary. */
+export type TaskAccount = {
+  /** null for an account removed since the run. */
+  name: string | null
+  label: string
+  color: string
+  fallback: boolean
+  /** `ran` (its newest run's account), `next` (no run yet: what it would start under), `before`
+   *  (its newest run predates accounts: the node's own login) or `removed` (that account is gone).
+   *  Absent from an older server. */
+  run?: 'ran' | 'next' | 'before' | 'removed'
+}
+
+/** A Claude account (`accounts::list_json`): never its token, only whether one is set. */
+export type ClaudeAccount = {
+  id: number
+  name: string
+  /** `personal` (the node's own login), `token` (claude setup-token) or `api_key`. */
+  kind: 'personal' | 'token' | 'api_key'
+  label: string
+  color: string
+  has_secret: boolean
+  /** `ok`, `failing` (it refused a run) or `disabled`. */
+  state: 'ok' | 'failing' | 'disabled'
+  /** Out of usage (or of API credit) until then. */
+  limited_until: string | null
+  limited_why: 'usage' | 'credit' | null
+  last_error: string | null
+  five_hour: number | null
+  seven_day: number | null
+  usage_at: string | null
+  /** Its own roadmap windows ("07:00,12:00"), or null for the fleet's. */
+  sessions: string | null
+  window_minutes: number | null
+  primary_of: string[]
+  fallback_of: string[]
+}
+
+export type ClaudeAccounts = { accounts: ClaudeAccount[]; colors: string[] }
 
 /** A workflow's settings (`workflows::info`): a schedule preset or on-demand, paused or not, and who
  * approves its plans. */
@@ -210,6 +258,8 @@ export type Session = {
   title?: string | null
   /** What it cost at API prices, once a turn ended. */
   cost_usd?: number | null
+  /** The Claude account it signed in with (`null`: the node's own login). */
+  account?: string | null
 }
 
 export type Node = {
@@ -347,6 +397,8 @@ export type ProjectDetail = {
   open?: Task[]
   sessions: number
   open_tasks: number
+  /** Which Claude accounts its work runs under (absent from an older server). */
+  claude?: { primary: number; fallback: number | null; accounts: ClaudeAccount[] }
 }
 
 export type Todo = {
@@ -586,6 +638,19 @@ export type RoadmapItem = {
   origin: string | null
   /** The feature whose plan put it on the roadmap (its feature owner's task). */
   feature?: string | null
+  /** The lane it is planned in: an index into `Roadmap.lanes` (its project's Claude account). */
+  lane?: number
+}
+
+/** One Claude account's usage windows on the roadmap (`roadmap::Lane`). The first is Personal's. */
+export type RoadmapLane = {
+  account: number | null
+  name: string
+  label: string
+  color: string
+  sessions: string[]
+  window_minutes: number
+  now: { day: number; session: number; open: boolean }
 }
 
 export type SprintRef = { id: number; name: string; starts_on: string; ends_on: string; span: string; current: boolean; next: boolean }
@@ -602,6 +667,11 @@ export type Roadmap = {
   window_minutes: number
   limit: number
   now: { day: number; session: number; open: boolean }
+  /** Each Claude account's windows (absent from an older server, which has one: `sessions`). */
+  lanes?: RoadmapLane[]
+  /** The lane each project's tickets plan in, for projects not in lane 0 (absent from an older
+   *  server). */
+  project_lanes?: Record<string, number>
   items: RoadmapItem[]
   open_card: number | null
   sync: {

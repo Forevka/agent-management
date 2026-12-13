@@ -313,6 +313,17 @@ async fn handle_update(o: &Arc<Orchestrator>, bot: &Bot, chat_id: i64, u: Update
                 .await;
             return;
         }
+        // Snoozing an agent's request, or closing it as not needed (see `snooze`).
+        if let Some(data) = cb.data.as_deref().filter(|d| crate::snooze::is_button(d)) {
+            let msg = cb.message.as_ref().map(|m| m.message_id);
+            let reply = crate::snooze::button(o, data, msg)
+                .await
+                .unwrap_or_else(|e| format!("Failed: {e:#}"));
+            let _ = bot
+                .answer_callback_query(&cb.id, Some(&clip(&reply, 190)))
+                .await;
+            return;
+        }
         // Taking back something a habit did, or paused it, must always work.
         if let Some(data) = cb.data.as_deref().filter(|d| crate::habits::is_button(d)) {
             let reply = crate::habits::button(o, data)

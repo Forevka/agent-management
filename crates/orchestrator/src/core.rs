@@ -75,6 +75,12 @@ pub struct Orchestrator {
     /// The brain's database reads: a pool of their own that logs in as a read-only role, set up
     /// on first use after each start (see `db_read`). Never the pool above.
     pub(crate) db_reader: tokio::sync::Mutex<Option<PgPool>>,
+    /// Runs the orchestrator closes on purpose so that their task carries on in a new process
+    /// (a session cut off by its account's limit, one whose account its project no longer allows;
+    /// see `accounts`): their exit is a rest whatever its code, and the wakeup that carries the
+    /// task on waits until it has come. In memory: after a restart the node's report of what
+    /// still runs settles such a run (`node_info`).
+    closing: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// How often one task may post with a sound (`fleet agent post --notify`).
@@ -123,6 +129,7 @@ impl Orchestrator {
             live: Default::default(),
             away,
             db_reader: Default::default(),
+            closing: Default::default(),
         });
         // Weak, so the consumer does not keep the orchestrator alive; the channel closes with it.
         let weak = Arc::downgrade(&o);
@@ -166,6 +173,16 @@ impl Orchestrator {
         }
         loud.insert(task_id.to_owned(), now);
         true
+    }
+
+    /// Notes that run `run_id` is being closed on purpose (see `closing`).
+    pub(crate) fn closing_on_purpose(&self, run_id: &str) {
+        self.closing.lock().unwrap().insert(run_id.to_owned());
+    }
+
+    /// Whether run `run_id` is being closed on purpose and has not exited yet.
+    pub(crate) fn is_closing(&self, run_id: &str) -> bool {
+        self.closing.lock().unwrap().contains(run_id)
     }
 
     /// Queues a message for the brain (see `brain_tx`). Never waits.
@@ -246,6 +263,25 @@ impl Orchestrator {
                 Body::KitStatus(s) => crate::kit::statuses(self, peer, s).await?,
                 Body::AgentEvent(ev) => self.agent_event(peer, ev).await?,
                 Body::RunPartial(p) => crate::live::partial(self, p),
+                Body::AccountTested(t) => crate::accounts::tested(t),
+                // One of the owner's own sessions asks to join, or left (see `sessions`). Both off
+                // the event loop: a join posts the owner's card, a leave may start a run.
+                Body::SessionJoin(j) => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::sessions::join(&this, peer, *j).await {
+                            tracing::warn!("a session's join failed: {e:#}");
+                        }
+                    });
+                }
+                Body::SessionLeft(l) => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::sessions::left(&this, peer, l).await {
+                            tracing::warn!("a session's leave failed: {e:#}");
+                        }
+                    });
+                }
                 // Handled off the event loop: firing a watch delivers to a session, which may
                 // wait on a task's lock.
                 Body::WatchChecked(c) => {
@@ -306,6 +342,9 @@ impl Orchestrator {
             .fetch_all(&self.db)
             .await?;
             self.runs_lost(&ended, "its node restarted").await;
+            // The owner's sessions bound through it went with its memory: their tasks wait for
+            // them (see `sessions`).
+            crate::sessions::node_restarted(self, &id).await;
             let cancelled: Vec<crate::model::HumanItemRow> = sqlx::query_as(
                 "update human_items set state = 'cancelled' where node_id = $1 and state = 'open' and kind in ('plan','question','permission') returning *",
             )
@@ -341,6 +380,9 @@ impl Orchestrator {
         .execute(&self.db)
         .await?;
         self.push_node_settings(&id).await?;
+        // Which projects run only under their own Claude accounts, before any run can be sent
+        // (messages arrive in order): the node refuses one that comes without (see `accounts`).
+        crate::accounts::send_guard(self, peer, &hello.app_version).await;
         self.push_project_list(Some(peer)).await?;
         // This orchestrator reads disk reports; a node that can read the request starts sending
         // them (one now, then every few minutes). An older node is never asked: it could not
@@ -369,6 +411,8 @@ impl Orchestrator {
         }
         // Sessions the owner is watching on the web, so this node's runs of them stream too.
         crate::live::on_connect(self, peer, &hello.app_version);
+        // The owner's own Claude Code sessions may join through it (see `sessions`).
+        crate::sessions::on_connect(self, peer, &hello.app_version);
         Ok(())
     }
 
@@ -452,11 +496,16 @@ impl Orchestrator {
             .await?;
         // A run we think is alive that the node no longer has has ended, and its exit event was
         // lost. Runs dispatched in the last minute are spared: this report may predate the spawn.
-        let ended: Vec<TaskRow> = sqlx::query_as(
+        // So is a joined session of the owner's, which no node process runs: the node lists it as
+        // long as it is bound, but an older node, or a report that crossed the binding on the
+        // link, must not end it; its leaving is told by `SessionLeft` (see `sessions`).
+        let ended: Vec<TaskRow> = sqlx::query_as(&format!(
             "update tasks set running = false where node_id = $1 and running
              and not (coalesce(run_id, '') = any($2)) and coalesce(dispatched_at, now()) < now() - interval '60 seconds'
+             and not {}
              returning *",
-        )
+            crate::sessions::IS_SESSION_RUN
+        ))
         .bind(&id)
         .bind(&info.running_runs)
         .fetch_all(&self.db)
@@ -517,6 +566,14 @@ impl Orchestrator {
                 }
             }
             AgentEventKind::Output { json } => {
+                // A joined session's transcript comes from the owner's own window, which the node
+                // does not redact (it has no secrets of the session's to know): every vault value
+                // is taken out here, before anything keeps or reads the line (see `sessions`).
+                let json = if crate::sessions::is_session_agent(&agent_id) {
+                    crate::sessions::clean_line(self, json).await
+                } else {
+                    json
+                };
                 // What the agent says in its own words, kept while the owner waits for an
                 // answer (cheap checks first: most lines are tool traffic, not speech).
                 // Cheap checks first, and no exact punctuation: whether a line is written
@@ -541,7 +598,7 @@ impl Orchestrator {
                             if let Err(e) = crate::usage::record_turn(self, &run_id, v).await {
                                 tracing::warn!(run = %run_id, "recording a turn's cost failed: {e:#}");
                             }
-                            crate::usage::turn_ended(self, peer, current_task, v).await
+                            crate::usage::turn_ended(self, peer, &run_id, current_task, v).await
                         }
                         Some("rate_limit_event") => {
                             crate::usage::event(self, peer, &run_id, v).await
@@ -567,6 +624,8 @@ impl Orchestrator {
             }
             AgentEventKind::Stderr { line } => self.record(&task_id, "err", &line).await?,
             AgentEventKind::Exited { code } => {
+                // Taken first, whatever happens below, so the set never keeps an ended run.
+                let on_purpose = self.closing.lock().unwrap().remove(&run_id);
                 self.record(&task_id, "exit", &format!("{code:?}")).await?;
                 // A run ends here whether or not it is still the task's current one: a replaced
                 // run is over too, and its row is history either way.
@@ -658,9 +717,14 @@ impl Orchestrator {
                     "cancelled: the agent's session ended",
                 );
                 // An agent that finished, or a session closed while idle, simply rests; anything
-                // else that ends a run is worth telling the owner about.
-                let idle_exit = code == Some(0)
-                    && matches!(task.status.as_str(), status::RUNNING | status::WAITING);
+                // else that ends a run is worth telling the owner about. So does a session the
+                // orchestrator closed on purpose for its task to carry on in a new process (see
+                // `closing`), whatever exit the close produced: a CLI cut off by its limit can
+                // exit with an error, and a failure here would end the task and drop the wakeup
+                // that carries it on.
+                let idle_exit = on_purpose
+                    || (code == Some(0)
+                        && matches!(task.status.as_str(), status::RUNNING | status::WAITING));
                 if task.status != status::DONE
                     && !crate::model::is_builtin_task(&task.id)
                     && !idle_exit
@@ -1193,6 +1257,10 @@ impl Orchestrator {
             // order goes on as usual.
             if let Err(e) = crate::human::remind(&self).await {
                 tracing::warn!("reminders failed: {e:#}");
+            }
+            // Joins of the owner's own sessions nobody answered (see `sessions`).
+            if let Err(e) = crate::sessions::expire(&self).await {
+                tracing::warn!("expiring unanswered session joins failed: {e:#}");
             }
             if let Err(e) = crate::workflows::run_due(&self).await {
                 tracing::warn!("ticking due workflows failed: {e:#}");

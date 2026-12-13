@@ -636,6 +636,50 @@ this release with the project checked out. Change the model in `.env`:
 FLEET_WATCH_MODEL=claude-haiku-5-5
 ```
 
+### Claude accounts per project
+
+Every node runs Claude under its own login (Personal) unless a project says otherwise. To run a
+client's project under the client's subscription:
+
+1. On a machine signed in to that subscription, run `claude setup-token` and copy the token it
+   prints (a year-long OAuth token; it saves nothing on that machine). An Anthropic API key works
+   too, billed per use.
+2. In the web UI, Integrations → Claude accounts → **Add an account**, paste it, and press **Test**:
+   a node signs in with it once and says which login Claude used.
+3. On the project's settings page, choose the **primary** account and, if you allow it, a
+   **fallback**. The project's work switches to the fallback when the primary runs out, and back,
+   without telling you. With no fallback, the work waits.
+
+Nothing goes in `.env`. A project's account is used only by nodes on the orchestrator's release; an
+older node is given only runs on its own login, and a node on this release refuses a run of a
+project with no Personal among its accounts that arrives without one of them, even from an older
+orchestrator after a rollback. A rollback of the orchestrator alone therefore cannot start a client's
+project on your personal login; a node rolled back too could (it knows no guard).
+
+An account can have its own roadmap windows (Manage → Roadmap windows, "07:00,12:00,17:00", and
+their length in minutes): its projects' tickets are planned in those, separately from Personal's.
+
+### Joining your own Claude Code session
+
+A Claude Code session you opened yourself on a machine that runs a node can join
+the fleet: tell it to run `fleet session join` (the node's `fleet` must be on its
+`PATH`, as the Windows installer puts it, and Claude Code must be its native build:
+on Windows `claude.exe`, not an npm install, which runs as `node.exe`). The command
+prints four letters and ends; you approve the join on a card in the fleet's own
+"needs you" or on the web, which shows those letters, the folder and the process
+that asked, and the session waits for your answer with `fleet session status
+--wait`. From then on that session reads the fleet and works on a task of its own,
+and its work shows on the task's page; whatever it does to other tasks or tickets
+asks you on a card first. (The node tells your session apart by its process tree,
+which another process of your Windows user could imitate: your approval is what
+makes it yours.) Run `fleet session setup` once per machine to install the prompt
+hook, so what the fleet writes to a joined session shows when you send your next
+message (sessions started before it see messages only with their fleet commands).
+`fleet session leave --handoff` has the fleet finish the task by resuming the same
+session once you close the window. `fleet session` talks only to the node that
+wrote `ipc.json` in its data folder (`FLEET_DATA_DIR`). Nothing to configure on
+the orchestrator.
+
 ### The Jira page
 
 Nothing to set up beyond a Jira key on each project (and its credential folder).

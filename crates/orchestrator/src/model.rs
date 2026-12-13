@@ -157,6 +157,9 @@ pub const FEATURE_ROLE: &str = "feature";
 /// The role of a project's planner agent. Not one of the fleet's own sessions: a planner is held
 /// for usage and disk like any worker, and takes a node slot.
 pub const PLANNER_ROLE: &str = "planner";
+/// The role of a joined session's agent: one of the owner's own Claude Code sessions, which no
+/// node runs (see `sessions`). It speaks with the orchestrator's powers while its join is active.
+pub const SESSION_ROLE: &str = "session";
 
 /// The fleet's own task keys: `F-41`.
 ///
@@ -270,6 +273,12 @@ pub struct HumanItemRow {
     pub route: Option<String>,
     /// When the owner was first shown an item triage held.
     pub carded_at: Option<DateTime<Utc>>,
+    /// Until when the owner snoozed it (`snooze`): no reminder before then.
+    #[sqlx(default)]
+    pub snoozed_until: Option<DateTime<Utc>>,
+    /// Its latest reminder (`human::remind`), the one with the snooze buttons.
+    #[sqlx(default)]
+    pub reminder_msg: Option<i64>,
 }
 
 /// Task states. Kept as text in the database so they read well in SQL.

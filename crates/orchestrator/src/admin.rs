@@ -928,6 +928,9 @@ pub async fn execute(o: &Arc<Orchestrator>, actor: Actor, action: &AdminAction) 
                     o2.server.disconnect(key);
                 }
                 o2.runs_lost(&ended, "its node was revoked").await;
+                // The owner's sessions joined through it end too: their tasks wait for them with
+                // no agent (see `sessions`).
+                crate::sessions::node_restarted(&o2, &id).await;
                 // Work waiting for a node (including a brain with messages) can go elsewhere.
                 tasks::dispatch_queued(&o2).await;
             });

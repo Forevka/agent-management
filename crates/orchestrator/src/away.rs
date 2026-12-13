@@ -445,9 +445,13 @@ async fn end(o: &Arc<Orchestrator>, away: Away, by: &str) -> Result<String> {
     // What waited on the owner meanwhile is in the catch-up: the reminders it would otherwise
     // set off all at once, on top of it, start counting again from now.
     if let Err(e) =
-        sqlx::query("update human_items set reminded_at = now() where state = 'open' and blocking")
-            .execute(&o.db)
-            .await
+        // A request the owner snoozed keeps its time (`snooze` set `reminded_at` for it).
+        sqlx::query(
+            "update human_items set reminded_at = greatest(now(), coalesce(reminded_at, now()))
+              where state = 'open' and blocking",
+        )
+        .execute(&o.db)
+        .await
     {
         tracing::warn!("restarting reminders after away failed: {e:#}");
     }

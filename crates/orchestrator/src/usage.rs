@@ -34,7 +34,7 @@ use crate::{
 const UNKNOWN_RESET_MINUTES: i64 = 60;
 /// How long after the reset a task the limit cut off is woken: the window has reopened by then,
 /// and the clocks of the node and the orchestrator need not agree to the second.
-const RESUME_AFTER_RESET_SECS: i64 = 120;
+pub(crate) const RESUME_AFTER_RESET_SECS: i64 = 120;
 
 /// Whether `node` is out of Claude usage right now, so no new task run should start there.
 pub fn held(node: &NodeRow) -> bool {
@@ -71,11 +71,16 @@ pub async fn event(
         return Ok(());
     }
     let node_id = peer.to_string();
-    sqlx::query("update nodes set claude_usage = $2, claude_usage_at = now() where id = $1")
-        .bind(&node_id)
-        .bind(sqlx::types::Json(info))
-        .execute(&o.db)
-        .await?;
+    // A run under one of the project's own accounts reports that account's limits, not the
+    // node's (see `accounts`).
+    let account = crate::accounts::of_run(o, run_id).await?;
+    if account.is_none() {
+        sqlx::query("update nodes set claude_usage = $2, claude_usage_at = now() where id = $1")
+            .bind(&node_id)
+            .bind(sqlx::types::Json(info))
+            .execute(&o.db)
+            .await?;
+    }
     // The run's view of the five-hour window: the first reading it saw, and the latest. When the
     // window resets while it runs (another reset time), what it used of the old one (first to
     // last reading) is kept in `window_prior` and the readings start over in the new one.
@@ -103,11 +108,24 @@ pub async fn event(
         .execute(&o.db)
         .await?;
     }
+    if let Some(a) = account {
+        return crate::accounts::event(o, &a, run_id, info).await;
+    }
     let overage = info["isUsingOverage"] == json!(true);
     match info["status"].as_str() {
         Some("rejected") if !overage => {
             let until = reset_of(info).unwrap_or_else(unknown_reset);
-            hit(o, &node_id, until, info["rateLimitType"].as_str(), None).await?;
+            // The task is carried on by its turn's end, not here; it only says whether the work
+            // of the run that reported it waits (see `hit`).
+            let reporting = run_task(o, run_id).await?;
+            hit(
+                o,
+                &node_id,
+                until,
+                info["rateLimitType"].as_str(),
+                Cut::Reported(reporting.as_ref()),
+            )
+            .await?;
         }
         Some("allowed" | "allowed_warning") if !any_rejected(info) => {
             lift(o, &node_id).await?;
@@ -123,11 +141,15 @@ pub async fn event(
 pub async fn turn_ended(
     o: &Arc<Orchestrator>,
     peer: EndpointId,
+    run_id: &str,
     task: Option<&TaskRow>,
     line: &Value,
 ) -> Result<()> {
     if line["is_error"] != json!(true) {
         return Ok(());
+    }
+    if let Some(a) = crate::accounts::of_run(o, run_id).await? {
+        return crate::accounts::turn_ended(o, &a, task, line).await;
     }
     let text = line["result"].as_str().unwrap_or("");
     let node_id = peer.to_string();
@@ -149,14 +171,36 @@ pub async fn turn_ended(
         .or(limited)
         .or_else(|| usage.and_then(|u| reset_of(&u.0)))
         .unwrap_or_else(unknown_reset);
-    hit(o, &node_id, until, None, task).await
+    hit(o, &node_id, until, None, Cut::Off(task)).await
+}
+
+/// What a limit's report says about the task behind it.
+enum Cut<'a> {
+    /// A `rate_limit_event`: the run's task (current or not) only says whether its work waits;
+    /// carrying it on is left to its turn's end.
+    Reported(Option<&'a TaskRow>),
+    /// A turn the limit ended, of the task's current run (`None` for a replaced run's): that task
+    /// carries on, under another account at once or after the reset.
+    Off(Option<&'a TaskRow>),
+}
+
+/// The task a run belongs to.
+async fn run_task(o: &Orchestrator, run_id: &str) -> Result<Option<TaskRow>> {
+    let task: Option<String> = sqlx::query_scalar("select task_id from runs where run_id = $1")
+        .bind(run_id)
+        .fetch_optional(&o.db)
+        .await?;
+    Ok(match task {
+        Some(t) => o.task(&t).await?,
+        None => None,
+    })
 }
 
 /// Whether a failed turn's text says the subscription's usage limit ended it. Claude words it as
 /// "Claude AI usage limit reached|<reset>" or "You've hit your limit · resets 3pm". Neither an API
 /// rate limit (a 429, which Claude retries on its own) nor an API key's workspace spend limit is
 /// this, and neither may hold a node.
-fn is_limit_message(text: &str) -> bool {
+pub(crate) fn is_limit_message(text: &str) -> bool {
     let t = text.to_lowercase();
     if t.contains("workspace") || t.contains("api usage limit") {
         return false;
@@ -165,7 +209,7 @@ fn is_limit_message(text: &str) -> bool {
 }
 
 /// The reset some versions of Claude put in the message itself: `...usage limit reached|<unix>`.
-fn reset_in_message(text: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn reset_in_message(text: &str) -> Option<DateTime<Utc>> {
     let (_, tail) = text.rsplit_once('|')?;
     let secs: i64 = tail.trim().parse().ok()?;
     DateTime::from_timestamp(secs, 0).filter(|t| *t > Utc::now())
@@ -174,7 +218,7 @@ fn reset_in_message(text: &str) -> Option<DateTime<Utc>> {
 /// When the limit in `info` resets, if Claude said and it is still ahead: the latest of the
 /// event's own `resetsAt` and every window it rejected, since the node is out until all of them
 /// have reset.
-fn reset_of(info: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn reset_of(info: &Value) -> Option<DateTime<Utc>> {
     let at = |v: &Value| v.as_i64().and_then(|s| DateTime::from_timestamp(s, 0));
     let windows = info["unifiedWindows"]
         .as_object()
@@ -192,13 +236,13 @@ fn reset_of(info: &Value) -> Option<DateTime<Utc>> {
 }
 
 /// Whether any window in `info` is still rejected, which an overall `allowed` does not undo.
-fn any_rejected(info: &Value) -> bool {
+pub(crate) fn any_rejected(info: &Value) -> bool {
     info["unifiedWindows"]
         .as_object()
         .is_some_and(|w| w.values().any(|v| v["status"].as_str() == Some("rejected")))
 }
 
-fn unknown_reset() -> DateTime<Utc> {
+pub(crate) fn unknown_reset() -> DateTime<Utc> {
     Utc::now() + chrono::Duration::minutes(UNKNOWN_RESET_MINUTES)
 }
 
@@ -217,14 +261,15 @@ fn tell_owner(o: &Arc<Orchestrator>, html: String, notify: Notify) {
     });
 }
 
-/// `node_id` is out of usage until `until`: hold it, tell the owner if this is news, and have the
-/// task whose turn was cut off carry on after the reset.
+/// `node_id` is out of usage until `until`: hold it, have the task whose turn was cut off carry
+/// on (under another of its project's accounts at once when one is usable, else after the
+/// reset), and tell the owner if this is news and work waits.
 async fn hit(
     o: &Arc<Orchestrator>,
     node_id: &str,
     until: DateTime<Utc>,
     kind: Option<&str>,
-    task: Option<&TaskRow>,
+    cut: Cut<'_>,
 ) -> Result<()> {
     // News only when the node was not already held: one limit cuts off every run on the node,
     // and each says so. Decided by the update itself, so two at once still make one notice.
@@ -237,6 +282,31 @@ async fn hit(
     .bind(until)
     .fetch_optional(&o.db)
     .await?;
+    // Not a planner's estimate, nor the fleet's own sessions: a planner's session cut off
+    // without an estimate is nudged or handed to the brain by the planner's own tick, never
+    // woken into a queue an older release would run (`carry_on` leaves both alone). The
+    // cut-off session is closed first when the task switches: Claude keeps it open, signed in
+    // with the login that ran out.
+    let (task, switched) = match cut {
+        Cut::Off(Some(t)) => (Some(t), crate::accounts::carry_on(o, t, Some(until)).await?),
+        Cut::Off(None) => (None, false),
+        Cut::Reported(t) => {
+            let switches = match t {
+                Some(t) => crate::accounts::can_switch(o, t).await?,
+                None => false,
+            };
+            (t, switches)
+        }
+    };
+    // Heard only when work waits, as the owner asked: the task behind this report when it cannot
+    // carry on under another account, or any project that needs this node's own login and has
+    // no other usable now, whatever the reporting task did.
+    let waits = || async {
+        Ok::<_, anyhow::Error>(
+            task.is_some_and(|t| crate::accounts::waits_after_cut_off(t, switched))
+                || crate::accounts::node_waits(o, node_id).await?,
+        )
+    };
     if let Some(name) = fresh {
         tracing::info!(node = %name, %until, "Claude usage limit reached");
         o.audit(
@@ -257,7 +327,9 @@ async fn hit(
             esc(&name),
             esc(&local_time(o, until).await)
         );
-        tell_owner(o, html, Notify::Sound);
+        if waits().await? {
+            tell_owner(o, html, Notify::Sound);
+        }
     } else {
         // Already held: a later reset (another window ran out too) moves the hold, never an
         // earlier one; the owner hears quietly when it moves by more than a few minutes, since
@@ -278,6 +350,7 @@ async fn hit(
         .await?;
         if let (Some(name), Some(old)) = (name, old)
             && until > old + chrono::Duration::minutes(10)
+            && waits().await?
         {
             let html = format!(
                 "⏸ <b>{}</b>: Claude usage is out for longer, until {}.",
@@ -286,11 +359,6 @@ async fn hit(
             );
             tell_owner(o, html, Notify::Silent);
         }
-    }
-    // Not a planner's estimate: a session cut off without an estimate is nudged or handed to the
-    // brain by the planner's own tick, never woken into a queue an older release would run.
-    if let Some(task) = task.filter(|t| !crate::model::is_builtin_task(&t.id) && !t.is_estimate()) {
-        resume_later(o, task, until).await?;
     }
     Ok(())
 }
@@ -329,30 +397,40 @@ async fn lift(o: &Arc<Orchestrator>, node_id: &str) -> Result<()> {
 }
 
 /// What a task cut off by the limit is told when it is woken.
-const RESUME_NOTE: &str = "Your last turn was cut off by the Claude usage limit on your machine, \
+pub(crate) const RESUME_NOTE: &str = "Your last turn was cut off by the Claude usage limit on your machine, \
      which has reset now. Carry on from where you stopped: check what you had already done first, \
      since nothing after the cut-off happened.";
 
-/// Wakes `task` a little after `until`, through an ordinary wakeup armed by the orchestrator.
-/// One per task: a limit that cuts off several turns of one task in a row is still one cut-off.
-/// Not for a task that is over or stopped by now (read afresh: the row the caller holds may
-/// predate a stop).
-async fn resume_later(o: &Orchestrator, task: &TaskRow, until: DateTime<Utc>) -> Result<()> {
+/// Wakes `task` at `at` with `note`, through an ordinary wakeup armed by the orchestrator. One
+/// per task: a limit that cuts off several turns of one task in a row is still one cut-off. After
+/// a reset ([`RESUME_NOTE`]) the latest time wins, since the task can only carry on once every
+/// limit that cut it off has reset; carrying on under another account (the switch, see
+/// `accounts`) the given time wins, as it is sooner. Not for a task that is over or stopped by now
+/// (read afresh: the row the caller holds may predate a stop).
+pub(crate) async fn resume_at(
+    o: &Orchestrator,
+    task: &TaskRow,
+    at: DateTime<Utc>,
+    note: &str,
+) -> Result<()> {
     let Some(task) = o.task(&task.id).await? else {
         return Ok(());
     };
     if crate::tasks::is_finished(&task) {
         return Ok(());
     }
-    let at = until + chrono::Duration::seconds(RESUME_AFTER_RESET_SECS);
+    let after_reset = note == RESUME_NOTE;
     let moved = sqlx::query(
-        "update wakeups set fires_at = greatest(fires_at, $2),
+        "update wakeups set fires_at = case when $4 then greatest(fires_at, $2) else $2 end,
+                            note = case when $4 then note else $5 end,
                             expires_at = greatest(expires_at, $2 + interval '1 day')
          where task_id = $1 and created_by = $3 and state = 'armed'",
     )
     .bind(&task.id)
     .bind(at)
     .bind(crate::wakeups::BY_ORCHESTRATOR)
+    .bind(after_reset)
+    .bind(note)
     .execute(&o.db)
     .await?
     .rows_affected();
@@ -362,7 +440,7 @@ async fn resume_later(o: &Orchestrator, task: &TaskRow, until: DateTime<Utc>) ->
              values ($1, $2, 'timer', $3, 'armed', $4, $3 + interval '1 day')",
         )
         .bind(&task.id)
-        .bind(RESUME_NOTE)
+        .bind(note)
         .bind(at)
         .bind(crate::wakeups::BY_ORCHESTRATOR)
         .execute(&o.db)
@@ -519,6 +597,10 @@ pub async fn cost_of_tasks(
 /// Called from housekeeping: a node whose limit has reset is no longer held, the owner hears so
 /// (silently), and queued work is looked at again.
 pub async fn release_lapsed(o: &Arc<Orchestrator>) -> Result<()> {
+    // The projects' own accounts too (see `accounts`), quietly.
+    if let Err(e) = crate::accounts::release_lapsed(o).await {
+        tracing::warn!("releasing Claude accounts' limits failed: {e:#}");
+    }
     let names: Vec<String> = sqlx::query_scalar(
         "update nodes set claude_limited_until = null
          where claude_limited_until <= now() returning name",
@@ -547,7 +629,7 @@ pub async fn release_lapsed(o: &Arc<Orchestrator>) -> Result<()> {
 }
 
 /// `at` as the owner reads it: a time of day in their zone, with the day when it is not today.
-async fn local_time(o: &Orchestrator, at: DateTime<Utc>) -> String {
+pub(crate) async fn local_time(o: &Orchestrator, at: DateTime<Utc>) -> String {
     let tz = &o.cfg.secretary.timezone;
     let shown: Option<String> = sqlx::query_scalar(
         "select case when ($1 at time zone $2)::date = (now() at time zone $2)::date

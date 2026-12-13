@@ -7,6 +7,137 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **You can put off an agent's request.** The "⏰ Still waiting on Q-n" reminder (every 2 hours,
+  `FLEET_REMIND_AFTER_MINUTES`), the request's card and its web page now offer **Remind in 2h**,
+  **Tomorrow 09:00** (in `FLEET_TIMEZONE`) and **Not needed**.
+  - A snoozed request isn't reminded of until then, and is reminded right when it ends.
+  - The agent of a snoozed question is told once that the answer waits, so it can do what doesn't
+    depend on it. A plan or a permission holds its agent inside the request, so a snooze there only
+    quiets the reminders.
+  - Not needed asks you to confirm, then closes the question and tells its agent to go on without
+    it. A permission is denied the same way. A plan has no Not needed; Revise is how you turn one
+    down. Only you can close a request this way (not triage).
+  - Not needed asks in a message of its own, so the card and the reminder stay as they were.
+  - Only the latest reminder carries the buttons, and they go away once the request is answered.
+  - Coming back from away no longer cuts a snooze short. A request on one of triage's cards is
+    reminded of with the card, so it has no snooze buttons.
+- **Migration 0049** adds `human_items.snoozed_until`, `snooze_told` and `reminder_msg` (nullable
+  or defaulted). After a rollback, a snooze in force still holds.
+- **A project's work can run under its own Claude account, with a fallback.** A client may require
+  that work on its project uses its subscription.
+  - Integrations → Claude accounts: add a `claude setup-token` token (a Pro, Max, Team or
+    Enterprise seat) or an Anthropic API key. It is sealed by the vault and never shown again.
+    **Test** signs in with it once on a node and says which login Claude used. Personal (each
+    node's own login) is listed too.
+  - A project's settings → Claude accounts: choose its **primary** and an optional **fallback**.
+    Its workers, feature owner and planner sign in with the primary, and with nothing else: every
+    other login the node or its environment has is removed for the run.
+  - When the primary is out of usage, or an API key is out of credit, the work carries on under
+    the fallback at once; so does a project whose primary is Personal when the node's own login
+    runs out. It goes back to the primary once its limit resets (the account is chosen again at
+    each run's start, and a node where the primary can be used is preferred). **None of this
+    notifies you.** You hear once per limit, and only when some project's work waits for that
+    account (or that node's login) with no other usable, saying for what. A cut-off session is
+    closed and picked up again under the fallback; one still planning instead waits for the
+    primary's reset, since closing it would end its plan.
+  - An account that refuses its login (a bad or expired token) is marked refused, and you hear
+    once. The work it cut off carries on by itself once you replace the token (or a Test passes).
+  - Changing a project's accounts closes its sessions that run under an account it no longer
+    allows (after their turn); each carries on under one it allows.
+  - A run whose machine has a login in its Claude settings that beats the account's token (an
+    `apiKeyHelper`, or a key in the settings' `env`) is stopped as it starts, and says so. Test reads
+    the same settings as a run and fails the same way.
+  - In a project with no Personal among its accounts, `fleet agent watch --when` is refused: the
+    small model that judges the words runs under the node's own login.
+  - Board cards, the task panel and page, and roadmap rows show which account a task runs under,
+    in the account's colour, with "· fallback" while it runs on the fallback. A task that never
+    ran shows the account it would start under, one whose last run came before accounts shows
+    Personal, and one whose account was removed says so.
+  - The orchestrator, triage, the secretary and the retrospective always use each node's own
+    login. A project under an account of its own is never estimated by the orchestrator (its
+    tickets would be read under your personal login): its planner does it, or you do. Such a
+    ticket shows "Waits for your estimate", and is asked of a planner once one serves the project
+    (or of the orchestrator once the project is back on Personal).
+  - Accounts are yours alone: the orchestrator cannot add, change or read one.
+- **The roadmap plans each account's projects in that account's own usage windows.** An account
+  can have its own window times (Personal's are the fleet's own settings, so Integrations shows
+  none for it); the planner shows one account's windows at a time, and a ticket dropped on
+  another account's windows is refused with a note to show its own.
+- **Migration 0050** adds `claude_accounts` (seeded with Personal), `projects.claude_account` and
+  `claude_fallback`, and `runs.claude_account`.
+  - After a rollback, the older release runs every project on the nodes' own login.
+  - A node on this release refuses a run of a project that may run only under a client's account
+    (no Personal fallback) and arrives without it, whatever the orchestrator sending it knows. It
+    keeps that list in `account-guard.json` in its data directory, a file only the node writes, so
+    a `fleet-tray.exe` of any age rewriting `node.json` can no longer erase it.
+- **Not yet checked against a real Team seat:** that a `rate_limit_event` under a token reports that
+  seat's limits, and how an API key with no credit words its error. A token is told from another
+  login only by elimination: Claude reports a `setup-token` token the same way (`none`) as the
+  machine's own `/login`.
+- **Nodes update themselves to this release.** A project's own account needs it: an older node is
+  given only runs on its own login.
+- **Your own Claude Code sessions can join the fleet.** Tell a session you opened yourself to run
+  `fleet session join`. It prints four letters the node made up and ends; approve it on the card in
+  the fleet's "needs you" (or on the web), which shows the machine, the folder, the four letters,
+  the `claude` process (pid and executable) and the chain of processes that asked. The session
+  then runs `fleet session status --wait`, which waits up to 100 seconds for your answer (again
+  until it comes; a join lasts 9 minutes). At most one join waits per session and two per machine.
+  - **What it may do is narrow.** Directly, it reads: the database (`fleet agent db`, audited as
+    `owner (via session F-n)`), logs and any task. On its own task it links merge requests, keeps
+    its checklist, completes it, and comments on and moves that task's own ticket (one you or the
+    orchestrator linked, or its roadmap ticket).
+  - **Anything that touches other work asks you first.** Creating, stopping or messaging other
+    tasks, `tell` to another agent, a comment or move of another ticket, admin proposals and
+    `admin link` put a one-tap card in front of you; the command answers "asked the owner
+    (Q-n)". **Do it** performs exactly the call asked, audited `owner (via session F-n)`;
+    **Refuse** tells the session.
+  - Why: the node tells your session apart by its process ancestry, which a process of the same
+    Windows user can forge. So a joined session is treated as a capability that could be
+    borrowed: a strong hint plus your approval of the join, and of each action beyond its own
+    task, never an identity on its own. The orchestrator's own Telegram replies, secretary notes,
+    habits, wakeup scripts and watches are never a session's.
+  - It works on a task of its own, with no plan to approve. `fleet session scope --title "..."`,
+    `--ticket KEY` or `--task F-n` say what it works on. Taking over a fleet task, or making a
+    ticket the session's own, asks you first (a task a session of yours left waiting does not);
+    the take-over completes once the task's fleet run has stopped (scope again a moment later). A
+    task it moves on from is never deleted: one it took over goes back to its agent, and only the
+    empty placeholder made at the join goes (kept, finished, if it holds links, a checklist or
+    attachments). A project the fleet does not have is asked of you. At most three of a session's
+    requests wait for you at once, and everything it sends loses every secret the vault holds.
+  - Leaving (or a stop) gives a task that is over back to its agent; one still open waits for you.
+  - Its work is accounted like a fleet run: the node follows its transcript from the join on (only
+    a real file under your Claude config's `projects/` folder, never a link), so its messages and
+    tokens show on the task's page. Every secret value the vault holds is taken out of each line
+    on arrival, and long lines are cut as a fleet run's are. There is no cost, since an interactive
+    transcript reports none.
+  - What the fleet writes to its task comes back with its next fleet command. Only your own words
+    are marked as yours; everything else (the orchestrator, agents, feeds) comes quoted as data.
+    Workers cannot write to a session. Run `fleet session setup` once per machine to have it shown
+    with your next message too. `fleet agent --help` in a joined session lists its own commands and
+    which of them ask you first.
+  - `fleet session leave` leaves the task waiting for you with no agent; a message to it starts
+    nothing. Stopping the task ends the session's join the same way. `fleet session leave
+    --handoff` has a worker resume the same session on that machine, in the session's folder (only
+    inside the project's checkout, and only for that run), once you close the window.
+  - Only your own sessions can join, from Claude Code's native build (on Windows `claude.exe`; an
+    npm install runs as `node.exe` and cannot). The node refuses anything running under one of its
+    own sessions or watch checks. `fleet session` talks only to the node process that wrote
+    `ipc.json` (it checks who listens on that port).
+- **Migration 0051** adds `owner_sessions`. After a rollback, joins stop working: the older
+  release doesn't ask nodes for them. A task a session left has no agent, and your session's id is
+  never written into a task until a hand-off, so the older release cannot resume your interactive
+  session as a worker.
+- **Nodes update themselves to this release.** Joining needs it (the new `fleet session` command
+  and the node's side of it).
+
+## v0.2.55 — 2026-12-12
+
+- Tests only: Jira issue links are pinned to the direction Jira itself reads them. A feature owner
+  had reported `fleet agent jira issue` showing links backwards; the links had been created
+  backwards in Jira, and the fleet's reading was right. Nothing changes in behaviour.
+
+## v0.2.54 — 2026-12-11
+
 - **An agent waiting on a pipeline or a merge request is no longer woken just to look.** Agents
   followed their merge requests on 40-minute timers. Each one resumed a 400-700k-token session to
   read one pipeline status: BIOINS-6238 armed 44 in two days and used about $140 of usage doing

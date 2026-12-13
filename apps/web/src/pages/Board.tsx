@@ -16,8 +16,9 @@ import {
   SparkIcon,
   WarningIcon,
 } from '@/components/fx/icons'
-import { EstimateCard, EstimateStatus, estimating, progressLines } from '@/components/fx/estimate'
+import { EstimateCard, EstimateStatus, estimating, progressLines, waitsForOwner } from '@/components/fx/estimate'
 import { ExternalBadge } from '@/components/fx/external'
+import { AccountTag } from '@/components/fx/account'
 import type { BoardTask } from '../api'
 import { Loaded, StatusBadge, When, useApi } from '../ui'
 import { FeatureCards } from './Feature'
@@ -239,6 +240,18 @@ export default function BoardPage() {
                               },
                             ]
                           : []),
+                        // Which Claude account it runs under, once projects have accounts.
+                        ...(t.account
+                          ? [
+                              {
+                                icon: null,
+                                value: <AccountTag account={t.account} compact />,
+                                title: t.account.fallback
+                                  ? `${t.account.label}: its project's fallback account`
+                                  : `Claude account: ${t.account.label}`,
+                              },
+                            ]
+                          : []),
                       ]}
                     />
                   ))}
@@ -286,6 +299,10 @@ function estimateFact(t: BoardTask) {
         hover: <EstimateCard e={k.estimate} ticket={k.key} more={progressLines(k.estimate, k.progress, FINISHED.includes(t.status))} />,
       },
     ]
+  }
+  // Nobody but the owner estimates it (its project's own Claude account, and no planner).
+  if (waitsForOwner(k.estimate, k.estimate_request)) {
+    return [{ icon, value: 'Your estimate', title: `${k.key} waits for your estimate: its project runs under its own Claude account and no planner serves it` }]
   }
   // Said as the roadmap's Size says it: a share of a window guessed with no points is not an
   // estimate either, but it is something.

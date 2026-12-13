@@ -34,6 +34,88 @@ pub struct SpawnAgent {
     /// Identifies this particular process run. Every event of the run carries it, so the
     /// orchestrator can ignore late events of a run it has already replaced.
     pub run_id: String,
+    /// The Claude account this run signs in with (the orchestrator's `accounts`): `None` is the
+    /// node's own login, as before. Appended after release v0.2.55; set only for a node that
+    /// `node_is_current` (an older node ignores the trailing bytes, and is never given a run that
+    /// needs an account).
+    pub account: Option<RunAccount>,
+    /// Where the run works when that is not the project's checkout: a joined session handed off
+    /// from a folder of its own (the orchestrator's `sessions`). Appended with `account`, under
+    /// the same gate.
+    pub work_dir: Option<String>,
+}
+
+/// A project the node must run only under one of the named accounts (the node's guard): a
+/// [`SpawnAgent`] of it with no `account`, or another one, is refused. Projects that may run under
+/// the node's own login are not listed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectAccount {
+    pub project: String,
+    pub allowed: Vec<String>,
+}
+
+/// Orchestrator -> node: try an account with one short `claude -p` call (the owner's Test).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountTest {
+    pub id: String,
+    pub account: RunAccount,
+    /// A cheap model for the one turn.
+    pub model: String,
+}
+
+/// Node -> orchestrator: how an [`AccountTest`] went. Sent only in answer to one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountTested {
+    pub id: String,
+    pub ok: bool,
+    /// What Claude said, or why the call failed (secrets removed).
+    pub detail: String,
+    /// The `apiKeySource` of the session's `init` line: which login Claude used.
+    pub source: Option<String>,
+}
+
+/// How a run signs in to Claude when it does not use the node's own login. Its `Debug` is
+/// written by hand: a spawn or a test logged with `{:?}` must never print the token or key.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub enum RunAccount {
+    /// A `claude setup-token` OAuth token (a Pro, Max, Team or Enterprise seat):
+    /// `CLAUDE_CODE_OAUTH_TOKEN`.
+    Token {
+        /// The account's name, for the node's logs and the guard; never the secret.
+        name: String,
+        token: String,
+    },
+    /// An Anthropic API key: `ANTHROPIC_API_KEY`.
+    ApiKey { name: String, key: String },
+}
+
+impl std::fmt::Debug for RunAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, name, field) = match self {
+            RunAccount::Token { name, .. } => ("Token", name, "token"),
+            RunAccount::ApiKey { name, .. } => ("ApiKey", name, "key"),
+        };
+        f.debug_struct(kind)
+            .field("name", name)
+            .field(field, &"[secret]")
+            .finish()
+    }
+}
+
+impl RunAccount {
+    pub fn name(&self) -> &str {
+        match self {
+            RunAccount::Token { name, .. } | RunAccount::ApiKey { name, .. } => name,
+        }
+    }
+
+    /// The secret, so the node can redact it from everything the run prints.
+    pub fn secret(&self) -> &str {
+        match self {
+            RunAccount::Token { token, .. } => token,
+            RunAccount::ApiKey { key, .. } => key,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

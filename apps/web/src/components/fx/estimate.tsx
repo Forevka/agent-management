@@ -139,7 +139,8 @@ export function EstimateBadge({ e, more }: { e: EstimateData | null | undefined;
 export type EstimateRequestData = {
   /** asked (being estimated), done, or failed (asked a few times, no answer) */
   state: string
-  /** planner or brain */
+  /** planner, brain, or owner (its project runs under its own Claude account and no planner
+   *  serves it, so nobody but the owner estimates it) */
   asked_of: string
   requested_by: string
   attempts: number
@@ -147,9 +148,17 @@ export type EstimateRequestData = {
   answered_at: string | null
 }
 
-/** Whether a ticket is being estimated now: asked, and no estimate since. */
+/** Whether a ticket waits for the owner's own estimate: nobody else was asked, so nothing is in
+ *  progress, and no estimate since. */
+export function waitsForOwner(e: EstimateData | null | undefined, q: EstimateRequestData | null | undefined): boolean {
+  if (q?.state !== 'asked' || q.asked_of !== 'owner') return false
+  return !e || new Date(e.at).getTime() < new Date(q.asked_at).getTime()
+}
+
+/** Whether a ticket is being estimated now: asked of the planner or the orchestrator, and no
+ *  estimate since. One left to the owner is not (`waitsForOwner`). */
 export function estimating(e: EstimateData | null | undefined, q: EstimateRequestData | null | undefined): boolean {
-  if (q?.state !== 'asked') return false
+  if (q?.state !== 'asked' || q.asked_of === 'owner') return false
   return !e || new Date(e.at).getTime() < new Date(q.asked_at).getTime()
 }
 
@@ -212,6 +221,7 @@ export function EstimateStatus({
   }
   if (e?.points != null) return <EstimateBadge e={e} more={more} />
   const failed = request?.state === 'failed'
+  const yours = waitsForOwner(e, request)
   return (
     <span className="fx-est__status" data-state="none">
       <style href="fx-estimate" precedence="default">
@@ -219,15 +229,18 @@ export function EstimateStatus({
       </style>
       <span
         className="fx-est__dash"
+        data-yours={yours || undefined}
         title={
-          failed
-            ? `Asked ${who} ${request?.attempts ?? 0} times; no answer`
-            : e
-              ? `Sized as ${e.usage}% of a window, with no points`
-              : 'Not estimated yet'
+          yours
+            ? 'Its project runs under its own Claude account and no planner serves it, so only you estimate it'
+            : failed
+              ? `Asked ${who} ${request?.attempts ?? 0} times; no answer`
+              : e
+                ? `Sized as ${e.usage}% of a window, with no points`
+                : 'Not estimated yet'
         }
       >
-        –
+        {yours ? 'Waits for your estimate' : '–'}
       </span>
       {onRequest && (
         <Button
@@ -379,6 +392,7 @@ const css = /* css */ `
 .fx-est__status[data-state='busy'] { color: var(--aui-muted, #737373); }
 .fx-est__elapsed { font-variant-numeric: tabular-nums; }
 .fx-est__dash { color: var(--aui-placeholder, #b5b5b5); }
+.fx-est__dash[data-yours] { color: var(--aui-muted, #737373); }
 .fx-est__card { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; line-height: 18px; color: var(--aui-muted, #737373); overflow-wrap: anywhere; }
 .fx-est__card > p { margin: 0; }
 .fx-est__card > p[data-first] { color: var(--aui-ink, #171717); font-weight: 600; }

@@ -26,9 +26,35 @@ pub fn redact_secrets(text: &mut String, values: &[String]) {
     }
 }
 
+/// The longest line of a session's output kept as it is (a huge tool result is cut).
+pub const MAX_LINE: usize = 512 * 1024;
+
+/// Cuts a line longer than [`MAX_LINE`] at a character boundary and says so. After redaction,
+/// never before: a cut could leave half a secret that redaction would no longer see whole.
+pub fn truncate_line(line: &mut String) {
+    if line.len() > MAX_LINE {
+        let mut cut = MAX_LINE;
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+        line.push_str("…[truncated]");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_line_is_cut_at_a_character() {
+        let mut l = "ж".repeat(MAX_LINE);
+        truncate_line(&mut l);
+        assert!(l.ends_with("…[truncated]") && l.len() <= MAX_LINE + "…[truncated]".len());
+        let mut short = "ok".to_owned();
+        truncate_line(&mut short);
+        assert_eq!(short, "ok");
+    }
 
     #[test]
     fn secrets_are_redacted_raw_and_json_escaped() {

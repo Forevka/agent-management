@@ -24,6 +24,64 @@ pub struct NodeConfig {
     /// Last settings pushed by the orchestrator (how to start Claude).
     #[serde(default)]
     pub settings: Option<NodeSettings>,
+    /// Where the release that introduced Claude accounts kept the node's guard. Read only, to
+    /// move it into [`AccountGuard`]'s file once ([`AccountGuard::load_or_move`]), and never
+    /// written again: a `fleet-tray.exe` older than the field (the tray is not self-updated)
+    /// rewrites `node.json` without it, which silently lifted the guard.
+    #[serde(default, skip_serializing)]
+    pub account_guard: Vec<fleet_proto::ProjectAccount>,
+}
+
+/// The projects that run only under named Claude accounts (the orchestrator's
+/// `ProjectAccounts`), kept in `account-guard.json` so the guard holds from the node's start,
+/// even under an orchestrator that no longer sends it. Only the node writes this file, so no other
+/// writer of the data directory (the tray app, `fleet project map`) can drop it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountGuard {
+    #[serde(default)]
+    pub projects: Vec<fleet_proto::ProjectAccount>,
+}
+
+impl AccountGuard {
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("account-guard.json")
+    }
+
+    /// The saved guard; `None` when there is no file yet.
+    pub fn load(data_dir: &Path) -> Result<Option<Self>> {
+        let path = Self::path(data_dir);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Writes the file atomically, readable only by the owner.
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        let path = Self::path(data_dir);
+        write_private(&path, serde_json::to_string_pretty(self)?.as_bytes())
+            .with_context(|| format!("saving {}", path.display()))
+    }
+
+    /// The guard at the node's start: its own file, or, the first time, the one `node.json`
+    /// still holds from the release before the file, moved into the file. An unreadable file
+    /// is an error rather than no guard: a client's project must never run on the node's own
+    /// login because a file could not be parsed.
+    pub fn load_or_move(data_dir: &Path, cfg: &NodeConfig) -> Result<Self> {
+        if let Some(g) = Self::load(data_dir)? {
+            return Ok(g);
+        }
+        let g = Self {
+            projects: cfg.account_guard.clone(),
+        };
+        if !g.projects.is_empty() {
+            g.save(data_dir)?;
+        }
+        Ok(g)
+    }
 }
 
 impl NodeConfig {
@@ -215,6 +273,41 @@ mod tests {
         assert!(loaded.project_dir("demo").is_some());
         assert!(cfg.unmap_project("demo"));
         assert!(cfg.map_project("Bad Slug", &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_guard_moves_out_of_node_json_and_a_rewrite_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("fleet-node-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = vec![fleet_proto::ProjectAccount {
+            project: "client".into(),
+            allowed: vec!["Work".into()],
+        }];
+        // As the release before the file wrote it.
+        std::fs::write(
+            NodeConfig::path(&dir),
+            serde_json::to_string(&serde_json::json!({
+                "projects": [], "account_guard": guard,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cfg = NodeConfig::load(&dir).unwrap();
+        assert_eq!(cfg.account_guard, guard, "read once");
+        let moved = AccountGuard::load_or_move(&dir, &cfg).unwrap();
+        assert_eq!(moved.projects, guard);
+        // Saving node.json (as the node, or a tray of any age, does) no longer carries it, and
+        // the guard stays in its own file.
+        cfg.save(&dir).unwrap();
+        let text = std::fs::read_to_string(NodeConfig::path(&dir)).unwrap();
+        assert!(!text.contains("account_guard"), "{text}");
+        let again = AccountGuard::load_or_move(&dir, &NodeConfig::load(&dir).unwrap()).unwrap();
+        assert_eq!(again.projects, guard);
+        // A file that cannot be read is no guard lifted: it is an error.
+        std::fs::write(AccountGuard::path(&dir), "{not json").unwrap();
+        assert!(AccountGuard::load_or_move(&dir, &NodeConfig::default()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
