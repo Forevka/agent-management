@@ -3451,7 +3451,8 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     let answered = wait_for("triage settles it", || async {
         crate::triage::tick(o).await.unwrap();
         let r = row(settled).await;
-        (r.state == "answered").then_some(r)
+        // The state flips when the item is claimed; the answer is written once it is applied.
+        (r.state == "answered" && r.answer.is_some()).then_some(r)
     })
     .await;
     assert_eq!(answered.answer.unwrap().0["by"], "triage");
