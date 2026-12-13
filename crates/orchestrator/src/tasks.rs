@@ -498,6 +498,21 @@ async fn dispatch_locked(
     resume: Option<String>,
     origin: &Origin,
 ) -> Result<Dispatched> {
+    // A task one of the owner's own sessions holds is never started on a node: it is theirs until
+    // they come back to it (or hand it off, which gives it a worker first; see `sessions`). What
+    // was sent meanwhile waits in the queue and is handed to the session when it takes the task.
+    if crate::sessions::waits_for_owner(o, task).await? {
+        let holder = task.agent_id.clone().unwrap_or_default();
+        return queue(
+            o,
+            task,
+            &holder,
+            prompt.as_deref(),
+            origin,
+            Some("⏳ Waits for your own Claude Code session to come back to it (`fleet session join`, then `scope --task`).".into()),
+        )
+        .await;
+    }
     // One agent runs one session at a time (the node would otherwise kill the running session),
     // so a task whose agent is busy is given a free sibling, or a new one if the project may
     // still grow. Only when none of that is possible does it wait.
@@ -1172,11 +1187,13 @@ struct Live {
 /// secretary, retrospective, triage) mostly wait; they take no slot, or a node that hosts them
 /// would have fewer for real work, and they are never closed for one.
 async fn live_sessions(o: &Orchestrator, node: Option<&str>) -> Result<Vec<Live>> {
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(&format!(
         "select id as task, node_id as node, dispatched_at as dispatched, run_id as run from tasks
-          where running and node_id is not null and ($1::text is null or node_id = $1)
-            and id <> all($2)",
-    )
+              where running and node_id is not null and ($1::text is null or node_id = $1)
+                and id <> all($2) and not {}",
+        // A joined session of the owner's runs outside the node: no slot, never closed.
+        crate::sessions::IS_SESSION_RUN
+    ))
     .bind(node)
     .bind(crate::model::BUILTIN_TASKS)
     .fetch_all(&o.db)
@@ -1585,6 +1602,13 @@ pub(crate) async fn build_spawn(
         let mode = if plan_first { "plan" } else { "auto" };
         (mode.to_owned(), Some(model), extra)
     };
+    // A task one of the owner's own sessions handed over resumes in that session's folder (see
+    // `sessions`): only on a node that reads the field, and never for the sealed sessions.
+    let work_dir = if sealed || !fleet_proto::node_is_current(&node.app_version) {
+        None
+    } else {
+        crate::sessions::work_dir(o, &task.id).await?
+    };
     Ok(SpawnAgent {
         agent_id: agent.id.clone(),
         task_id: task.id.clone(),
@@ -1615,9 +1639,9 @@ pub(crate) async fn build_spawn(
         extra_mcp_servers,
         secret_files,
         run_id,
-        // Set by the accounts and joined-session code paths (each gated on `node_is_current`).
+        // Set by the accounts code path (gated on `node_is_current`).
         account: None,
-        work_dir: None,
+        work_dir,
     })
 }
 /// Whether a task's sessions need a node on this release: a planner's and triage's, whose seal

@@ -469,6 +469,7 @@ async fn announce_with(
             ]],
         ),
         "reply" => reply_card(row),
+        crate::sessions::SESSION_JOIN => crate::sessions::card(row),
         crate::deliverables::DELIVERABLE => deliverable_card(row),
         crate::policy::PROPOSAL => crate::policy::card(row),
         "sprint_plan" => crate::roadmap::card(p, row.id, link_placeholder(row.id)),
@@ -780,6 +781,10 @@ pub(crate) fn owner_only(row: &HumanItemRow, ans: &Answer) -> Option<&'static st
             | crate::features::FEATURE_PROPOSAL,
             Answer::Accept,
         ) => Some("starting work or changing standing orders is the owner's"),
+        // A session joined speaks with the orchestrator's powers: only the owner lets one in.
+        (crate::sessions::SESSION_JOIN, _) => {
+            Some("letting a session join the fleet is the owner's")
+        }
         // A feature's plan decides what a feature owner starts and whose plans it approves from
         // then on (see `features`): the owner's alone, whatever a gate or a habit would do.
         ("plan", Answer::Approve) if row.payload.0["feature_plan"].is_object() => {
@@ -1285,6 +1290,15 @@ async fn apply(
         }
         (crate::features::FEATURE_PROPOSAL, Answer::Dismiss) => {
             Ok(("dismissed".into(), json!({"dismissed": true})))
+        }
+        // One of the owner's own Claude Code sessions asked to join (see `sessions`).
+        (crate::sessions::SESSION_JOIN, Answer::Accept | Answer::Approve | Answer::Allow) => {
+            let said = crate::sessions::approve(o, row).await?;
+            Ok((said, json!({"joined": true})))
+        }
+        (crate::sessions::SESSION_JOIN, _) => {
+            crate::sessions::refuse(o, row, "the owner refused this session's join").await?;
+            Ok(("refused".into(), json!({"joined": false})))
         }
         // The item was claimed before this runs, so an approved change runs at most once. From
         // here on nothing may fail: an error would re-open the item and allow a second run.

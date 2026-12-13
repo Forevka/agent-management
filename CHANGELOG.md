@@ -57,6 +57,30 @@ below is one release. How to add to this file is in `CLAUDE.md`
   seat's limits, and how an API key with no credit words its error.
 - **Nodes update themselves to this release.** A project's own account needs it: an older node is
   given only runs on its own login.
+- **Your own Claude Code sessions can join the fleet.** Tell a session you opened yourself to run
+  `fleet session join`, and approve it on the card in the fleet's "needs you" (or on the web).
+  The card shows the machine, the folder and four letters the session printed.
+  - A joined session speaks to the fleet with the orchestrator's powers. It reads the database
+    and any task, starts, stops and messages tasks, and moves tickets. Admin changes stay
+    proposals you approve. The orchestrator's own Telegram replies, secretary notes, habits and
+    wakeup scripts stay its own.
+  - It works on a task of its own, with no plan to approve. `fleet session scope --title "..."`,
+    `--ticket KEY` or `--task F-n` say what it works on; `--task` takes over an existing task
+    and closes its fleet run first. A project the fleet does not have is asked of you.
+  - Its work is accounted like a fleet run: the node follows its transcript from the join on,
+    so its messages and tokens show on the task's page. There is no cost, since an interactive
+    transcript reports none.
+  - What the fleet writes to its task comes back with its next fleet command. Run
+    `fleet session setup` once per machine to have it shown with your next message too.
+  - `fleet session leave` leaves the task waiting for you; a message to it starts nothing.
+    `fleet session leave --handoff` has a worker resume the same session on that machine, in
+    the session's folder, once you close the window.
+  - Only your own sessions can join. The node checks the process tree, and refuses anything
+    running under one of its own sessions or watch checks.
+- **Migration 0051** adds `owner_sessions`. After a rollback, joins stop working: the older
+  release doesn't ask nodes for them. Nothing else changes.
+- **Nodes update themselves to this release.** Joining needs it (the new `fleet session` command
+  and the node's side of it).
 
 ## v0.2.55 — 2026-12-12
 

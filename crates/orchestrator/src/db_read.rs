@@ -665,6 +665,11 @@ mod tests {
             "secretary_batches",
             // Planner sessions waiting for a node: a project, a ticket key and a state.
             "estimate_sessions",
+            // The owner's own Claude Code sessions joined to the fleet (`sessions`): a folder,
+            // process ids, Claude's session id and transcript path, and the four letters shown on
+            // the approval card (which prove nothing once the join is decided). The identity is
+            // the node's binding to a live process, never anything stored here.
+            "owner_sessions",
         ];
         // Columns named like a credential that are not one.
         const HARMLESS_COLUMNS: &[(&str, &str)] = &[

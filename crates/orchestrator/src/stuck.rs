@@ -264,6 +264,8 @@ pub async fn check(o: &Arc<Orchestrator>) -> Result<()> {
     // A task whose turn is held by a prompt waiting on the owner (a plan, question or permission:
     // the items with a tool call) is waiting, not silent. An open `ask` holds no turn, and an
     // agent may work on while one about something else waits, so that is no reason to look away.
+    // A joined session of the owner's is not judged: its owner is at the keyboard, and a long
+    // think or a lunch break is theirs (see `sessions`).
     let rows: Vec<(String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
         "select t.id, t.run_id,
                 greatest(coalesce(t.dispatched_at, t.updated_at),
@@ -273,6 +275,8 @@ pub async fn check(o: &Arc<Orchestrator>) -> Result<()> {
                                    order by id desc limit 1), '-infinity'))
          from tasks t join nodes n on n.id = t.node_id
          where t.running and n.online and t.status <> 'stopped' and t.id <> all($1)
+           and not exists (select 1 from owner_sessions s
+                           where s.run_id = t.run_id and s.state in ('active', 'leaving'))
            and not exists (select 1 from human_items h
                            where h.task_id = t.id and h.state = 'open' and h.blocking
                              and h.call_id is not null)",

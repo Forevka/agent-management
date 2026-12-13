@@ -137,7 +137,9 @@ pub async fn routes(o: &Orchestrator, agent_id: Option<&str>, kind: &str) -> boo
         .await
         .unwrap_or(None);
     let ordinary = match role.as_deref() {
-        None | Some(crate::model::PLANNER_ROLE) => false,
+        // A joined session is the owner's own: what it asks is put to the owner, not settled for
+        // them.
+        None | Some(crate::model::PLANNER_ROLE) | Some(crate::model::SESSION_ROLE) => false,
         // A feature owner's own plan is the owner's (see `features`); its other requests are
         // any agent's.
         Some(crate::model::FEATURE_ROLE) => kind != "plan",

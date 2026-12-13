@@ -80,6 +80,10 @@ enum Cmd {
     /// Commands for agent sessions: milestones, questions, messages, feeds, memory.
     #[command(subcommand)]
     Agent(fleet_node::agent_cli::AgentCmd),
+    /// Join one of your own Claude Code sessions to the fleet (run from inside it): `join`, then
+    /// `scope`, `leave [--handoff]`; `setup` installs the prompt hook once.
+    #[command(subcommand)]
+    Session(fleet_node::session_cli::SessionCmd),
     /// MCP server for an agent session (started by Claude Code, speaks JSON-RPC on stdio).
     Mcp,
     /// Print this host's endpoint id.
@@ -179,6 +183,7 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Mcp => fleet_node::mcp::serve_stdio(fleet_node::mcp::ShimEnv::from_env()?).await,
         Cmd::Agent(cmd) => std::process::exit(fleet_node::agent_cli::run(cmd).await?),
+        Cmd::Session(cmd) => std::process::exit(fleet_node::session_cli::run(cmd).await?),
         Cmd::Secret { cmd } => secret(cmd),
         Cmd::Project { cmd } => project(&data_dir, cmd),
         Cmd::Migrate { dry_run: _ } => {

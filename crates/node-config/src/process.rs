@@ -38,7 +38,10 @@ mod imp {
             let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
             let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
             CloseHandle(handle);
-            (ok != 0).then(|| {
+            // A process that has exited stays openable while anything still holds a handle to
+            // it (its parent, a supervisor): it has an exit time then, and is not running.
+            let gone = exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0;
+            (ok != 0 && !gone).then(|| {
                 (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
             })
         }

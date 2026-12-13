@@ -78,6 +78,9 @@ pub struct AgentHandle {
     pub run_id: String,
     /// Authenticates this agent's `fleet agent` calls and MCP shim on the node's IPC port.
     pub ipc_token: String,
+    /// The run's `claude` process: nothing started under it can join the fleet as one of the
+    /// owner's sessions (see `session`).
+    pub pid: Option<u32>,
     /// Dropping the sender closes Claude's stdin, which ends the session after its turn.
     stdin: Mutex<Option<mpsc::UnboundedSender<String>>>,
     kill: CancellationToken,
@@ -342,6 +345,15 @@ pub fn start(
         let d = agent_dir.join("work");
         std::fs::create_dir_all(&d)?;
         d
+    } else if let Some(dir) = spawn
+        .work_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir())
+    {
+        // A joined session handed off to the fleet resumes where it was working (the
+        // orchestrator sets this only from that session's own folder).
+        dir
     } else {
         project_dir.clone()
     };
@@ -480,6 +492,7 @@ pub fn start(
         }
     };
     let tree = ProcessTree::adopt(&child);
+    let child_pid = child.id();
 
     let (agent_id, task_id, run_id) = (
         spawn.agent_id.clone(),
@@ -582,6 +595,7 @@ pub fn start(
         task_id: task_id.clone(),
         run_id: run_id.clone(),
         ipc_token: ipc_token.clone(),
+        pid: child_pid,
         stdin: Mutex::new(Some(stdin_tx)),
         kill: kill.clone(),
         after_plan_mode: spawn.after_plan_mode.clone(),
