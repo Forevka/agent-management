@@ -183,13 +183,16 @@ export default function Roadmap() {
     if (cell !== null) {
       const day = Math.floor(cell / per)
       const mine = d.projects?.find((p) => p.slug === i.project)
-      if (mine && mine.days == null) {
+      // A feature's ticket (held by its plan) is accepted by the server even where planning is off:
+      // it becomes "not before that day". Ordinary tickets of such a project are refused.
+      const feature = !!d.items.find((x) => x.project === i.project && x.key === i.key)?.feature || i.roadmap?.state === 'held'
+      if (mine && mine.days == null && !feature) {
         setError(`${i.key}: planning is off for ${mine.name}; switch it on on its project page first.`)
         return
       }
       // The grid is as long as the longest project's horizon; this ticket's project may plan fewer
       // days. The server refuses it too, this only says so without asking.
-      const horizon = mine?.days ?? d.items.find((x) => x.project === i.project)?.horizon
+      const horizon = feature ? null : (mine?.days ?? d.items.find((x) => x.project === i.project && x.key === i.key)?.horizon)
       if (horizon != null && day >= horizon) {
         setError(`${i.key} can be planned only in the next ${horizon} days (its project's horizon); drop it earlier.`)
         return
@@ -643,7 +646,7 @@ function PlannerPane({
   // The shown lane's tickets only: another account's windows are another grid.
   const onBoard = d.items.filter((i) => i.on_board && (i.lane ?? 0) === lane)
   const sig = JSON.stringify(
-    onBoard.map((i) => [i.id, i.planned, i.state, i.task?.status, i.usage, i.pinned, i.title, i.start_error, i.origin, i.url, hue(i.project), i.estimate?.id]),
+    onBoard.map((i) => [i.id, i.planned, i.state, i.task?.status, i.usage, i.pinned, i.title, i.start_error, i.origin, i.url, hue(i.project), i.estimate?.id, i.horizon, i.pinned_on]),
   )
   const items = useMemo<PlannerItem[]>(
     () =>
@@ -656,6 +659,8 @@ function PlannerPane({
         pieces: i.planned.map((p) => ({ cell: p.day * per + p.session, usage: p.usage })),
         locked: i.state === 'started',
         pinned: i.pinned && i.state !== 'started',
+        horizon: i.horizon,
+        placedOn: i.pinned_on && !i.planned.length && i.state !== 'started' ? dayName(i.pinned_on) : undefined,
         status: statusOf(i),
         href: i.url ?? undefined,
         size: i.estimate?.points != null ? `${i.estimate.points} pts` : undefined,
@@ -666,7 +671,11 @@ function PlannerPane({
   )
   const byId = new Map(d.items.map((i) => [String(i.id), i]))
   // Day 0 is today: the clock is the lane's own.
-  const now = view.now.day * per + view.now.session
+  // Day 0 is today, but once today's last window has closed the clock is on day 1 (all of day 0 is
+  // past), and before the first window of a day that follows a midnight-spanning one it is before
+  // cell 0: no marker then.
+  const rawNow = view.now.day * per + view.now.session
+  const now = rawNow < 0 ? null : rawNow
 
   return (
     <Stack gap="3">
@@ -764,6 +773,12 @@ type LiveIssue = {
   assignee?: string | null
   reporter?: string | null
   due?: string | null
+}
+
+/** `Tue 23 Dec`, for a `YYYY-MM-DD` day (as that local day). */
+const dayName = (iso: string) => {
+  const [y, m, d] = iso.split('-').map(Number)
+  return new Date(y, (m ?? 1) - 1, d ?? 1).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
 }
 
 const dayOf = (at: string | null) => (at ? new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : null)

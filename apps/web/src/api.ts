@@ -373,6 +373,8 @@ export type Project = {
   color_set?: boolean
   /// Its rolling planning horizon in days (1 to 60); null when roadmap planning is off for it.
   roadmap_days?: number | null
+  /// The days it gets when switched on (the server's `FLEET_ROADMAP_DAYS`).
+  roadmap_default_days?: number
 }
 
 /// A row of the project list, which is the brain's `admin_read` shape: here `jira` is just the
@@ -622,6 +624,8 @@ export type RoadmapItem = {
   state: string
   approved: boolean
   pinned: boolean
+  /** `YYYY-MM-DD` of the owner's hand placement; with `at` null it was placed past its project's horizon. */
+  pinned_on: string | null
   /** The window it is settled in (placed by hand, or where it started). */
   at: { day: number; session: number } | null
   /** Where the plan puts it, piece by piece; empty when there is no room in the horizon. */

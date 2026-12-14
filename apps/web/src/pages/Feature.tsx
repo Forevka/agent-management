@@ -337,7 +337,7 @@ function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
     {
       label: 'Back where the plan puts it',
       description: 'Clears the day it was held until',
-      disabled: one ? !one.not_before : false,
+      disabled: one ? !one.not_before && !one.start_now : false,
       onSelect: () => void act('move', keys, 'plan'),
     },
     {

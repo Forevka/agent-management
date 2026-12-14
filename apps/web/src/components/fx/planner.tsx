@@ -41,6 +41,10 @@ export type PlannerItem = {
   locked?: boolean
   /** Placed by hand. */
   pinned?: boolean
+  /** How many days its own project plans ahead; the plan never puts it past them. */
+  horizon?: number
+  /** The day the owner placed it on, when that is past its horizon (so it shows no piece). */
+  placedOn?: string
   /** One line on how it stands ("running · F-12"). */
   status?: string
   /** Its page outside the fleet (the Jira ticket). */
@@ -162,6 +166,11 @@ export function Planner({
   }, [items, pending, cells])
   const over = load.used.map((u, c) => (u > limit && c >= from ? c : -1)).filter((c) => c >= 0)
   const peak = Math.max(0, ...load.used.slice(from))
+  /** Why a ticket has no window: no room in its days, or placed by hand past them. */
+  const noRoomText = (i: PlannerItem) =>
+    i.placedOn
+      ? `Placed on ${i.placedOn}, past the next ${i.horizon ?? days.length} days`
+      : `No room in the next ${i.horizon ?? days.length} days`
   const unplaced = items.filter((i) => !i.locked && i.pieces.length === 0)
   const busy = load.used.filter((u, c) => u > 0 && c >= from).length
 
@@ -171,7 +180,9 @@ export function Planner({
     const count = load.count.slice()
     for (const p of shown(it)) (used[p.cell] -= p.usage), (count[p.cell] -= 1)
     const whole = it.usage <= limit
-    for (let c = from; c < cells; c++) {
+    // The server plans a ticket only within its own project's days; so does this.
+    const end = it.horizon != null ? Math.min(cells, it.horizon * per) : cells
+    for (let c = from; c < end; c++) {
       if (count[c] >= 2) continue
       const free = limit - used[c]
       if (whole ? free >= it.usage : free >= Math.min(15, it.usage)) return c
@@ -592,7 +603,7 @@ export function Planner({
                         {(last - first + 1) * cellW >= 44 && <span className="fx-planner__bar-label">{i.usage}%</span>}
                       </button>
                     ) : (
-                      <span className="fx-planner__none">{i.locked ? (i.status ?? 'started') : `No room in the next ${days.length} days`}</span>
+                      <span className="fx-planner__none">{i.locked ? (i.status ?? 'started') : noRoomText(i)}</span>
                     )}
                     {(onRemove || onEstimate || onAuto || details || i.href) && (
                       <span className="fx-planner__tools">
@@ -669,7 +680,7 @@ export function Planner({
             ref={editor}
             item={it}
             start={ps.length ? when(ps[0].cell) : null}
-            noRoom={`No room in the next ${days.length} days`}
+            noRoom={noRoomText(it)}
             onClose={() => {
               const back = editor.current?.closest('.fx-planner')?.querySelector<HTMLElement>(`[data-more="${CSS.escape(it.id)}"]`)
               setEditing(null)

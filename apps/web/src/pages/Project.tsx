@@ -277,9 +277,9 @@ function accountLine(a: api.ClaudeAccount): string {
 }
 
 /** The project's planning: off, or a rolling horizon of 1 to 60 days (7 when first switched on). */
-function PlanningSetting({ days, busy, onSave }: { days: number | null; busy: boolean; onSave: (days: number | null) => void }) {
+function PlanningSetting({ days, fallback, busy, onSave }: { days: number | null; fallback: number; busy: boolean; onSave: (days: number | null) => void }) {
   const [mode, setMode] = useState<'off' | 'rolling'>(days == null ? 'off' : 'rolling')
-  const [n, setN] = useState(String(days ?? 7))
+  const [n, setN] = useState(String(days ?? fallback))
   const parsed = Number(n)
   const valid = mode === 'off' || (Number.isInteger(parsed) && parsed >= 1 && parsed <= 60)
   const next = mode === 'off' ? null : parsed
@@ -480,6 +480,7 @@ export function ProjectSettings() {
               // Remounted when the saved value changes, so the fields show what is stored.
               key={String(d.project.roadmap_days ?? 'off')}
               days={d.project.roadmap_days ?? null}
+              fallback={d.project.roadmap_default_days ?? 7}
               busy={saving === 'planning'}
               onSave={(days) => void save('planning', { days })}
             />
