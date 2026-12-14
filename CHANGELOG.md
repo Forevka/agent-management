@@ -24,8 +24,10 @@ below is one release. How to add to this file is in `CLAUDE.md`
     `parallel` and the project's agent cap, and not before the day you set for it, if you set one
     (**Not before…** on the feature's page, or by planning it onto a day from the roadmap);
     **Start now** still releases it at once. A wave names no sprint: a plan stored with one still
-    reads, and the sprint is dropped. Tickets that were planned for a later fleet sprint (by you,
-    or by their feature's plan) keep that sprint's first day as their not-before day.
+    reads, and the sprint is dropped. Tickets that were planned for a later fleet sprint keep that
+    sprint's first day: one you approved into it, unplaced, is placed on that day's first window;
+    a feature's ticket its plan put there waits until that day (or until its Jira sprint's first
+    day, when that is sooner; one in the active Jira sprint does not wait).
   - Old `S-n` codes still read, as over. `FLEET_ROADMAP_SPRINT_DAYS` and `FLEET_ROADMAP_START` are
     no longer used (the orchestrator says so in its log when they are set).
 - **Migration 0052** adds `projects.roadmap_days`, `roadmap_items.plan_on`, `plan_session`,
@@ -35,9 +37,11 @@ below is one release. How to add to this file is in `CLAUDE.md`
   roadmap plan 7 days ahead (every other project's planning is off); each ticket's row in the
   current or a later fleet sprint becomes its live row (the started one first, then one you
   approved or a feature holds, then the current sprint's, then the newest), with a placement by
-  hand turned into its date and window; a feature's ticket you moved into a later sprint, or its
+  hand turned into its date and window, and one approved into a later sprint without a placement
+  placed on that sprint's first window; a feature's ticket you moved into a later sprint, or its
   plan put in one, waits for that sprint's first day (counted in 14-day sprints from the one its
-  plan was approved in); and open sprint plan cards are withdrawn. "Today" is the day in
+  plan was approved in, or its Jira sprint's start when sooner, and not at all when its Jira
+  sprint is active); and open sprint plan cards are withdrawn. "Today" is the day in
   Europe/Kyiv. Rows of past sprints stay as history. **Dry-run it against a
   copy of the live database before merging.**
 - **After a rollback** the previous release does not see the live rows. It carries tickets you

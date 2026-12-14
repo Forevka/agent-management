@@ -2020,8 +2020,12 @@ pub fn on_link(o: &Arc<Orchestrator>, l: &crate::links::LinkRow) {
             }
         };
         let ids: Vec<i64> = match sqlx::query_scalar(
-            "select id from roadmap_items
-              where task_id = $1 and jira_review_at is null and sprint_id is null",
+            // One row a ticket: its live one when it has one, else the newest (a task started from
+            // the row of a sprint that ended, whose ticket has no live row), so it moves once.
+            "select id from (select distinct on (jira_key) id, jira_review_at from roadmap_items
+                             where task_id = $1
+                             order by jira_key, (sprint_id is null) desc, id desc) r
+              where jira_review_at is null",
         )
         .bind(&task_id)
         .fetch_all(&o.db)
@@ -2152,9 +2156,10 @@ pub async fn board_json(o: &Orchestrator) -> Result<Value> {
                 "approved": i.approved_at.is_some(),
                 // Placed by hand, in a window still to come.
                 "pinned": i.state != "started" && settled_at.is_some(),
-                // The day the owner placed it on, whenever they did: one past its project's days
-                // is shown as placed there rather than as finding no room.
-                "pinned_on": i.plan_on.filter(|_| i.plan_session.is_some())
+                // The day the owner placed it on, from today on: one past its project's days is
+                // shown as placed there rather than as finding no room. A placement gone by is
+                // poured again, and finding no room reads as that.
+                "pinned_on": i.plan_on.filter(|d| i.plan_session.is_some() && *d >= today)
                     .map(|d| d.format("%Y-%m-%d").to_string()),
                 // Exactly what the server's plan takes, so the page's board agrees with it.
                 "on_board": planned(i), "plan_usage": plan_usage(i),
@@ -2763,7 +2768,8 @@ mod tests {
                 (4, 1, 'p1', 'K-3', 'old', 'started', null, null),
                 (5, 2, 'p1', 'K-4', 'pinned', 'approved', 5, 0),
                 (6, 2, 'p1', 'K-5', 'started later', 'new', null, null),
-                (7, 3, 'p1', 'K-5', 'started later', 'started', null, null)",
+                (7, 3, 'p1', 'K-5', 'started later', 'started', null, null),
+                (8, 3, 'p1', 'K-6', 'approved ahead', 'approved', null, null)",
             "insert into human_items (kind, payload) values ('sprint_plan', '{}')",
             // A feature approved a week ago: its plan's later sprints are 14 days each from the
             // one current then.
@@ -2776,7 +2782,20 @@ mod tests {
                 ('p1-K-9', 'p1', 'K-10', true, 2, 'planned', null),
                 ('p1-K-9', 'p1', 'K-11', true, 0, 'held', null),
                 ('p1-K-9', 'p1', 'K-12', true, 2, 'planned', (now() at time zone 'Europe/Kyiv')::date + 5),
-                ('p1-K-9', 'p1', 'K-13', true, 2, 'built', null)",
+                ('p1-K-9', 'p1', 'K-13', true, 2, 'built', null),
+                ('p1-K-9', 'p1', 'K-14', true, 2, 'planned', null),
+                ('p1-K-9', 'p1', 'K-15', true, 2, 'planned', null),
+                ('p1-K-9', 'p1', 'K-16', true, 2, 'planned', null)",
+            // Their Jira sprints, as the copy has them: active now, a future one sooner than the
+            // plan's sprint, and one later.
+            "insert into jira_sprints (site, sprint_id, name, state, starts_at) values
+                ('s', 1, 'Now', 'active', now() - interval '3 days'),
+                ('s', 2, 'Soon', 'future', now() + interval '10 days'),
+                ('s', 3, 'Later', 'future', now() + interval '30 days')",
+            "insert into jira_issues (project, site, jira_key, summary, sprint_id) values
+                ('p1', 's', 'K-14', 'in the active sprint', 1),
+                ('p1', 's', 'K-15', 'in a sooner sprint', 2),
+                ('p1', 's', 'K-16', 'in a later sprint', 3)",
         ] {
             sqlx::query(q).execute(&db).await.unwrap();
         }
@@ -2802,6 +2821,8 @@ mod tests {
                 ("K-2".into(), 3, Some(d(11 + 2)), Some(1)),
                 ("K-4".into(), 5, Some(d(-3 + 5)), Some(0)),
                 ("K-5".into(), 7, None, None),
+                // Approved into the next sprint, unplaced: on that sprint's first window.
+                ("K-6".into(), 8, Some(d(11)), Some(0)),
             ],
             "the started one first, then an approved one, then the current sprint's"
         );
@@ -2812,8 +2833,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(kept, vec![(1, Some(2)), (4, Some(1)), (6, Some(2))]);
-        // A feature's later sprints are days it waits for; the owner's pin wins, and one that is
-        // built, or due already, waits for nothing.
+        // A feature's later sprints are days it waits for, or its Jira sprint's first day when
+        // sooner; the owner's pin wins, and one that is built, due already or in the active Jira
+        // sprint waits for nothing.
         let waits: Vec<(String, Option<NaiveDate>)> =
             sqlx::query_as("select jira_key, not_before from feature_members order by jira_key")
                 .fetch_all(&db)
@@ -2826,6 +2848,9 @@ mod tests {
                 ("K-11".into(), None),
                 ("K-12".into(), Some(d(5))),
                 ("K-13".into(), None),
+                ("K-14".into(), None),
+                ("K-15".into(), Some(d(10))),
+                ("K-16".into(), Some(d(-7 + 28))),
             ]
         );
         let days: Vec<(String, Option<i32>)> =
