@@ -1277,7 +1277,7 @@ impl Orchestrator {
             // The local copy of every connected Jira, which the roadmap reads: in the background,
             // so a slow Jira never holds up the rest of this loop.
             crate::jira_sync::tick(&self);
-            // The roadmap: Jira's sprint read, the owner's card, and tickets whose window came.
+            // The roadmap: the owner's Jira tickets read, and tickets whose window came.
             if let Err(e) = crate::roadmap::tick(&self).await {
                 tracing::warn!("the roadmap failed: {e:#}");
             }

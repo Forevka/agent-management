@@ -9,9 +9,9 @@
 //! of what the work will use (fresh tokens, agent working minutes) and the share of one
 //! five-hour Claude window the roadmap's plan pours (`usage`, what `roadmap` plans with).
 //!
-//! Every estimate is kept (`ticket_estimates`), by the ticket rather than a sprint's roadmap
-//! item, so the first one stays to be compared with what the work took, and a ticket keeps its
-//! estimate from sprint to sprint. Who gives one: the brain, the owner on the roadmap page, and
+//! Every estimate is kept (`ticket_estimates`), by the ticket rather than its roadmap item, so the
+//! first one stays to be compared with what the work took, and a ticket keeps its estimate whatever
+//! becomes of its row. Who gives one: the brain, the owner on the roadmap page, and
 //! the agent working on the ticket once its plan shows the size was wrong (`estimate_revise`, its
 //! own ticket only); and a project's planner, a read-only session that reads the ticket and the
 //! code (`Source::Planner`, see `planner`). Each is written with the roadmap's `usage` in one
@@ -192,8 +192,8 @@ impl EstimateRow {
     }
 }
 
-/// The ticket a target names: its project and key. A key alone is looked up on the roadmap (the
-/// current sprint and the ones after it), then in the fleet's copy of Jira.
+/// The ticket a target names: its project and key. A key alone is looked up on the roadmap (its
+/// live rows), then in the fleet's copy of Jira.
 async fn resolve(o: &Orchestrator, target: &Target<'_>) -> Result<(String, String)> {
     match target {
         Target::Item(id) => {
@@ -225,17 +225,13 @@ async fn resolve(o: &Orchestrator, target: &Target<'_>) -> Result<(String, Strin
                 }
                 return Ok((p.to_string(), key));
             }
-            // By key alone: the roadmap's open sprints first (a key is on one project's roadmap
-            // there, even where two projects share a Jira), then the copy of Jira.
-            let s = crate::roadmap::current_sprint(o).await?;
+            // By key alone: the roadmap first (a key is on one project's roadmap, even where two
+            // projects share a Jira), then the copy of Jira.
             let on_roadmap: Vec<String> = sqlx::query_scalar(
                 "select distinct project from roadmap_items
-                  where jira_key = $1
-                    and sprint_id in (select id from sprints
-                                      where starts_on >= (select starts_on from sprints where id = $2))",
+                  where jira_key = $1 and sprint_id is null",
             )
             .bind(&key)
-            .bind(s.id)
             .fetch_all(&o.db)
             .await?;
             let found = if on_roadmap.is_empty() {
@@ -258,8 +254,8 @@ async fn resolve(o: &Orchestrator, target: &Target<'_>) -> Result<(String, Strin
 }
 
 /// Records an estimate and makes it the one the roadmap plans with, in one transaction: the
-/// estimate row and the `usage` of the ticket's roadmap items in the current sprint and the
-/// ones after it; then the audit. With `per_task`, the task may have given at most that many of
+/// estimate row and the `usage` of the ticket's live roadmap row (rows of the old fleet sprints
+/// are history); then the audit. With `per_task`, the task may have given at most that many of
 /// this source's estimates before, counted under a lock on the task so two calls at once cannot
 /// both pass.
 pub async fn record(
@@ -286,7 +282,6 @@ pub async fn record(
         .as_deref()
         .map(|r| clip(r.trim(), 2000))
         .filter(|r| !r.is_empty());
-    let s = crate::roadmap::current_sprint(o).await?;
     let mut tx = o.db.begin().await?;
     if let (Some(cap), Some(task)) = (per_task, task_id) {
         sqlx::query("select pg_advisory_xact_lock(hashtext('estimate:' || $1))")
@@ -333,16 +328,13 @@ pub async fn record(
         .map(|l| clip(l, 200));
     sqlx::query(
         "update roadmap_items set usage = $3, usage_note = $4, estimated_by = $5
-          where project = $1 and jira_key = $2
-            and sprint_id in (select id from sprints
-                              where starts_on >= (select starts_on from sprints where id = $6))",
+          where project = $1 and jira_key = $2 and sprint_id is null",
     )
     .bind(&project)
     .bind(&key)
     .bind(usage)
     .bind(&note)
     .bind(actor)
-    .bind(s.id)
     .execute(&mut *tx)
     .await?;
     // Whoever was asked for it, it is answered.
@@ -944,10 +936,9 @@ pub async fn sweep(o: &std::sync::Arc<Orchestrator>) -> Result<()> {
         "update estimate_requests q set state = 'dropped'
           where q.state = 'asked' and q.requested_by = 'roadmap'
             and not exists (
-              select 1 from roadmap_items r join sprints s on s.id = r.sprint_id
-               where r.project = q.project and r.jira_key = q.jira_key
-                 and r.state in ('new', 'approved') and not r.jira_done
-                 and s.ends_on > current_date)",
+              select 1 from roadmap_items r
+               where r.project = q.project and r.jira_key = q.jira_key and r.sprint_id is null
+                 and r.state in ('new', 'approved') and not r.jira_done)",
     )
     .execute(&o.db)
     .await?;

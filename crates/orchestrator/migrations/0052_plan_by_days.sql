@@ -1,0 +1,84 @@
+-- The roadmap plans by days, per project, instead of in the fleet's own sprints (see `roadmap`).
+--
+-- A ticket has one live row on the roadmap (`sprint_id` null), placed on a day and a window of
+-- that day (`plan_on`, `plan_session`) and, once it starts, where it started (`started_on`,
+-- `started_session`). How far ahead a project plans is its own setting (`projects.roadmap_days`,
+-- null or 0: planning off). A feature's ticket may wait for a day the owner set
+-- (`feature_members.not_before`).
+--
+-- Add-only, and safe for the previous release after a rollback: every new column is nullable, and
+-- `sprint_id` only loses its `not null`. That release reads the roadmap one fleet sprint at a time
+-- (`where sprint_id = $1`), so it never sees a live row: its own sync suggests the owner's tickets
+-- again in its sprint as `new`, and nothing starts until the owner approves them again. The old
+-- columns stay, unused, so it still finds them.
+--
+-- This touches existing rows (dry-run it against a copy of the live database first):
+-- 1. projects with a Jira and rows on the roadmap plan 7 days ahead; every other project's
+--    planning is off;
+-- 2. each ticket's row in an open fleet sprint (the current one or a later one) becomes its live
+--    row: the started one if one started, else the current sprint's, else the newest; a placement
+--    by hand (`pinned_day`, `pinned_session`) becomes a date and a window. Where a row started is
+--    worked out when it is read, from `started_at` in the fleet's own windows, since the window
+--    count is configuration (`FLEET_ROADMAP_SESSIONS`) this file cannot know. Rows of sprints
+--    that are over, and the other rows of a ticket that had two, stay as they were: history;
+-- 3. a feature's ticket the owner moved into a later sprint waits for that sprint's first day;
+-- 4. open sprint plan cards are withdrawn: the owner plans tickets on the roadmap page now.
+
+alter table projects add column roadmap_days integer;
+comment on column projects.roadmap_days is
+    'How many days ahead the roadmap plans this project; null or 0: planning off.';
+
+alter table roadmap_items alter column sprint_id drop not null;
+alter table roadmap_items add column plan_on date;
+alter table roadmap_items add column plan_session integer;
+alter table roadmap_items add column started_on date;
+alter table roadmap_items add column started_session integer;
+
+alter table feature_members add column not_before date;
+
+-- 1.
+update projects p set roadmap_days = 7
+ where p.jira_key is not null
+   and exists (select 1 from roadmap_items r where r.project = p.slug);
+
+-- 2.
+with live as (
+    select distinct on (r.jira_key) r.id, s.starts_on
+      from roadmap_items r join sprints s on s.id = r.sprint_id
+     where s.ends_on > current_date
+     order by r.jira_key, (r.state = 'started') desc, (s.starts_on <= current_date) desc,
+              s.starts_on desc, r.id desc
+)
+update roadmap_items r
+   set sprint_id = null,
+       plan_on = case when r.pinned_day is not null and r.pinned_session is not null
+                      then live.starts_on + r.pinned_day end,
+       plan_session = case when r.pinned_day is not null and r.pinned_session is not null
+                           then r.pinned_session end
+  from live
+ where r.id = live.id;
+
+create unique index roadmap_items_live on roadmap_items (jira_key) where sprint_id is null;
+
+-- 3.
+update feature_members set not_before = sprint_pin
+ where sprint_pin is not null and sprint_pin > current_date
+   and state not in ('done', 'dropped');
+
+-- 4.
+update human_items
+   set state = 'cancelled',
+       answer = coalesce(answer, '{}'::jsonb)
+                || jsonb_build_object('cancelled', 'the roadmap no longer uses sprint plans')
+ where kind = 'sprint_plan' and state = 'open';
+
+comment on table sprints is
+    'Unused since 0052: the fleet''s old two-week sprints, kept for history and the previous release.';
+comment on column roadmap_items.sprint_id is
+    'The old fleet sprint of a history row; null on the live row (one per ticket) since 0052.';
+comment on column roadmap_items.pinned_day is 'Unused since 0052 (plan_on).';
+comment on column roadmap_items.pinned_session is 'Unused since 0052 (plan_session).';
+comment on column roadmap_items.started_cell is 'Unused since 0052 (started_on, started_session).';
+comment on column feature_members.sprint_target is 'Unused since 0052: waves name no sprint.';
+comment on column feature_members.sprint_pin is 'Unused since 0052 (not_before).';
+comment on column features.approved_sprint_start is 'Unused since 0052: waves name no sprint.';

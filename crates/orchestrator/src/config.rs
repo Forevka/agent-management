@@ -240,23 +240,24 @@ impl JiraConfig {
     }
 }
 
-/// The roadmap's calendar (see `roadmap`): a fleet sprint of `sprint_days` days, each day cut into
-/// Claude usage windows that start at `sessions` (local time in `secretary.timezone`) and last
-/// `window_minutes`. What one window can take is 100 (percent of its usage limit).
+/// The roadmap's calendar (see `roadmap`): days from today, each cut into Claude usage windows
+/// that start at `sessions` (local time in `secretary.timezone`) and last `window_minutes`. What
+/// one window can take is 100 (percent of its usage limit). How many days ahead a project plans is
+/// its own setting (`projects.roadmap_days`); `days` is what a project switched on starts with.
 #[derive(Debug, Clone)]
 pub struct RoadmapConfig {
     /// Off: no Jira is read for it and nothing starts on its own. On by default; it does nothing
-    /// for a project without a Jira key, and nothing anywhere until the owner approves a plan.
+    /// for a project without a Jira key or with planning off, and nothing anywhere until the owner
+    /// plans a ticket.
     pub enabled: bool,
-    pub sprint_days: i64,
+    /// `FLEET_ROADMAP_DAYS`: the horizon a project gets when the owner switches its planning on
+    /// without saying how far.
+    pub days: i64,
     /// Window start times, as minutes after local midnight, ascending.
     pub sessions: Vec<u32>,
     pub window_minutes: u32,
-    /// How often every project's sprint is read from Jira.
+    /// How often every project's tickets are read from the copy of Jira.
     pub sync_minutes: i64,
-    /// The first sprint's first day (a Monday, say). Unset: the Monday of the week the roadmap
-    /// first runs.
-    pub start: Option<chrono::NaiveDate>,
 }
 
 impl RoadmapConfig {
@@ -266,16 +267,15 @@ impl RoadmapConfig {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "07:00,12:00,17:00".into());
         let sessions = parse_sessions(&sessions).context("FLEET_ROADMAP_SESSIONS")?;
-        let start = match std::env::var("FLEET_ROADMAP_START")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(s) => Some(
-                chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-                    .context("FLEET_ROADMAP_START must be a date: 2026-11-23")?,
-            ),
-            None => None,
-        };
+        // The fleet's own sprints are gone: the roadmap plans days ahead, per project.
+        for gone in ["FLEET_ROADMAP_SPRINT_DAYS", "FLEET_ROADMAP_START"] {
+            if std::env::var(gone).is_ok_and(|v| !v.trim().is_empty()) {
+                tracing::warn!(
+                    "{gone} is no longer used: the roadmap plans days ahead per project \
+                     (FLEET_ROADMAP_DAYS, and each project's Planning setting)"
+                );
+            }
+        }
         Ok(Self {
             enabled: !matches!(
                 std::env::var("FLEET_ROADMAP")
@@ -284,23 +284,21 @@ impl RoadmapConfig {
                     .map(str::trim),
                 Some("0" | "off" | "false")
             ),
-            sprint_days: env_num("FLEET_ROADMAP_SPRINT_DAYS", 14).clamp(1, 60),
+            days: env_num("FLEET_ROADMAP_DAYS", 7).clamp(1, crate::roadmap::MAX_DAYS),
             sessions,
             window_minutes: env_num("FLEET_ROADMAP_WINDOW_MINUTES", 300).clamp(30, 24 * 60) as u32,
             sync_minutes: env_num("FLEET_ROADMAP_SYNC_MINUTES", 15).max(1),
-            start,
         })
     }
 
     pub fn test() -> Self {
         Self {
             enabled: true,
-            sprint_days: 14,
+            days: 7,
             // One window a day, open all day: the end-to-end test is never between windows.
             sessions: vec![0],
             window_minutes: 24 * 60,
             sync_minutes: 15,
-            start: None,
         }
     }
 }

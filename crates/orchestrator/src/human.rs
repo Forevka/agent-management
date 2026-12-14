@@ -473,7 +473,17 @@ async fn announce_with(
         crate::sessions::SESSION_ACTION => crate::sessions::action_card(row),
         crate::deliverables::DELIVERABLE => deliverable_card(row),
         crate::policy::PROPOSAL => crate::policy::card(row),
-        "sprint_plan" => crate::roadmap::card(p, row.id, link_placeholder(row.id)),
+        // The roadmap's old sprint plan card, from before it planned by days: history now.
+        "sprint_plan" => (
+            format!(
+                "🗺 <b>Q-{}</b> An old sprint plan, no longer used: tickets are planned on the roadmap page now.",
+                row.id
+            ),
+            vec![vec![Button::url(
+                "Open on the web",
+                link_placeholder(row.id),
+            )]],
+        ),
         "admin_change" => (
             format!(
                 "🛠 <b>Q-{}</b> {} asks to change the fleet:\n<b>{}</b>{}\n<i>Tap a button, or reply yes / no. Any other reply rejects it, with your words as the reason.</i>",
@@ -1251,15 +1261,9 @@ async fn apply(
                 .await?;
             Ok(("sent to Slack".into(), json!({"ts": ts})))
         }
-        // The owner's answer to the roadmap's plan card: approve its tickets, or leave them off
-        // the plan for now (see `roadmap`).
-        ("sprint_plan", Answer::Accept | Answer::Approve) => {
-            let summary = crate::roadmap::answer_card(o, p, true).await?;
-            Ok((summary, json!({"approved": true})))
-        }
-        ("sprint_plan", Answer::Dismiss | Answer::Deny) => {
-            let summary = crate::roadmap::answer_card(o, p, false).await?;
-            Ok((summary, json!({"approved": false})))
+        // The roadmap's old sprint plan card: its buttons no longer do anything (see `roadmap`).
+        ("sprint_plan", _) => {
+            bail!("the roadmap no longer uses sprint plans: plan tickets on the roadmap page")
         }
         // A result handed over (`deliverables`): nothing to do but say whether it was used.
         (crate::deliverables::DELIVERABLE, Answer::Accept) => {

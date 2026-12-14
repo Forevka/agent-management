@@ -293,8 +293,9 @@ pub struct Wave {
     pub keys: Vec<String>,
     /// How many of its tickets may run at once.
     pub parallel: i64,
-    /// Which fleet sprint: `current`, `next`, or `+N` sprints from now.
-    #[serde(default)]
+    /// Which of the fleet's old sprints the wave was for. Unused: accepted, so a plan stored
+    /// before the roadmap planned by days still reads, and dropped when a plan is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sprint: Option<String>,
 }
 
@@ -566,8 +567,7 @@ fn brief(project: &str, key: &str) -> String {
          2. Read the tickets that may belong to it, and the code they touch.\n\
          3. Decide its members (only the owner's own tickets: `mine` in the candidates; anyone \
             else's ticket it depends on is `outside`), what waits on what and why, the waves they \
-            run in and how many at once in each, which fleet sprint each wave is for, and how the \
-            work lands in the code (one merge request per ticket, a feature branch the tickets' \
+            run in and how many at once in each, and how the work lands in the code (one merge request per ticket, a feature branch the tickets' \
             tasks merge into, or one branch per repo you build the tickets on yourself).\n\
          4. Store it with `fleet agent feature plan --spec - <<'EOF'` (JSON; `fleet agent help \
             feature plan` shows the shape), fix what it refuses, and present your plan with \
@@ -576,9 +576,10 @@ fn brief(project: &str, key: &str) -> String {
          The owner's rules for you:\n\
          - Run only the owner's own tickets; others' are context, and blockers you watch.\n\
          - The owner approves your plan once. After that you may reorder, re-wave, re-estimate, \
-           change dependencies, raise a wave's parallelism within the project's limit and move \
-           tickets between sprints on your own, saying so; adding or dropping tickets needs the \
-           owner's approval.\n\
+           change dependencies and raise a wave's parallelism within the project's limit on your \
+           own, saying so; adding or dropping tickets needs the owner's approval. A ticket starts \
+           once what it waits on is done and its wave has room; when it may start beyond that (a \
+           day before which it waits, or at once) is the owner's to say, on the feature's page.\n\
          - When the owner changes how the work lands, change it with `fleet agent feature \
            branching`. A ticket you build yourself, mark with `fleet agent feature built` as \
            soon as its commits are on the branch: the owner follows the feature by those marks.\n\
@@ -733,6 +734,8 @@ pub async fn validate(o: &Orchestrator, f: &FeatureRow, raw: &Value) -> Result<S
     for w in &mut spec.waves {
         w.keys = w.keys.iter().map(|k| up(k)).collect();
         w.label = clip(w.label.trim(), 80);
+        // A wave names no sprint any more: the owner says when a ticket may start.
+        w.sprint = None;
     }
     spec.area = clip(spec.area.trim(), 1000);
     ensure!(!spec.members.is_empty(), "a plan needs its members");
@@ -796,9 +799,6 @@ pub async fn validate(o: &Orchestrator, f: &FeatureRow, raw: &Value) -> Result<S
             "wave {}: parallel is 1 to {cap} (the project's agents)",
             w.id
         );
-        if let Some(s) = &w.sprint {
-            sprint_offset(s).with_context(|| format!("wave {}", w.id))?;
-        }
         for k in &w.keys {
             ensure!(
                 unique.contains(k),
@@ -896,19 +896,6 @@ pub async fn validate(o: &Orchestrator, f: &FeatureRow, raw: &Value) -> Result<S
     Ok(spec)
 }
 
-/// A sprint as a plan names it: `current` (0), `next` (1), or `+N`.
-pub fn sprint_offset(s: &str) -> Result<i32> {
-    match s.trim() {
-        "current" => Ok(0),
-        "next" => Ok(1),
-        other => other
-            .strip_prefix('+')
-            .and_then(|n| n.parse::<i32>().ok())
-            .filter(|n| (0..=12).contains(n))
-            .with_context(|| format!("sprint {other:?} is current, next or +N (up to +12)")),
-    }
-}
-
 /// A cycle in what waits on what, if there is one (as the keys around it).
 fn find_cycle<'a>(edges: &BTreeMap<&'a str, Vec<&'a str>>) -> Option<Vec<&'a str>> {
     // 0 unvisited, 1 on the current path, 2 done.
@@ -959,14 +946,10 @@ fn summary(spec: &Spec) -> String {
     );
     for w in &spec.waves {
         out.push_str(&format!(
-            "\n- {} ({}; {} at a time{}): {}",
+            "\n- {} ({}; {} at a time): {}",
             w.id,
             w.label,
             w.parallel,
-            w.sprint
-                .as_deref()
-                .map(|s| format!(", {s} sprint"))
-                .unwrap_or_default(),
             w.keys.join(", ")
         ));
     }
@@ -1019,21 +1002,18 @@ pub async fn apply_plan(o: &Arc<Orchestrator>, item: &crate::model::HumanItemRow
     let f = get(o, task_id).await?.context("the feature is gone")?;
     let spec = validate(o, &f, &snap["spec"]).await?;
     let mine: HashMap<String, bool> = spec.members.iter().map(|m| (m.key.clone(), true)).collect();
-    let wave_of: HashMap<&str, (usize, &Wave)> = spec
+    let wave_of: HashMap<&str, usize> = spec
         .waves
         .iter()
         .enumerate()
-        .flat_map(|(i, w)| w.keys.iter().map(move |k| (k.as_str(), (i, w))))
+        .flat_map(|(i, w)| w.keys.iter().map(move |k| (k.as_str(), i)))
         .collect();
-    // The sprint the plan counts its sprints from (`current`, `next`, `+N`).
-    let sprint_start = crate::roadmap::current_sprint(o).await?.starts_on;
     let mut tx = o.db.begin().await?;
     let version: i32 = sqlx::query_scalar(
         "update features set plan = $2, plan_version = plan_version + 1, draft = null, draft_at = null,
                 state = case when state = 'planning' then 'active' else state end,
                 area = $3, code_paths = $4, labels = $5, branching = $6,
-                approved_item = $7, approved_at = now(), approved_sprint_start = $8,
-                updated_at = now()
+                approved_item = $7, approved_at = now(), updated_at = now()
           where task_id = $1 returning plan_version",
     )
     .bind(task_id)
@@ -1043,7 +1023,6 @@ pub async fn apply_plan(o: &Arc<Orchestrator>, item: &crate::model::HumanItemRow
     .bind(&spec.labels)
     .bind(sqlx::types::Json(json!(spec.branching)))
     .bind(item.id)
-    .bind(sprint_start)
     .fetch_one(&mut *tx)
     .await?;
     // The plan's tickets replace what was planned; a ticket already started keeps its task.
@@ -1069,18 +1048,16 @@ pub async fn apply_plan(o: &Arc<Orchestrator>, item: &crate::model::HumanItemRow
     .execute(&mut *tx)
     .await?;
     for (pos, m) in spec.members.iter().enumerate() {
-        let (wave, w) = wave_of
+        let wave = wave_of
             .get(m.key.as_str())
             .copied()
             .context("a member in no wave")?;
-        let sprint = w.sprint.as_deref().map(sprint_offset).transpose()?;
         sqlx::query(
             "insert into feature_members (feature_task, project, jira_key, mine, wave, position,
-                                          sprint_target, why, added_item)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                          why, added_item)
+             values ($1, $2, $3, $4, $5, $6, $7, $8)
              on conflict (feature_task, jira_key) do update
-                set wave = excluded.wave, position = excluded.position,
-                    sprint_target = excluded.sprint_target, why = excluded.why,
+                set wave = excluded.wave, position = excluded.position, why = excluded.why,
                     state = case when feature_members.state = 'dropped' then 'planned'
                                  else feature_members.state end,
                     updated_at = now()",
@@ -1091,7 +1068,6 @@ pub async fn apply_plan(o: &Arc<Orchestrator>, item: &crate::model::HumanItemRow
         .bind(mine.get(&m.key).copied().unwrap_or(false))
         .bind(wave as i32)
         .bind(pos as i32)
-        .bind(sprint)
         .bind(&m.why)
         .bind(item.id)
         .execute(&mut *tx)
@@ -1166,151 +1142,60 @@ pub async fn member_keys(o: &Orchestrator) -> Result<HashSet<(String, String)>> 
     Ok(rows.into_iter().collect())
 }
 
-/// Where one of a feature's tickets stands on the fleet's sprints, counted from the current one
-/// (0), the next (1), and so on; before the current one is overdue, so now.
+/// Where one of a feature's tickets stands: what the owner said of when it may start, and its row
+/// on the roadmap.
 #[derive(Debug, Clone)]
 pub(crate) struct Placement {
     pub key: String,
     pub state: String,
     pub mine: bool,
-    /// When it is due: the owner's pin when they set one, else the sooner of the plan's sprint and
-    /// its Jira sprint. The plan was made from what each ticket needs, so a later Jira sprint never
-    /// holds it back; an earlier one (the owner pulled it into the active sprint) brings it on.
-    pub due: i32,
-    pub plan_due: i32,
-    pub jira_due: Option<i32>,
-    /// Its Jira sprint's name and state, as the copy has them.
+    /// The day before which it does not start, when the owner set one.
+    pub not_before: Option<chrono::NaiveDate>,
+    /// Its Jira sprint's name and state, as the copy has them: only shown.
     pub jira_sprint: Option<(String, String)>,
-    pub pinned: bool,
     pub start_now: bool,
-    /// The open sprint whose roadmap it is on for this feature (held, approved or started), and
-    /// its state there.
-    pub row: Option<(i32, String)>,
+    /// Its live row's state on the roadmap for this feature (held, approved or started).
+    pub row: Option<String>,
 }
 
-/// How many sprints after the current one `day` falls in (negative: before it).
-fn sprints_from(current: &crate::roadmap::SprintRow, day: chrono::NaiveDate) -> i32 {
-    (day - current.starts_on)
-        .num_days()
-        .div_euclid(current.days()) as i32
-}
-
-/// The first day of the sprint `n` sprints after the current one.
-fn sprint_start(current: &crate::roadmap::SprintRow, n: i32) -> chrono::NaiveDate {
-    current.starts_on + chrono::Duration::days(current.days() * n as i64)
-}
-
-/// The sprint `n` sprints from the current one, as the feature's page names it.
-fn sprint_json(
-    current: &crate::roadmap::SprintRow,
-    next: &crate::roadmap::SprintRow,
-    n: i32,
-) -> Value {
-    let n = n.max(0);
-    let (name, span) = match n {
-        0 => (Some(current.name()), current.span()),
-        1 => (Some(next.name()), next.span()),
-        _ => {
-            // Not made yet: only its days are known.
-            let starts_on = sprint_start(current, n);
-            let s = crate::roadmap::SprintRow {
-                id: 0,
-                starts_on,
-                ends_on: starts_on + chrono::Duration::days(current.days()),
-            };
-            (None, s.span())
-        }
-    };
-    json!({"offset": n, "name": name, "span": span})
-}
-
-/// Where each of a feature's tickets (but those dropped) is due, and where it is placed.
-pub(crate) async fn placements(
-    o: &Orchestrator,
-    feature: &str,
-    current: &crate::roadmap::SprintRow,
-    next: &crate::roadmap::SprintRow,
-) -> Result<Vec<Placement>> {
-    // The plan names its sprints from the one that was current when it was approved.
-    let approved_start: Option<chrono::NaiveDate> =
-        sqlx::query_scalar("select approved_sprint_start from features where task_id = $1")
-            .bind(feature)
-            .fetch_optional(&o.db)
-            .await?
-            .flatten();
-    let since = approved_start.map_or(0, |d| sprints_from(current, d));
+/// Where each of a feature's tickets (but those dropped) stands, and where it is placed.
+pub(crate) async fn placements(o: &Orchestrator, feature: &str) -> Result<Vec<Placement>> {
     type Row = (
         String,
         String,
         bool,
-        Option<i32>,
         Option<chrono::NaiveDate>,
         bool,
         Option<String>,
         Option<String>,
-        Option<chrono::NaiveDate>,
-        Option<i32>,
         Option<String>,
     );
-    // A Jira sprint's first day in the fleet's time zone, which is what its sprints are dated in.
     let rows: Vec<Row> = sqlx::query_as(
-        "select m.jira_key, m.state, m.mine, m.sprint_target, m.sprint_pin, m.start_now,
-                sp.name, sp.state, (sp.starts_at at time zone $3)::date, r.sprint_id, r.state
+        "select m.jira_key, m.state, m.mine, m.not_before, m.start_now, sp.name, sp.state, r.state
            from feature_members m
            left join jira_issues i on i.project = m.project and i.jira_key = m.jira_key
                                   and i.gone_at is null
            left join jira_sprints sp on sp.site = i.site and sp.sprint_id = i.sprint_id
-           left join lateral (select x.sprint_id, x.state from roadmap_items x
-                               where x.feature_task = m.feature_task and x.jira_key = m.jira_key
-                                 and x.sprint_id = any($2)
-                                 and x.state in ('held', 'approved', 'started')
-                               order by x.sprint_id limit 1) r on true
+           left join roadmap_items r on r.feature_task = m.feature_task
+                                    and r.jira_key = m.jira_key and r.sprint_id is null
+                                    and r.state in ('held', 'approved', 'started')
           where m.feature_task = $1 and m.state <> 'dropped'
           order by m.wave, m.position",
     )
     .bind(feature)
-    .bind(vec![current.id, next.id])
-    .bind(&o.cfg.secretary.timezone)
     .fetch_all(&o.db)
     .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(
+            |(key, state, mine, not_before, start_now, js_name, js_state, row)| Placement {
                 key,
                 state,
                 mine,
-                target,
-                pin,
+                not_before,
+                jira_sprint: js_name.zip(js_state),
                 start_now,
-                js_name,
-                js_state,
-                js_start,
-                r_id,
-                r_state,
-            )| {
-                let plan_due = target.unwrap_or(0) + since;
-                let jira_due = match js_state.as_deref() {
-                    Some("active") => Some(0),
-                    Some("future") => js_start.map(|d| sprints_from(current, d)),
-                    _ => None,
-                };
-                let due = match pin {
-                    Some(p) => sprints_from(current, p),
-                    None => jira_due.map_or(plan_due, |j| j.min(plan_due)),
-                };
-                Placement {
-                    key,
-                    state,
-                    mine,
-                    due,
-                    plan_due,
-                    jira_due,
-                    jira_sprint: js_name.zip(js_state),
-                    pinned: pin.is_some(),
-                    start_now,
-                    row: r_id.zip(r_state),
-                }
+                row,
             },
         )
         .collect())
@@ -1320,11 +1205,11 @@ pub(crate) async fn placements(
 /// roadmap. Theirs alone: an agent, the brain or a ticket's text never reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Move {
-    /// Into the fleet sprint this many after the current one (0 the current, 1 the next).
-    Sprint(i32),
-    /// Back where the plan and Jira put it.
-    Plan,
-    /// On the current sprint, released at once, whatever it waits on.
+    /// Not started before this day, even once what it waits on is done.
+    NotBefore(chrono::NaiveDate),
+    /// No day set: it starts as soon as what it waits on is done and there is room.
+    Clear,
+    /// Released at once, whatever it waits on.
     StartNow,
     /// Off the plan: the feature no longer runs it, and the roadmap may again.
     Drop,
@@ -1333,14 +1218,17 @@ pub enum Move {
 }
 
 impl Move {
-    /// From the page's words: `move` with `to` (`current`, `next`, `+N`, `plan`), `start_now`,
+    /// From the page's words: `move` with `to` (a day, `YYYY-MM-DD`, or `plan`), `start_now`,
     /// `drop`, `restore`.
     pub fn parse(op: &str, to: Option<&str>) -> Result<Move> {
         Ok(match op {
             "move" => match to.map(str::trim) {
-                Some("plan") => Move::Plan,
-                Some(s) => Move::Sprint(sprint_offset(s)?),
-                None => bail!("say where to: current, next, +N or plan"),
+                Some("plan") => Move::Clear,
+                Some(s) => Move::NotBefore(
+                    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                        .with_context(|| format!("{s:?} is not a day like 2026-12-16, or plan"))?,
+                ),
+                None => bail!("say where to: a day (YYYY-MM-DD) or plan"),
             },
             "start_now" => Move::StartNow,
             "drop" => Move::Drop,
@@ -1351,8 +1239,8 @@ impl Move {
 
     fn audit(self) -> Value {
         match self {
-            Move::Sprint(n) => json!(n),
-            Move::Plan => json!("plan"),
+            Move::NotBefore(d) => json!({"not_before": d}),
+            Move::Clear => json!("plan"),
             Move::StartNow => json!("start_now"),
             Move::Drop => json!("drop"),
             Move::Restore => json!("restore"),
@@ -1381,14 +1269,11 @@ pub async fn owner_move(
         let f = get(o, &task.id)
             .await?
             .with_context(|| format!("{} is not a feature", task.key()))?;
-        let current = crate::roadmap::current_sprint(o).await?;
-        let (moved, notes) = move_locked(o, &f, keys, mv, actor, &current).await?;
+        let (moved, notes) = move_locked(o, &f, keys, mv, actor).await?;
         ensure!(!moved.is_empty(), "{}", notes.join("; "));
         let what = match mv {
-            Move::Sprint(0) => format!("into the current sprint ({})", current.name()),
-            Move::Sprint(1) => "into the next sprint".to_owned(),
-            Move::Sprint(n) => format!("{n} sprints from now"),
-            Move::Plan => "back where the plan and Jira put them".to_owned(),
+            Move::NotBefore(d) => format!("not before {}", d.format("%a %-d %b")),
+            Move::Clear => "no day set: each starts once what it waits on is done".to_owned(),
             Move::StartNow => "starting now, whatever they wait on".to_owned(),
             Move::Drop => "off the feature's plan".to_owned(),
             Move::Restore => "back on the feature's plan".to_owned(),
@@ -1412,7 +1297,6 @@ pub(crate) async fn move_locked(
     keys: &[String],
     mv: Move,
     actor: &str,
-    current: &crate::roadmap::SprintRow,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let woken = f.state == "dormant" && mv == Move::Restore;
     ensure!(
@@ -1421,8 +1305,17 @@ pub(crate) async fn move_locked(
         f.root_key,
         f.state
     );
-    if let Move::Sprint(n) = mv {
-        ensure!((0..=12).contains(&n), "a sprint from now to 12 ahead");
+    if let Move::NotBefore(d) = mv {
+        let today = crate::roadmap::local_today(o).await?;
+        ensure!(
+            d >= today,
+            "{} has passed: pick today or a later day",
+            d.format("%a %-d %b")
+        );
+        ensure!(
+            (d - today).num_days() <= 366,
+            "pick a day within a year from now"
+        );
     }
     let keys: Vec<String> = keys.iter().map(|k| k.trim().to_uppercase()).collect();
     ensure!(!keys.is_empty(), "name at least one ticket");
@@ -1484,10 +1377,10 @@ pub(crate) async fn move_locked(
         return Ok((ok, notes));
     }
     let mut tx = o.db.begin().await?;
-    let (pin, start_now): (Option<chrono::NaiveDate>, bool) = match mv {
-        Move::Sprint(n) => (Some(sprint_start(current, n)), false),
-        Move::StartNow => (Some(current.starts_on), true),
-        Move::Plan | Move::Drop | Move::Restore => (None, false),
+    let (not_before, start_now): (Option<chrono::NaiveDate>, bool) = match mv {
+        Move::NotBefore(d) => (Some(d), false),
+        Move::StartNow => (None, true),
+        Move::Clear | Move::Drop | Move::Restore => (None, false),
     };
     // A fixed fragment per move, never anything the request said; the states it may move from are
     // checked again in the statement.
@@ -1500,13 +1393,13 @@ pub(crate) async fn move_locked(
         _ => ("state", &["planned", "held", "released"]),
     };
     sqlx::query(&format!(
-        "update feature_members set sprint_pin = $3, start_now = $4, state = {state_sql},
+        "update feature_members set not_before = $3, start_now = $4, state = {state_sql},
                 updated_at = now()
           where feature_task = $1 and jira_key = any($2) and state = any($5)"
     ))
     .bind(&f.task_id)
     .bind(&ok)
-    .bind(pin)
+    .bind(not_before)
     .bind(start_now)
     .bind(from)
     .execute(&mut *tx)
@@ -1544,8 +1437,8 @@ pub(crate) async fn move_locked(
             .await?;
         }
         // Moved while released (the owner started it now, then changed their mind): held again,
-        // and released only as its blockers and the wave allow.
-        Move::Sprint(_) | Move::Plan => {
+        // and released only as its blockers, the wave and its day allow.
+        Move::NotBefore(_) | Move::Clear => {
             sqlx::query(
                 "with back as (
                      update roadmap_items set state = 'held'
@@ -1578,7 +1471,6 @@ pub(crate) async fn move_locked(
     .await;
     Ok((ok, notes))
 }
-
 /// The active feature a ticket belongs to, if any (its task, and its F-key for the words).
 pub async fn owner_of(o: &Orchestrator, project: &str, key: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
@@ -1597,19 +1489,18 @@ pub async fn owner_of(o: &Orchestrator, project: &str, key: &str) -> Result<Opti
 /// 1. what its tickets' tasks and Jira say: one whose task started is `started`, one whose task
 ///    is done or whose ticket is done in Jira is `done` (and comes off the roadmap if it never
 ///    started there);
-/// 2. each ticket's sprint ([`placements`]: the owner's pin, else the sooner of the plan's and its
-///    Jira sprint) decides where it is: on the current sprint's roadmap or the next one's,
-///    `held` (moved from the other, or carried on from one that passed), or, put off past the
-///    next, on none;
-/// 3. a held ticket on the current sprint whose blockers are all done (its fellow members done or
-///    dropped, others' tickets done in Jira) is released (`approved`), in its wave's order, only
-///    while the wave has room for another at once and the feature has fewer at work than the
-///    project's agent cap; one the owner said to start now is released at once. The roadmap then
-///    starts it in its window like any approved ticket.
+/// 2. each of the owner's own tickets still to run is on the roadmap, `held`, as its feature's;
+/// 3. a held ticket whose blockers are all done (its fellow members done or dropped, others'
+///    tickets done in Jira) and whose day has come (`not_before`, when the owner set one) is
+///    released (`approved`), in its wave's order, only while the wave has room for another at once
+///    and the feature has fewer at work than the project's agent cap; one the owner said to start
+///    now is released at once. The roadmap then starts it in its window like any approved ticket.
+///
+/// A feature runs its tickets whether or not its project plans on the roadmap: the owner started
+/// it on purpose.
 ///
 /// A feature whose tickets are all done or dropped is `dormant`: the owner of its area, asleep.
-pub async fn release(o: &Arc<Orchestrator>, current: &crate::roadmap::SprintRow) -> Result<()> {
-    let next = crate::roadmap::next_sprint(o).await?;
+pub async fn release(o: &Arc<Orchestrator>) -> Result<()> {
     // A feature's plan approved by an older release after a rollback (which knows no feature
     // plan and only marked the task approved) was never applied: its next session plans again.
     // Only between sessions, so a session at work is never pulled up mid-run; and ten minutes
@@ -1622,6 +1513,7 @@ pub async fn release(o: &Arc<Orchestrator>, current: &crate::roadmap::SprintRow)
     )
     .execute(&o.db)
     .await?;
+    let today = crate::roadmap::local_today(o).await?;
     let active: Vec<(String, String, Option<sqlx::types::Json<Value>>)> =
         sqlx::query_as("select task_id, project, plan from features where state = 'active'")
             .fetch_all(&o.db)
@@ -1630,7 +1522,7 @@ pub async fn release(o: &Arc<Orchestrator>, current: &crate::roadmap::SprintRow)
         let Some(spec) = plan.and_then(|p| serde_json::from_value::<Spec>(p.0).ok()) else {
             continue;
         };
-        if let Err(e) = release_one(o, current, &next, &feature, &project, &spec).await {
+        if let Err(e) = release_one(o, today, &feature, &project, &spec).await {
             tracing::warn!("running feature {feature}'s tickets failed: {e:#}");
         }
     }
@@ -1639,13 +1531,11 @@ pub async fn release(o: &Arc<Orchestrator>, current: &crate::roadmap::SprintRow)
 
 async fn release_one(
     o: &Arc<Orchestrator>,
-    current: &crate::roadmap::SprintRow,
-    next: &crate::roadmap::SprintRow,
+    today: chrono::NaiveDate,
     feature: &str,
     project: &str,
     spec: &Spec,
 ) -> Result<()> {
-    let open = [current.id, next.id];
     // 1. Where its tickets stand.
     sqlx::query(
         "update feature_members m set state = 'started', task_id = r.task_id, updated_at = now()
@@ -1678,56 +1568,19 @@ async fn release_one(
     .bind(feature)
     .execute(&o.db)
     .await?;
-    // 2. On the roadmap of the sprint each is due in (the owner's pin, else the sooner of the
-    //    plan's and Jira's), as it comes near: moved there from the other open sprint, carried on
-    //    from one that passed, and taken off again when it is put off past the next.
-    let (mut now_list, mut next_list, mut settled, mut later) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for p in placements(o, feature, current, next).await? {
+    // 2. On the roadmap, held, each of the owner's own tickets still to run: one with no row there
+    //    for this feature yet is placed, and one left `planned` beside its row (after a rollback)
+    //    is held.
+    let (mut place, mut settled) = (Vec::new(), Vec::new());
+    for p in placements(o, feature).await? {
         if !p.mine || !matches!(p.state.as_str(), "planned" | "held" | "released") {
             continue;
         }
-        let want = match p.due {
-            ..=0 => Some(current.id),
-            1 => Some(next.id),
-            _ => None,
-        };
-        let on = p.row.as_ref().map(|r| r.0);
-        match want {
-            // Where it should be already (one left `planned` there, after a rollback, is held).
-            Some(id) if on == Some(id) => {
-                if p.state == "planned" {
-                    settled.push(p.key);
-                }
-            }
-            Some(id) if id == current.id => now_list.push((project.to_owned(), p.key)),
-            Some(_) => next_list.push((project.to_owned(), p.key)),
-            // Later than the next sprint: off the roadmap until then. A held one with no row in
-            // the open sprints was stranded on one that passed.
-            None if on.is_some() || p.state != "planned" => later.push(p.key),
-            None => {}
+        match p.row {
+            Some(_) if p.state == "planned" => settled.push(p.key),
+            Some(_) => {}
+            None => place.push((project.to_owned(), p.key)),
         }
-    }
-    if !later.is_empty() {
-        let mut tx = o.db.begin().await?;
-        sqlx::query(
-            "update roadmap_items set state = 'skipped'
-              where feature_task = $1 and jira_key = any($2) and task_id is null
-                and state in ('held', 'approved')",
-        )
-        .bind(feature)
-        .bind(&later)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "update feature_members set state = 'planned', updated_at = now()
-              where feature_task = $1 and jira_key = any($2) and state in ('held', 'released')",
-        )
-        .bind(feature)
-        .bind(&later)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
     }
     if !settled.is_empty() {
         sqlx::query(
@@ -1739,23 +1592,11 @@ async fn release_one(
         .execute(&o.db)
         .await?;
     }
-    for (list, target) in [(&now_list, current), (&next_list, next)] {
-        if list.is_empty() {
-            continue;
-        }
-        let (placed, notes) = crate::roadmap::plan_into(
-            o,
-            list,
-            current,
-            next,
-            target,
-            crate::roadmap::Pin::Keep,
-            Some(feature),
-        )
-        .await?;
+    if !place.is_empty() {
+        let (placed, notes) =
+            crate::roadmap::plan_into(o, &place, crate::roadmap::Pin::Keep, Some(feature)).await?;
         if !placed.is_empty() {
-            // Held (again, for one carried on), and its row on the sprint that passed is done
-            // with, so that sprint's page does not show it waiting for good.
+            // Held (again, for one released before its row went).
             sqlx::query(
                 "update feature_members set state = 'held', updated_at = now()
                   where feature_task = $1 and jira_key = any($2) and state in ('planned', 'released')",
@@ -1764,40 +1605,11 @@ async fn release_one(
             .bind(&placed)
             .execute(&o.db)
             .await?;
-            sqlx::query(
-                "update roadmap_items set state = 'skipped'
-                  where feature_task = $1 and jira_key = any($2) and sprint_id <> all($3)
-                    and task_id is null and state in ('held', 'approved')",
-            )
-            .bind(feature)
-            .bind(&placed)
-            .bind(open.as_slice())
-            .execute(&o.db)
-            .await?;
         }
         if !notes.is_empty() {
             tracing::info!("placing {feature}'s tickets: {}", notes.join("; "));
         }
     }
-    // Only a ticket on the current sprint is released (below). One an earlier release approved on
-    // the next sprint would hold a slot for days without running: held again until its sprint.
-    sqlx::query(
-        "with back as (
-             update roadmap_items r set state = 'held'
-              where r.feature_task = $1 and r.sprint_id = $2 and r.state = 'approved'
-                and r.task_id is null
-                -- Only a live member's: a row the owner took back for themselves is theirs.
-                and exists (select 1 from feature_members m
-                             where m.feature_task = $1 and m.jira_key = r.jira_key
-                               and m.state in ('held', 'released'))
-             returning r.jira_key)
-         update feature_members set state = 'held', updated_at = now()
-          where feature_task = $1 and state = 'released' and jira_key in (select jira_key from back)",
-    )
-    .bind(feature)
-    .bind(next.id)
-    .execute(&o.db)
-    .await?;
     // Switched to building on one branch while a ticket was released and not started yet: held
     // again, so no task starts for it (unless the owner said to start it now).
     if !spec.branching.starts_tasks() {
@@ -1805,6 +1617,7 @@ async fn release_one(
             "with back as (
                  update roadmap_items r set state = 'held'
                   where r.feature_task = $1 and r.state = 'approved' and r.task_id is null
+                    and r.sprint_id is null
                     and exists (select 1 from feature_members m
                                  where m.feature_task = $1 and m.jira_key = r.jira_key
                                    and m.state = 'released' and not m.start_now)
@@ -1816,10 +1629,19 @@ async fn release_one(
         .execute(&o.db)
         .await?;
     }
-    // 3. Released as their blockers finish, within each wave's parallelism and the project's cap;
-    //    one the owner said to start now, at once.
-    let members: Vec<(String, i32, String, Option<String>, bool)> = sqlx::query_as(
-        "select m.jira_key, m.wave, m.state, t.status, m.start_now from feature_members m
+    // 3. Released as their blockers finish and their day comes, within each wave's parallelism and
+    //    the project's cap; one the owner said to start now, at once.
+    type Member = (
+        String,
+        i32,
+        String,
+        Option<String>,
+        bool,
+        Option<chrono::NaiveDate>,
+    );
+    let members: Vec<Member> = sqlx::query_as(
+        "select m.jira_key, m.wave, m.state, t.status, m.start_now, m.not_before
+           from feature_members m
            left join tasks t on t.id = m.task_id
           where m.feature_task = $1 and m.state <> 'dropped' order by m.wave, m.position",
     )
@@ -1828,11 +1650,11 @@ async fn release_one(
     .await?;
     let state_of: HashMap<&str, &str> = members
         .iter()
-        .map(|(k, _, s, _, _)| (k.as_str(), s.as_str()))
+        .map(|(k, _, s, ..)| (k.as_str(), s.as_str()))
         .collect();
     // At work: released and not yet started, or started on a task still open. One whose task was
     // stopped or failed holds no slot; what becomes of it is its feature owner's call.
-    let at_work = |m: &&(String, i32, String, Option<String>, bool)| match m.2.as_str() {
+    let at_work = |m: &&Member| match m.2.as_str() {
         "released" => true,
         "started" => !matches!(
             m.3.as_deref(),
@@ -1878,27 +1700,27 @@ async fn release_one(
     let mut total = members.iter().filter(at_work).count() as i64;
     let cap = o.cfg.max_agents_per_project.max(1);
     for (wave_ix, wave) in spec.waves.iter().enumerate() {
-        let in_wave: Vec<&(String, i32, String, Option<String>, bool)> =
-            members.iter().filter(|m| m.1 == wave_ix as i32).collect();
+        let in_wave: Vec<&Member> = members.iter().filter(|m| m.1 == wave_ix as i32).collect();
         let busy = in_wave.iter().filter(|m| at_work(m)).count() as i64;
         let mut room = (wave.parallel - busy).max(0);
-        for (key, _, state, _, start_now) in in_wave {
+        for (key, _, state, _, start_now, not_before) in in_wave {
             if state != "held" {
                 continue;
             }
-            // The owner's Start now goes past what it waits on and past the wave's and the
+            // The owner's Start now goes past what it waits on, its day and the wave's and the
             // project's limits: they chose to run it, and the node's slots still bound it.
-            if !start_now && (!starts_tasks || room == 0 || total >= cap || blocked(key)) {
+            let not_yet = not_before.is_some_and(|d| d > today);
+            if !start_now && (!starts_tasks || room == 0 || total >= cap || not_yet || blocked(key))
+            {
                 continue;
             }
             let mut tx = o.db.begin().await?;
             let released = sqlx::query(
                 "update roadmap_items set state = 'approved', approved_at = coalesce(approved_at, now())
-                  where feature_task = $1 and jira_key = $2 and state = 'held' and sprint_id = $3",
+                  where feature_task = $1 and jira_key = $2 and state = 'held' and sprint_id is null",
             )
             .bind(feature)
             .bind(key)
-            .bind(current.id)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -2154,10 +1976,8 @@ pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
     .bind(&f.root_key)
     .fetch_optional(&o.db)
     .await?;
-    // Which sprint each ticket is in, and the sprints the owner may move one to.
-    let current = crate::roadmap::current_sprint(o).await?;
-    let next = crate::roadmap::next_sprint(o).await?;
-    let placed: HashMap<String, Placement> = placements(o, &task.id, &current, &next)
+    // When each ticket may start, and its row on the roadmap.
+    let placed: HashMap<String, Placement> = placements(o, &task.id)
         .await?
         .into_iter()
         .map(|p| (p.key.clone(), p))
@@ -2230,9 +2050,11 @@ pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
             b
         }),
         "progress": progress,
-        "waves": spec.as_ref().map(|s| json!(s.waves)).unwrap_or(json!([])),
+        // A plan approved before the roadmap planned by days names a sprint per wave: not shown.
+        "waves": spec.as_ref().map(|s| {
+            json!(s.waves.iter().cloned().map(|w| Wave { sprint: None, ..w }).collect::<Vec<_>>())
+        }).unwrap_or(json!([])),
         "milestones": spec.as_ref().map(|s| json!(s.milestones)).unwrap_or(json!([])),
-        "sprints": (0..=4).map(|n| sprint_json(&current, &next, n)).collect::<Vec<_>>(),
         "members": members.iter().map(|(k, wave, state, mine, why, task_id, key_no, status, by, title, jira)| {
             let p = placed.get(k);
             json!({
@@ -2249,18 +2071,15 @@ pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
                     "done": if d.3 { done_outside.contains(d.1.as_str()) }
                             else { done_member.contains(d.1.as_str()) || !member_keys.contains(d.1.as_str()) },
                 })).collect::<Vec<_>>(),
-                // Where it is due, where the plan and Jira put it, and whether the owner moved it.
-                "sprint": p.map(|p| sprint_json(&current, &next, p.due)),
-                "plan_sprint": p.map(|p| sprint_json(&current, &next, p.plan_due)),
+                // The day before which it does not start, when the owner set one; its Jira sprint,
+                // only shown.
+                "not_before": p.and_then(|p| p.not_before).map(|d| d.format("%Y-%m-%d").to_string()),
                 "jira_sprint": p.and_then(|p| p.jira_sprint.as_ref()).map(|(name, state)| json!({
                     "name": name, "state": state,
-                    "sooner": p.is_some_and(|p| p.jira_due.is_some_and(|j| j < p.plan_due)),
                 })),
-                "pinned": p.is_some_and(|p| p.pinned),
                 "start_now": p.is_some_and(|p| p.start_now),
-                "on_roadmap": p.and_then(|p| p.row.as_ref()).map(|(id, _)| {
-                    if *id == current.id { current.name() } else { next.name() }
-                }),
+                // Its row's state on the roadmap (held, approved, started), when it has one.
+                "on_roadmap": p.and_then(|p| p.row.clone()),
             })
         }).collect::<Vec<_>>(),
         "removed": removed.iter().map(|(k, title)| json!({"key": k, "title": title})).collect::<Vec<_>>(),
@@ -2983,12 +2802,30 @@ mod tests {
     }
 
     #[test]
-    fn sprints_are_named_or_counted() {
-        assert_eq!(sprint_offset("current").unwrap(), 0);
-        assert_eq!(sprint_offset("next").unwrap(), 1);
-        assert_eq!(sprint_offset("+3").unwrap(), 3);
-        assert!(sprint_offset("later").is_err());
-        assert!(sprint_offset("+40").is_err());
+    fn the_owner_moves_a_ticket_to_a_day_or_back_to_the_plan() {
+        assert_eq!(
+            Move::parse("move", Some("2026-12-16")).unwrap(),
+            Move::NotBefore(chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap())
+        );
+        assert_eq!(Move::parse("move", Some("plan")).unwrap(), Move::Clear);
+        assert!(Move::parse("move", Some("next")).is_err(), "no sprints");
+        assert!(Move::parse("move", None).is_err());
+        assert_eq!(Move::parse("start_now", None).unwrap(), Move::StartNow);
+    }
+
+    #[test]
+    fn a_plan_stored_with_sprints_still_reads() {
+        let spec: Spec = serde_json::from_value(json!({
+            "members": [{"key": "B-1"}],
+            "waves": [{"id": "w1", "keys": ["B-1"], "parallel": 1, "sprint": "next"}],
+            "branching": {"strategy": "per_ticket"},
+        }))
+        .unwrap();
+        assert_eq!(spec.waves[0].sprint.as_deref(), Some("next"));
+        // And a plan written now carries none.
+        let mut w = spec.waves[0].clone();
+        w.sprint = None;
+        assert!(json!(w).get("sprint").is_none());
     }
 
     #[test]
@@ -3024,7 +2861,7 @@ mod tests {
                 label: "Schema".into(),
                 keys: vec!["B-1".into()],
                 parallel: 2,
-                sprint: Some("current".into()),
+                sprint: None,
             }],
             outside: vec![Outside {
                 key: "B-9".into(),
@@ -3038,10 +2875,7 @@ mod tests {
             s.contains("1 members in 1 waves, landing one merge request per ticket"),
             "{s}"
         );
-        assert!(
-            s.contains("w1 (Schema; 2 at a time, current sprint): B-1"),
-            "{s}"
-        );
+        assert!(s.contains("w1 (Schema; 2 at a time): B-1"), "{s}");
         assert!(s.contains("B-9 (Olha)"), "{s}");
     }
 

@@ -2,7 +2,7 @@
 //!
 //! The fleet names its things with a letter and a number: F-1064 a task, Q-87 something it asked
 //! the owner, W-38 a check an agent set, A-12 an attachment, H-3 a habit, P-5 a retrospective's
-//! proposal, T-40 a todo, R-7 a secretary's rule, S-2 a sprint. Agents and the orchestrator write
+//! proposal, T-40 a todo, R-7 a secretary's rule, S-2 one of the fleet's old sprints. Agents and the orchestrator write
 //! them in their messages, and to the owner each is only a code. `resolve` turns a batch of them
 //! into a short card each — what it is, where it stands, the task it belongs to, and where it
 //! opens — which the page shows when the owner rests the pointer on one, wherever it is written.
@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::{
@@ -311,7 +311,7 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             "slack_reply" => "Reply to send",
             crate::deliverables::DELIVERABLE => "Result for you",
             "admin_change" => "Change to approve",
-            "sprint_plan" => "Sprint plan",
+            "sprint_plan" => "Old sprint plan",
             _ => "Waiting on you",
         };
         let (state, at, tone, detail) = match i.state.as_str() {
@@ -517,8 +517,8 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
         }
     }
 
-    // S: one of the fleet's own two-week sprints, as the roadmap reads them: `ends_on` is the
-    // day after its last, and today is the fleet's day, not UTC's.
+    // S: one of the fleet's old two-week sprints, from before the roadmap planned by days: no new
+    // ones are made, and an old code in an old text still reads, as over.
     let sprint_ids: Vec<i32> = ids('S')
         .into_iter()
         .filter_map(|n| i32::try_from(n).ok())
@@ -529,25 +529,17 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
                 .bind(&sprint_ids)
                 .fetch_all(&o.db)
                 .await?;
-        let today: NaiveDate = crate::roadmap::local_today(o).await?;
         for s in sprints {
-            let (state, tone) = if today < s.starts_on {
-                ("Next", "neutral")
-            } else if today >= s.ends_on {
-                ("Over", "neutral")
-            } else {
-                ("Current", "info")
-            };
             put(Card {
                 code: s.name(),
                 kind: "sprint",
-                title: format!("The fleet's sprint, {}", s.span()),
-                state: state.into(),
+                title: format!("The fleet's old sprint, {}", s.span()),
+                state: "Over".into(),
                 at: None,
-                tone,
-                detail: None,
+                tone: "neutral",
+                detail: Some("The roadmap plans by days now".into()),
                 task: None,
-                href: format!("/roadmap?sprint={}", s.id),
+                href: "/roadmap".into(),
             });
         }
     }

@@ -394,7 +394,8 @@ pub enum AgentCmd {
     /// The owner's habits: report what you did with a standing request.
     #[command(subcommand)]
     Habit(HabitCmd),
-    /// The roadmap: the fleet's sprint of Jira tickets, what is planned when, and estimates.
+    /// The roadmap: the Jira tickets planned onto the days ahead, what is planned when, and
+    /// estimates.
     #[command(subcommand)]
     Roadmap(RoadmapCmd),
     /// Your roadmap ticket's estimate: revise it when your plan shows a different size; a
@@ -816,7 +817,8 @@ pub enum HabitCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum RoadmapCmd {
-    /// The current sprint: every ticket, its state, its estimate and the window it is planned in.
+    /// The plan for the days ahead: every ticket, its state, its estimate and the window it is
+    /// planned in.
     Show,
     /// Estimate a ticket: complexity and effort (1 to 5 each, they make its story points), what
     /// it will use, and why. --usage alone (percent of one five-hour window) still works.
@@ -833,7 +835,7 @@ pub enum RoadmapCmd {
         #[arg(long)]
         usage: Option<i64>,
     },
-    /// Read every project's sprint from Jira now instead of at the next sync.
+    /// Read every planning project's tickets from Jira now instead of at the next sync.
     Sync,
 }
 
@@ -900,8 +902,8 @@ pub enum FeatureCmd {
     /// heredoc). Shape: {"area", "code_paths", "labels", "branching": {"strategy": per_ticket |
     /// feature_branch | single_branch, "branch", "base", "branches": [{"repo", "branch",
     /// "base"}], "why"}, "members": [{"key", "why"}], "outside": [{"key", "who", "why"}], "deps":
-    /// [{"key", "on", "why"}], "waves": [{"id", "label", "keys", "parallel", "sprint": current |
-    /// next | +N}], "milestones": [{"id", "label", "after"}]}. Then present it with ExitPlanMode.
+    /// [{"key", "on", "why"}], "waves": [{"id", "label", "keys", "parallel"}], "milestones":
+    /// [{"id", "label", "after"}]}. Then present it with ExitPlanMode.
     Plan {
         #[arg(long)]
         spec: String,
