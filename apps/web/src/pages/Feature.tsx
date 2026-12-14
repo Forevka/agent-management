@@ -1,6 +1,8 @@
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Dialog } from '@/components/ui/dialog'
+import { TextField } from '@/components/ui/text-field'
 import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/dropdown-menu-clean'
 import { CaseModel, type CaseMilestone, type CaseStage, type CaseTask } from '@/components/ui/case-model'
 import { ProjectCard, type ProjectOption } from '@/components/ui/project-card'
@@ -35,21 +37,14 @@ type Member = {
   task: { id: string; key: string | null; status: string | null } | null
   /** `done`: finished, or a fellow ticket taken off the plan: it holds nothing back. */
   waits_on: { key: string; why: string; outside: boolean; done: boolean }[]
-  /** The sprint it is due in: the owner's move, else the sooner of the plan's and Jira's. */
-  sprint: SprintT | null
-  plan_sprint: SprintT | null
-  /** Its Jira sprint, as Jira's text; `sooner`: it brings the ticket on before the plan would. */
-  jira_sprint: { name: string; state: string; sooner: boolean } | null
-  /** The owner moved it here (its page or the roadmap): that outranks the plan and Jira. */
-  pinned: boolean
+  /** The owner's own Jira sprint for it, as Jira's text: shown, it decides nothing. */
+  jira_sprint: { name: string; state: string } | null
+  /** `YYYY-MM-DD`: the owner's day before which it does not start; null when there is none. */
+  not_before: string | null
   start_now: boolean
-  /** The fleet sprint whose roadmap it is on, when it is on one. */
-  on_roadmap: string | null
   /** Built by the feature owner in the feature's branch: where, and at which commit (its word). */
   built: { at: string; repo: string | null; branch: string | null; commit: string | null; note: string | null } | null
 }
-/** A fleet sprint counted from the current one (0); one past the next has no name yet. */
-type SprintT = { offset: number; name: string | null; span: string }
 type FeatureT = {
   task: string
   key: string
@@ -65,13 +60,11 @@ type FeatureT = {
   branching: { strategy: string; branch?: string; base?: string; why?: string; landing: string } | null
   /** The owner's own tickets by where they stand (`built`: 3, `done`: 2, …). */
   progress: Record<string, number>
-  waves: { id: string; label: string; keys: string[]; parallel: number; sprint?: string }[]
+  waves: { id: string; label: string; keys: string[]; parallel: number }[]
   milestones: { id: string; label: string; after: string[] }[]
   members: Member[]
   /** Tickets the owner took off the plan. */
   removed: { key: string; title: string | null }[]
-  /** The sprints a ticket may be moved to: the current one, the next, and a few after. */
-  sprints: SprintT[]
   outside: { key: string; who: string; why: string; title: string | null; done: boolean }[]
   /** Everything it put to the owner, newest first: what is open, and what was decided. */
   items: Item[]
@@ -133,11 +126,7 @@ function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown
   const [error, setError] = useState<string | null>(null)
   const moves = useMoves(f, reload)
   const waveIds = f.waves.map((w) => w.id)
-  // Each wave's sprint in its name (first, so a long label cuts its own words, not the sprint).
-  const stages: CaseStage[] = f.waves.map((w, n) => {
-    const sprint = waveSprint(f.members.filter((m) => m.wave === n))
-    return { id: w.id, label: `Wave ${n + 1}${sprint ? ` · ${sprint}` : ''}${w.label ? ` · ${w.label}` : ''}` }
-  })
+  const stages: CaseStage[] = f.waves.map((w, n) => ({ id: w.id, label: `Wave ${n + 1}${w.label ? ` · ${w.label}` : ''}` }))
   // On each wave's corner, the menu that moves every ticket of it not started yet.
   const stageExtra: Record<string, ReactNode> = {}
   if (moves.running) {
@@ -169,16 +158,14 @@ function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown
       stage: waveIds[m.wave] ?? stages[0].id,
       label: m.title ? `${m.key} · ${m.title}` : m.key,
       kind: 'agent' as const,
-      // Not started yet: the sprint it is due in, where its agent's name goes once it runs.
+      // Not started yet: the day it waits for or what it waits on, where its agent's name goes once it runs.
       by:
         m.by ??
         (m.state === 'done'
           ? 'done'
           : m.state === 'built'
             ? 'built by the feature owner'
-            : m.sprint
-              ? `${sprintShort(m.sprint)} · not started`
-              : 'not started'),
+            : notStarted(m)),
       agentId: m.task?.id ?? m.key,
       entry: m.waits_on.map((w) => w.key),
     })),
@@ -244,6 +231,7 @@ function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown
       {/* What the last move did, or why it could not: over the case, where it is pressed most. */}
       {moves.error && <ErrorNote>{moves.error}</ErrorNote>}
       {moves.said && <Note tone="success">{moves.said}</Note>}
+      <NotBeforeDialog moves={moves} />
       {f.plan_item && (
         <Note tone="info">
           Its plan waits for you: <Link to={`/items/${f.plan_item}`} className="fx-link">read it and approve it</Link>, or approve it on the
@@ -309,6 +297,9 @@ type Moves = {
   /** Only a running feature's tickets move. */
   running: boolean
   act: (op: string, keys: string[], to?: string) => Promise<void>
+  /** The tickets the owner is choosing a not-before day for (the dialog is open), or none. */
+  picking: string[] | null
+  pick: (keys: string[] | null) => void
   /** The menu for some tickets: one, or every movable one of a wave. */
   menu: (keys: string[], one?: Member) => DropdownMenuItem[]
   /** A started ticket whose task failed or was stopped: it can only come off the plan. */
@@ -321,6 +312,7 @@ function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
   const [busy, setBusy] = useState(false)
   const [said, setSaid] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [picking, pick] = useState<string[] | null>(null)
   const act = async (op: string, keys: string[], to?: string) => {
     if (!keys.length) return
     setBusy(true)
@@ -337,22 +329,20 @@ function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
     }
   }
   const menu = (keys: string[], one?: Member): DropdownMenuItem[] => [
-    ...f.sprints.map((s) => ({
-      label: s.offset === 0 ? 'Into this sprint' : s.offset === 1 ? 'Into the next sprint' : `In ${s.offset} sprints`,
-      description: sprintText(s),
-      checked: one ? one.pinned && one.sprint?.offset === s.offset : undefined,
-      onSelect: () => void act('move', keys, s.offset === 0 ? 'current' : s.offset === 1 ? 'next' : `+${s.offset}`),
-    })),
+    {
+      label: 'Not before…',
+      description: one?.not_before ? `Now: ${dayText(one.not_before)}` : 'Hold it until a day you pick',
+      onSelect: () => pick(keys),
+    },
     {
       label: 'Back where the plan puts it',
-      description: 'The plan’s sprint, or its Jira sprint when that is sooner',
-      divider: true,
-      disabled: one ? !one.pinned : false,
+      description: 'Clears the day it was held until',
+      disabled: one ? !one.not_before : false,
       onSelect: () => void act('move', keys, 'plan'),
     },
     {
       label: 'Start now',
-      description: 'In this sprint at once, without waiting for what it waits on',
+      description: 'At once, without waiting for what it waits on or for a day',
       disabled: one ? one.start_now : false,
       onSelect: () => void act('start_now', keys),
     },
@@ -385,23 +375,63 @@ function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
       onSelect: () => void act('drop', [m.key]),
     },
   ]
-  return { busy, said, error, running: f.state === 'active', act, menu, giveUp, removeBuilt }
+  return { busy, said, error, running: f.state === 'active', act, picking, pick, menu, giveUp, removeBuilt }
 }
 
-/** `S-2`, or how far off a sprint not made yet is. */
-const sprintShort = (s: SprintT) => s.name ?? `in ${s.offset} sprints`
-
-/** Where a wave's tickets not done yet run: one sprint, the first to the last, or none. */
-function waveSprint(list: Member[]): string | null {
-  const open = list.filter((m) => !landed(m) && m.sprint)
-  if (!open.length) return list.length && list.every(landed) ? (list.every((m) => m.state === 'done') ? 'done' : 'built') : null
-  const sorted = [...open].sort((a, b) => a.sprint!.offset - b.sprint!.offset)
-  const first = sprintShort(sorted[0].sprint!)
-  const last = sprintShort(sorted[sorted.length - 1].sprint!)
-  return first === last ? first : `${first}–${last}`
+/** `Tue 16 Dec`, for a `YYYY-MM-DD` day (read as that local day, not as a UTC midnight). */
+function dayText(iso: string): string {
+  const [y, m, d] = iso.split('-').map(Number)
+  return new Date(y, (m ?? 1) - 1, d ?? 1).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
 }
 
-/** A ticket's card on the case: its sprint, where that comes from, and its moves. */
+/** What a ticket not started yet is held for: its day, else what it waits on, else nothing. */
+function notStarted(m: Member): string {
+  if (m.not_before && !m.start_now) return `not before ${dayText(m.not_before)}`
+  const open = m.waits_on.filter((w) => !w.done)
+  if (open.length && !m.start_now) return `waits on ${open.map((w) => w.key).join(', ')}`
+  return 'not started'
+}
+
+/** The dialog that sets a not-before day on the tickets in `moves.picking`. */
+function NotBeforeDialog({ moves }: { moves: Moves }) {
+  const [day, setDay] = useState('')
+  const keys = moves.picking
+  // Not before today: an earlier day holds nothing back.
+  const today = new Date()
+  const min = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+  const close = () => moves.pick(null)
+  return (
+    <Dialog
+      open={!!keys}
+      onOpenChange={(o) => !o && close()}
+      title="Not before…"
+      description={keys && keys.length > 1 ? `${keys.length} tickets stay held until this day, then start once what they wait on is done.` : 'It stays held until this day, then starts once what it waits on is done.'}
+      size="sm"
+      footer={
+        <>
+          <Button variant="secondary" onClick={close}>
+            Cancel
+          </Button>
+          <Button
+            disabled={!day || !keys}
+            loading={moves.busy}
+            onClick={() => {
+              const k = keys
+              close()
+              if (k) void moves.act('move', k, day)
+            }}
+          >
+            Hold until this day
+          </Button>
+        </>
+      }
+    >
+      <TextField type="date" label="Day" size="sm" min={min} value={day} onChange={(e) => setDay(e.currentTarget.value)} />
+    </Dialog>
+  )
+}
+
+/** A ticket's card on the case: the day it is held for, what it waits on, and its moves. */
 function TicketCard({ m, moves }: { m: Member; moves: Moves }) {
   const waiting = !landed(m) && m.state !== 'started'
   const can = moves.running && (movable(m) || givenUp(m) || m.state === 'built')
@@ -413,16 +443,18 @@ function TicketCard({ m, moves }: { m: Member; moves: Moves }) {
           Built: {builtText(m.built)}
         </Text>
       )}
-      {waiting && m.sprint && (
+      {waiting && (m.not_before || m.start_now) && (
         <Row gap="2">
-          <SprintBadge s={m.sprint} />
-          <Text size="1" tone="muted">
-            {sprintText(m.sprint)}
-            {m.start_now ? ' · starts now' : m.pinned ? ' · moved by you' : ''}
-          </Text>
+          {m.start_now ? (
+            <Badge tone="info" dot>
+              Starts now
+            </Badge>
+          ) : (
+            <Badge tone="neutral">Not before {dayText(m.not_before!)}</Badge>
+          )}
         </Row>
       )}
-      <SprintSources m={m} waits={false} />
+      <Sources m={m} waits={false} />
       <Row gap="2" justify="between">
         {m.task ? <TaskLink id={m.task.id}>{m.task.key ?? m.task.id}</TaskLink> : <span />}
         {can && (
@@ -448,22 +480,10 @@ const movable = (m: Member) => m.mine && ['planned', 'held', 'released'].include
 /** Started, but its task failed or was stopped: it holds what waits on it back until removed. */
 const givenUp = (m: Member) => m.mine && m.state === 'started' && ['failed', 'stopped'].includes(m.task?.status ?? '')
 
-/** `S-2 · 7 Dec – 20 Dec`, or the days alone for a sprint not made yet. */
-const sprintText = (s: SprintT) => (s.name ? `${s.name} · ${s.span}` : s.span)
-
-/** The current sprint is `info`; a later one is quiet. */
-function SprintBadge({ s }: { s: SprintT }) {
-  return (
-    <Badge tone={s.offset === 0 ? 'info' : 'neutral'} dot={s.offset === 0}>
-      {s.offset === 0 ? 'This sprint' : s.offset === 1 ? 'Next sprint' : `In ${s.offset} sprints`}
-    </Badge>
-  )
-}
-
 /**
- * The feature's tickets wave by wave, with the sprint each is due in, and the owner's moves: a
- * wave or one ticket into a sprint (this one, the next, a later one) or back where the plan and
- * Jira put it, started now whatever it waits on, or taken off the plan. The server decides what
+ * The feature's tickets wave by wave, with the day each is held until, if any, and the owner's moves:
+ * a wave or one ticket held until a day or back where the plan puts it, started now whatever it
+ * waits on, or taken off the plan. The server decides what
  * may move; this only offers what it would accept.
  */
 function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
@@ -472,7 +492,7 @@ function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
   return (
     <Section
       title="Its tickets"
-      description="The sprint each starts in. Moving one here outranks both the plan and Jira; a ticket still starts only once what it waits on is done, unless you start it now."
+      description="A ticket starts once what it waits on is done and there is room; give it a day it may not start before, or start it now."
     >
       <Stack gap="4">
         {waves.map((w, n) => {
@@ -514,17 +534,17 @@ function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
                       {m.title ?? m.key}
                     </Text>
                     <Row gap="2">
-                      {!landed(m) && m.state !== 'started' && m.sprint && <SprintBadge s={m.sprint} />}
+                      {!landed(m) && m.state !== 'started' && m.not_before && !m.start_now && (
+                        <Badge tone="neutral">Not before {dayText(m.not_before)}</Badge>
+                      )}
                       {m.state === 'built' && (
                         <Badge tone="success" dot>
                           Built
                         </Badge>
                       )}
                       <Text size="1" tone="muted" breakAll>
-                        {!landed(m) && m.state !== 'started' && m.sprint ? `${sprintText(m.sprint)} · ` : ''}
                         {m.start_now && !landed(m) ? 'starts now, whatever it waits on' : (STATE_TEXT[m.state] ?? m.state)}
                         {m.built && ` · ${builtText(m.built)}`}
-                        {m.pinned && !m.start_now && ' · moved by you'}
                         {m.task && (
                           <>
                             {' · '}
@@ -534,7 +554,7 @@ function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
                         )}
                       </Text>
                     </Row>
-                    <SprintSources m={m} />
+                    <Sources m={m} />
                     {m.why && (
                       <Text size="1" tone="muted" breakAll>
                         <RefText text={m.why} />
@@ -590,15 +610,13 @@ function TicketPlan({ f, moves }: { f: FeatureT; moves: Moves }) {
   )
 }
 
-/** Where its sprint comes from, and what it still waits on: the plan, Jira, its blockers. */
-function SprintSources({ m, waits = true }: { m: Member; waits?: boolean }) {
+/** What a ticket not started yet still waits on, and its Jira sprint as information. */
+function Sources({ m, waits = true }: { m: Member; waits?: boolean }) {
   if (landed(m) || m.state === 'started') return null
-  if (!waits && !m.plan_sprint && !m.jira_sprint && !m.on_roadmap) return null
+  if (!waits && !m.jira_sprint) return null
   const open = m.waits_on.filter((w) => !w.done)
   const parts: string[] = []
-  if (m.plan_sprint) parts.push(`plan: ${sprintText(m.plan_sprint)}`)
-  if (m.jira_sprint) parts.push(`Jira: ${m.jira_sprint.name} (${m.jira_sprint.state})${m.jira_sprint.sooner && !m.pinned ? ', sooner, so it counts' : ''}`)
-  if (m.on_roadmap) parts.push(`on the roadmap of ${m.on_roadmap}`)
+  if (m.jira_sprint) parts.push(`Jira: ${m.jira_sprint.name} (${m.jira_sprint.state})`)
   return (
     <Text size="1" tone="muted" breakAll>
       {parts.join(' · ')}

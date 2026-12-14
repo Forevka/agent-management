@@ -27,7 +27,7 @@ type FeaturePlanSnap = {
     members: { key: string; why?: string }[]
     outside?: { key: string; who?: string; why?: string }[]
     deps?: { key: string; on: string; why?: string }[]
-    waves: { id: string; label?: string; keys: string[]; parallel: number; sprint?: string }[]
+    waves: { id: string; label?: string; keys: string[]; parallel: number }[]
   }
 }
 
@@ -58,7 +58,7 @@ function FeaturePlan({ snap }: { snap: FeaturePlanSnap }) {
             <CardHeader
               title={`Wave ${n + 1}${w.label ? ` · ${w.label}` : ''}`}
               titleAs="h3"
-              description={`${w.parallel} at a time${w.sprint ? ` · ${w.sprint} sprint` : ''}`}
+              description={`${w.parallel} at a time`}
             />
             <CardContent>
               <Stack gap="2">
@@ -186,7 +186,6 @@ const WITH_FORM = [
   'task_proposal',
   'slack_reply',
   'reply',
-  'sprint_plan',
   'deliverable',
   'policy_proposal',
 ]
@@ -613,15 +612,15 @@ export default function Item() {
               {it.kind === 'sprint_plan' && (
                 <Card>
                   <CardHeader
-                    title={`Sprint ${str(p.name)} · ${str(p.span)}`}
-                    description="Tickets from your Jira sprint, waiting for your approval. Once approved, each starts on its own when its window opens. Titles are Jira's text."
+                    title={`Old sprint plan${p.name ? ` · ${str(p.name)}` : ''}${p.span ? ` · ${str(p.span)}` : ''}`}
+                    description="The fleet no longer plans by sprints, so this card needs no answer; it is kept as history. Plan tickets onto days on the roadmap. Titles are Jira's text."
                   />
                   <CardContent>
                     <Stack gap="2">
                       {(Array.isArray(p.lines) ? p.lines : []).map((l: Record<string, unknown>) => (
                         <Stack key={String(l.id)} gap="1">
                           <Text size="2" weight="medium" mono>
-                            {str(l.key)} · {String(l.usage)}% · {typeof l.when === 'string' ? l.when : 'no room this sprint'}
+                            {str(l.key)} · {String(l.usage)}% · {typeof l.when === 'string' ? l.when : 'no room'}
                           </Text>
                           <Text size="1" tone="muted" breakAll>
                             {str(l.title)}
@@ -633,22 +632,12 @@ export default function Item() {
                       </Link>
                     </Stack>
                   </CardContent>
-                  <CardFooter>
-                    <Row gap="2">
-                      <Button onClick={() => void send('accept')} loading={busy === 'accept'}>
-                        Approve
-                      </Button>
-                      <Button variant="secondary" onClick={() => void send('dismiss')} loading={busy === 'dismiss'}>
-                        Not now
-                      </Button>
-                    </Row>
-                  </CardFooter>
                 </Card>
               )}
 
               {/* A kind this page has no form for: it is still shown, as text, and answered in
                   Telegram. Better than a page that looks empty. */}
-              {!WITH_FORM.includes(it.kind) && (
+              {!WITH_FORM.includes(it.kind) && it.kind !== 'sprint_plan' && (
                 <Card>
                   <CardHeader
                     title={<RefText text={it.summary || 'The agent is waiting on you.'} />}

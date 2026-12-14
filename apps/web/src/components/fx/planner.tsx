@@ -2,12 +2,12 @@ import { createPortal } from 'react-dom'
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from 'react'
 
 /*
- * Planner – a sprint's Claude usage windows, and the tickets that fill them.
+ * Planner – the next days' Claude usage windows, and the tickets that fill them.
  *
  * Built to the look of affectUI's Rate Limit Planner (its head with a verdict badge and a quiet
  * "Spread out" button, the load drawn over the same axis as one lane per run, the bars you drag
  * along it, the sentence underneath), but on the fleet's own clock: not a day of tokens per
- * minute but a sprint of usage windows, each able to take 100% (`limit`). So the chart is one
+ * minute but days of usage windows, each able to take 100% (`limit`). So the chart is one
  * column per window, stacked from the pieces in it, with the limit as a dashed line and anything
  * above it hatched red; and a ticket's bar covers the windows the plan poured it into.
  *
@@ -35,7 +35,7 @@ export type PlannerItem = {
   hue?: string
   /** The whole estimate, in percent of one window. */
   usage: number
-  /** Where the plan puts it; empty when the sprint has no room for it. */
+  /** Where the plan puts it; empty when the days shown have no room for it. */
   pieces: PlannerPiece[]
   /** Started: it stays where it ran. */
   locked?: boolean
@@ -53,7 +53,7 @@ export type PlannerItem = {
 
 export type PlannerProps = {
   title: string
-  /** Under the title, e.g. the sprint's dates. */
+  /** Under the title, e.g. how many days it covers. */
   note?: string
   days: { name: string; date: string }[]
   /** Each day's window starts, e.g. ["07:00", "12:00", "17:00"]. */
@@ -70,7 +70,7 @@ export type PlannerProps = {
   onMove?: (id: string, cell: number) => Promise<boolean> | void
   /** Back to wherever the plan puts it. */
   onAuto?: (id: string) => void
-  /** Off this sprint. */
+  /** Off the plan. */
   onRemove?: (id: string) => void
   onEstimate?: (id: string, usage: number) => void
   /** Every ticket placed by hand back to where the plan puts it. */
@@ -97,7 +97,7 @@ export type PlannerDropTarget = { at: (x: number, y: number) => PlannerDrop }
 
 /** How far above the limit the chart reaches, so an overflow has room to show. */
 const HEADROOM = 1.3
-/** The narrowest a window gets before the sprint scrolls sideways: still a target for a drop. */
+/** The narrowest a window gets before the plan scrolls sideways: still a target for a drop. */
 const CELL_MIN = 24
 
 export function Planner({
@@ -200,7 +200,7 @@ export function Planner({
     return () => ro.disconnect()
   }, [cells])
 
-  // Opens on now, so a long sprint starts where the work is.
+  // Opens on now, so a long plan starts where the work is.
   const scroller = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const el = scroller.current
@@ -214,11 +214,11 @@ export function Planner({
   /** Read from the layout at the moment it is asked, so a release right after a move lands where
    *  the pointer is, not where the last render thought it was. */
   const dropAt = (x: number, y: number): PlannerDrop => {
-    // Over the sprint itself (the chart, the days, the lanes), not its head or its foot.
+    // Over the days themselves (the chart, the days, the lanes), not its head or its foot.
     const box = scroller.current?.getBoundingClientRect()
     const lane = track.current?.getBoundingClientRect()
     if (!box || !lane || x < box.left || x > box.right || y < box.top || y > box.bottom) return null
-    // The names stay put over the sprint scrolled beneath them: a drop there is not on a window.
+    // The names stay put over the days scrolled beneath them: a drop there is not on a window.
     const names = root.current?.querySelector('.fx-planner__row--axis > .fx-planner__corner')?.getBoundingClientRect()
     if (names && x < names.right) return { cell: null }
     return { cell: clampCell(Math.floor((x - lane.left) / (lane.width / cells))) }
@@ -323,7 +323,7 @@ export function Planner({
     return () => document.removeEventListener('pointerdown', away)
   }, [editing])
 
-  /* ---------- Hover anywhere over the sprint: one window, top to bottom ---------- */
+  /* ---------- Hover anywhere over the plan: one window, top to bottom ---------- */
   // The window under the pointer, over the chart or any ticket's lane, is marked down the whole
   // planner and named above it: without that, where a window starts could only be read off a
   // ticket being dragged in.
@@ -360,7 +360,7 @@ export function Planner({
     </>
   ) : unplaced.length ? (
     <>
-      No room this sprint for {unplaced.map((i) => i.label).join(', ')}
+      No room in the next {days.length} days for {unplaced.map((i) => i.label).join(', ')}
     </>
   ) : busy ? (
     <>
@@ -592,12 +592,12 @@ export function Planner({
                         {(last - first + 1) * cellW >= 44 && <span className="fx-planner__bar-label">{i.usage}%</span>}
                       </button>
                     ) : (
-                      <span className="fx-planner__none">{i.locked ? (i.status ?? 'started') : 'No room left in this sprint'}</span>
+                      <span className="fx-planner__none">{i.locked ? (i.status ?? 'started') : `No room in the next ${days.length} days`}</span>
                     )}
                     {(onRemove || onEstimate || onAuto || details || i.href) && (
                       <span className="fx-planner__tools">
                         {onRemove && !i.locked && (
-                          <button type="button" className="fx-planner__square" aria-label={`Take ${i.label} off this sprint`} title="Off this sprint" onClick={() => onRemove(i.id)}>
+                          <button type="button" className="fx-planner__square" aria-label={`Take ${i.label} off the plan`} title="Off the plan" onClick={() => onRemove(i.id)}>
                             <CloseIcon />
                           </button>
                         )}
@@ -650,15 +650,15 @@ export function Planner({
             {!items.length && !(incoming && dropRef) && (
               <div className="fx-planner__row fx-planner__lane fx-planner__empty">
                 <span className="fx-planner__corner" />
-                <p>{empty ?? 'Nothing planned in this sprint yet'}</p>
+                <p>{empty ?? 'Nothing planned yet'}</p>
               </div>
             )}
           </div>
         </div>
       </div>
 
-      {/* A ticket's details open under the sprint, outside the part that scrolls sideways, so
-          they are never cut off and opening them never scrolls the sprint away. */}
+      {/* A ticket's details open under the plan, outside the part that scrolls sideways, so
+          they are never cut off and opening them never scrolls the plan away. */}
       {(() => {
         const it = items.find((x) => x.id === editing)
         if (!it) return null
@@ -669,6 +669,7 @@ export function Planner({
             ref={editor}
             item={it}
             start={ps.length ? when(ps[0].cell) : null}
+            noRoom={`No room in the next ${days.length} days`}
             onClose={() => {
               const back = editor.current?.closest('.fx-planner')?.querySelector<HTMLElement>(`[data-more="${CSS.escape(it.id)}"]`)
               setEditing(null)
@@ -702,6 +703,7 @@ function Details({
   ref,
   item,
   start,
+  noRoom,
   onClose,
   onEstimate,
   onAuto,
@@ -710,6 +712,7 @@ function Details({
   ref: Ref<HTMLDivElement>
   item: PlannerItem
   start: string | null
+  noRoom: string
   onClose: () => void
   onEstimate?: (id: string, usage: number) => void
   onAuto?: (id: string) => void
@@ -745,7 +748,7 @@ function Details({
         {item.title ? <span> · {item.title}</span> : null}
       </p>
       <p className="fx-planner__details-line">
-        {item.locked ? (item.status ?? 'Started') : start ? `Starts ${start}${item.pinned ? ', where you put it' : ''}` : 'No room left in this sprint'}
+        {item.locked ? (item.status ?? 'Started') : start ? `Starts ${start}${item.pinned ? ', where you put it' : ''}` : noRoom}
         {!item.locked && item.status ? ` · ${item.status}` : ''}
       </p>
       {onEstimate && !item.locked && (

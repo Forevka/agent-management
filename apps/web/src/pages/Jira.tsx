@@ -293,7 +293,7 @@ function IssueTable({ issues, reload }: { issues: JiraIssue[]; reload: () => voi
               </Text>
             ) : (
               // Any ticket the owner wants worked on, whoever holds it in Jira: approved as it is
-              // added, into the current fleet sprint (the roadmap page can plan it into the next).
+              // added, onto the plan (the roadmap page can move it to another day).
               <ActionButton
                 op="roadmap_add"
                 path={PATH}
