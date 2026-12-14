@@ -4327,6 +4327,20 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
             .await
             .unwrap();
     assert_eq!(cards, 0, "no sprint plan card");
+    // One a rolled-back release made is withdrawn at the next tick.
+    let old_card: i64 = sqlx::query_scalar(
+        "insert into human_items (kind, payload) values ('sprint_plan', '{}') returning id",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    crate::roadmap::tick(o).await.unwrap();
+    let old_state: String = sqlx::query_scalar("select state from human_items where id = $1")
+        .bind(old_card)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(old_state, "cancelled");
     assert!(o.task("road-ROAD-1").await.unwrap().is_none());
     let today = crate::roadmap::local_today(o).await.unwrap();
     let date = |n: i64| {
@@ -4339,6 +4353,7 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     assert_eq!(board["horizon"], 7, "{board}");
     assert_eq!(board["days"].as_array().unwrap().len(), 7, "{board}");
     assert_eq!(board["days"][0]["date"], json!(date(0)), "{board}");
+    assert_eq!(board["today"], json!(date(0)), "{board}");
     assert!(board.get("sprint").is_none() && board.get("open_card").is_none());
     assert!(
         board["projects"]
@@ -14777,6 +14792,7 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         "{second}"
     );
     assert!(page.get("sprints").is_none(), "no sprints: {page}");
+    assert_eq!(page["today"], json!(date(0)), "{page}");
     assert!(page["waves"][1].get("sprint").is_none(), "{page}");
     let feature_act = |op: &'static str, to: Option<String>| {
         let path = format!("/api/features/{task_id}");

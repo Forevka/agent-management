@@ -1522,6 +1522,7 @@ async fn item_answer(
             | "slack_reply"
             | "reply"
             | "admin_change"
+            | "sprint_plan"
             | crate::deliverables::DELIVERABLE
             | crate::policy::PROPOSAL
             | crate::features::FEATURE_PROPOSAL,
@@ -1532,6 +1533,7 @@ async fn item_answer(
             | "slack_reply"
             | "reply"
             | "admin_change"
+            | "sprint_plan"
             | crate::deliverables::DELIVERABLE
             | crate::policy::PROPOSAL
             | crate::features::FEATURE_PROPOSAL,

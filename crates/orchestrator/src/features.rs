@@ -1630,6 +1630,25 @@ async fn release_one(
         .execute(&o.db)
         .await?;
     }
+    // Released, then given a later day by the owner (from the roadmap, or before a rollback put
+    // the day back): held again until that day, unless they said to start it now.
+    sqlx::query(
+        "with back as (
+             update roadmap_items r set state = 'held'
+              where r.feature_task = $1 and r.state = 'approved' and r.task_id is null
+                and r.sprint_id is null
+                and exists (select 1 from feature_members m
+                             where m.feature_task = $1 and m.jira_key = r.jira_key
+                               and m.state = 'released' and not m.start_now
+                               and m.not_before > $2)
+             returning r.jira_key)
+         update feature_members set state = 'held', updated_at = now()
+          where feature_task = $1 and state = 'released' and jira_key in (select jira_key from back)",
+    )
+    .bind(feature)
+    .bind(today)
+    .execute(&o.db)
+    .await?;
     // 3. Released as their blockers finish and their day comes, within each wave's parallelism and
     //    the project's cap; one the owner said to start now, at once.
     type Member = (
@@ -1977,6 +1996,8 @@ pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
     .bind(&f.root_key)
     .fetch_optional(&o.db)
     .await?;
+    // The fleet's own date, which a not-before day is set against.
+    let today = crate::roadmap::local_today(o).await?;
     // When each ticket may start, and its row on the roadmap.
     let placed: HashMap<String, Placement> = placements(o, &task.id)
         .await?
@@ -2043,6 +2064,7 @@ pub async fn detail_json(o: &Orchestrator, id: &str) -> Result<Value> {
     Ok(json!({
         "task": task.id, "key": task.key(), "project": f.project, "root": f.root_key,
         "title": root_title, "state": f.state, "area": f.area, "plan_version": f.plan_version,
+        "today": today.format("%Y-%m-%d").to_string(),
         "draft": f.draft.is_some(), "plan_item": plan_item,
         "owner": owner.map(|(id, name)| json!({"id": id, "name": name})),
         "branching": spec.as_ref().map(|s| {

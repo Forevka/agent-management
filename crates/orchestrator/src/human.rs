@@ -1261,10 +1261,9 @@ async fn apply(
                 .await?;
             Ok(("sent to Slack".into(), json!({"ts": ts})))
         }
-        // The roadmap's old sprint plan card: its buttons no longer do anything (see `roadmap`).
-        ("sprint_plan", _) => {
-            bail!("the roadmap no longer uses sprint plans: plan tickets on the roadmap page")
-        }
+        // The roadmap's old sprint plan card (one a rolled-back release made, say): whatever the
+        // answer, it is closed as no longer used; tickets are planned on the roadmap page now.
+        ("sprint_plan", _) => Ok(("no longer used".into(), json!({"obsolete": true}))),
         // A result handed over (`deliverables`): nothing to do but say whether it was used.
         (crate::deliverables::DELIVERABLE, Answer::Accept) => {
             Ok(("done".into(), json!({"done": true})))

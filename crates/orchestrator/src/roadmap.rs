@@ -297,8 +297,9 @@ pub fn plan(tasks: &[PlanTask], cells: usize, now: usize) -> Vec<(i64, Vec<Piece
         let Some(at) = t.at.filter(|&at| at < cells) else {
             continue;
         };
-        // A started ticket runs on past its project's days if it must: it is at work.
-        let pieces = pour(t.usage, at, cells, &used, &count, Mode::Booked).unwrap_or_default();
+        // A started ticket runs on past its project's days if it must (it is at work: its
+        // `until` is no limit); one placed by hand is booked only within them.
+        let pieces = pour(t.usage, at, t.until, &used, &count, Mode::Booked).unwrap_or_default();
         book(&pieces, &mut used, &mut count);
         out.push((t.id, pieces));
     }
@@ -500,7 +501,11 @@ fn plan_items(
                 id: i.id,
                 usage: plan_usage(i),
                 at,
-                until: back + until,
+                until: if i.state == "started" {
+                    usize::MAX
+                } else {
+                    back + until
+                },
             })
         })
         .collect();
@@ -635,6 +640,21 @@ pub async fn tick(o: &Arc<Orchestrator>) -> Result<()> {
     if let Err(e) = crate::estimates::sweep(o).await {
         tracing::warn!("following up asks for estimates failed: {e:#}");
     }
+    // A sprint plan card a rolled-back release made: there is nothing to approve here, so it is
+    // withdrawn, its copies' buttons with it.
+    let old_cards: Vec<crate::model::HumanItemRow> = sqlx::query_as(
+        "update human_items set state = 'cancelled',
+                answer = coalesce(answer, '{}'::jsonb)
+                         || jsonb_build_object('cancelled', 'the roadmap no longer uses sprint plans')
+          where kind = 'sprint_plan' and state = 'open' returning *",
+    )
+    .fetch_all(&o.db)
+    .await?;
+    human::retire_copies(
+        o,
+        old_cards,
+        "withdrawn: tickets are planned on the roadmap page now",
+    );
     if !o.cfg.roadmap.enabled {
         return Ok(());
     }
@@ -1276,23 +1296,29 @@ pub async fn set_planning(o: &Arc<Orchestrator>, slug: &str, days: Option<i64>) 
         );
     }
     let p = tasks::project(o, slug).await?;
-    sqlx::query("update projects set roadmap_days = $2 where slug = $1")
-        .bind(&p.slug)
-        .bind(days.map(|d| d as i32))
-        .execute(&o.db)
-        .await?;
-    o.audit(
-        "owner",
-        "project.planning",
-        json!({"project": p.slug, "days": days}),
-    )
-    .await;
-    // Switched on: its Jira is read at the next tick, not at the next sync of the others.
-    if days.is_some()
-        && let Some(mut last) = o.kv_get(SYNC_KEY).await?
     {
-        last["at"] = Value::Null;
-        o.kv_set(SYNC_KEY, last).await?;
+        // Under the roadmap's lock, as a tick plans: never between its reading the horizons and
+        // starting what they planned.
+        let lock = o.task_lock("~roadmap");
+        let _held = lock.lock().await;
+        sqlx::query("update projects set roadmap_days = $2 where slug = $1")
+            .bind(&p.slug)
+            .bind(days.map(|d| d as i32))
+            .execute(&o.db)
+            .await?;
+        o.audit(
+            "owner",
+            "project.planning",
+            json!({"project": p.slug, "days": days}),
+        )
+        .await;
+        // Switched on: its Jira is read at the next tick, not at the next sync of the others.
+        if days.is_some()
+            && let Some(mut last) = o.kv_get(SYNC_KEY).await?
+        {
+            last["at"] = Value::Null;
+            o.kv_set(SYNC_KEY, last).await?;
+        }
     }
     tick_soon(o);
     Ok(match days {
@@ -2156,11 +2182,15 @@ pub async fn board_json(o: &Orchestrator) -> Result<Value> {
                 "approved": i.approved_at.is_some(),
                 // Placed by hand, in a window still to come.
                 "pinned": i.state != "started" && settled_at.is_some(),
-                // The day the owner placed it on, from today on: one past its project's days is
-                // shown as placed there rather than as finding no room. A placement gone by is
-                // poured again, and finding no room reads as that.
-                "pinned_on": i.plan_on.filter(|d| i.plan_session.is_some() && *d >= today)
-                    .map(|d| d.format("%Y-%m-%d").to_string()),
+                // The day the owner placed it on, while that window is still to come: one past its
+                // project's days is shown as placed there rather than as finding no room. A
+                // placement gone by is poured again, and finding no room reads as that.
+                "pinned_on": match (i.plan_on, i.plan_session) {
+                    (Some(d), Some(s)) if i.state != "started"
+                        && (d - today).num_days() * per_day as i64 + s as i64 >= clocks[lane].1 =>
+                        Some(d.format("%Y-%m-%d").to_string()),
+                    _ => None,
+                },
                 // Exactly what the server's plan takes, so the page's board agrees with it.
                 "on_board": planned(i), "plan_usage": plan_usage(i),
                 "start_error": i.start_error,
@@ -2196,6 +2226,8 @@ pub async fn board_json(o: &Orchestrator) -> Result<Value> {
             json!({"name": date.format("%a").to_string(), "date": date.format("%Y-%m-%d").to_string()})
         }).collect::<Vec<_>>(),
         "horizon": horizon,
+        // The fleet's own date (day 0 of `days`).
+        "today": today.format("%Y-%m-%d").to_string(),
         "sessions": cfg.sessions.iter().map(|m| format!("{:02}:{:02}", m / 60, m % 60)).collect::<Vec<_>>(),
         "window_minutes": cfg.window_minutes,
         "limit": LIMIT,
@@ -2226,7 +2258,14 @@ pub async fn board_json(o: &Orchestrator) -> Result<Value> {
 /// text.
 pub async fn describe(o: &Orchestrator) -> Result<String> {
     let v = board_json(o).await?;
-    let today = local_today(o).await?;
+    // The board's own day 0, so the words and the plan count from the same today.
+    let today = match v["days"][0]["date"]
+        .as_str()
+        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+    {
+        Some(d) => d,
+        None => local_today(o).await?,
+    };
     // Each ticket in its own lane's windows (see `Lane`).
     let lanes = lanes(o).await?;
     let mut lines = Vec::new();
@@ -2670,6 +2709,40 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_placement_is_booked_only_within_its_projects_days() {
+        let lane = Lane {
+            account: None,
+            name: "personal".into(),
+            label: "Personal".into(),
+            color: "blue".into(),
+            cfg: cfg(&[7 * 60, 12 * 60, 17 * 60], 300),
+        };
+        // `a` plans today alone: three windows.
+        let horizons = Horizons {
+            days: [("a".to_owned(), 1), ("b".to_owned(), 5)].into(),
+            fallback: 7,
+        };
+        let mut placed = row(1, "a", "approved", 250);
+        (placed.plan_on, placed.plan_session) = (Some(day(14)), Some(1));
+        let mut started = row(2, "b", "started", 250);
+        (started.started_on, started.started_session) = (Some(day(14)), Some(0));
+        let p: std::collections::HashMap<i64, Vec<Piece>> = plan_items(
+            &[placed, started],
+            &[],
+            &lane,
+            &horizons,
+            day(14),
+            0,
+            &|_| true,
+        )
+        .into_iter()
+        .collect();
+        let cells = |id: i64| -> Vec<usize> { p[&id].iter().map(|x| x.cell).collect() };
+        assert_eq!(cells(1), vec![1, 2], "not past its project's last window");
+        assert_eq!(cells(2).len(), 3, "a started one runs on: {:?}", p[&2]);
+    }
+
+    #[test]
     fn a_window_is_checked_against_the_projects_days() {
         let today = day(14);
         assert!(check_window(day(14), 1, today, 7, 3, 1).is_ok());
@@ -2759,7 +2832,8 @@ mod tests {
             "insert into sprints (id, starts_on, ends_on) values
                 (1, (now() at time zone 'Europe/Kyiv')::date - 17, (now() at time zone 'Europe/Kyiv')::date - 3),
                 (2, (now() at time zone 'Europe/Kyiv')::date - 3, (now() at time zone 'Europe/Kyiv')::date + 11),
-                (3, (now() at time zone 'Europe/Kyiv')::date + 11, (now() at time zone 'Europe/Kyiv')::date + 25)",
+                (3, (now() at time zone 'Europe/Kyiv')::date + 11, (now() at time zone 'Europe/Kyiv')::date + 25),
+                (4, (now() at time zone 'Europe/Kyiv')::date - 7, (now() at time zone 'Europe/Kyiv')::date)",
             "insert into roadmap_items (id, sprint_id, project, jira_key, title, state,
                                         pinned_day, pinned_session) values
                 (1, 2, 'p1', 'K-1', 'in both', 'new', null, null),
@@ -2769,10 +2843,12 @@ mod tests {
                 (5, 2, 'p1', 'K-4', 'pinned', 'approved', 5, 0),
                 (6, 2, 'p1', 'K-5', 'started later', 'new', null, null),
                 (7, 3, 'p1', 'K-5', 'started later', 'started', null, null),
-                (8, 3, 'p1', 'K-6', 'approved ahead', 'approved', null, null)",
+                (8, 3, 'p1', 'K-6', 'approved ahead', 'approved', null, null),
+                (9, 3, 'p1', 'K-7', 'approved ahead', 'approved', null, null),
+                (10, 3, 'p1', 'K-8', 'approved ahead', 'approved', null, null)",
             "insert into human_items (kind, payload) values ('sprint_plan', '{}')",
-            // A feature approved a week ago: its plan's later sprints are 14 days each from the
-            // one current then.
+            // A feature approved a week ago, in a sprint of 7 days (sprint 4): its plan's later
+            // sprints are 7 days each from that one.
             "insert into tasks (id, project, title, brief, status)
              values ('p1-K-9', 'p1', 'Feature', '', 'waiting')",
             "insert into features (task_id, project, root_key, state, approved_sprint_start)
@@ -2785,12 +2861,13 @@ mod tests {
                 ('p1-K-9', 'p1', 'K-13', true, 2, 'built', null),
                 ('p1-K-9', 'p1', 'K-14', true, 2, 'planned', null),
                 ('p1-K-9', 'p1', 'K-15', true, 2, 'planned', null),
-                ('p1-K-9', 'p1', 'K-16', true, 2, 'planned', null)",
+                ('p1-K-9', 'p1', 'K-16', true, 2, 'planned', null),
+                ('p1-K-9', 'p1', 'K-17', true, 2, 'planned', (now() at time zone 'Europe/Kyiv')::date - 1)",
             // Their Jira sprints, as the copy has them: active now, a future one sooner than the
             // plan's sprint, and one later.
             "insert into jira_sprints (site, sprint_id, name, state, starts_at) values
                 ('s', 1, 'Now', 'active', now() - interval '3 days'),
-                ('s', 2, 'Soon', 'future', now() + interval '10 days'),
+                ('s', 2, 'Soon', 'future', now() + interval '5 days'),
                 ('s', 3, 'Later', 'future', now() + interval '30 days')",
             "insert into jira_issues (project, site, jira_key, summary, sprint_id) values
                 ('p1', 's', 'K-14', 'in the active sprint', 1),
@@ -2821,8 +2898,11 @@ mod tests {
                 ("K-2".into(), 3, Some(d(11 + 2)), Some(1)),
                 ("K-4".into(), 5, Some(d(-3 + 5)), Some(0)),
                 ("K-5".into(), 7, None, None),
-                // Approved into the next sprint, unplaced: on that sprint's first window.
+                // Approved into the next sprint, unplaced: from that sprint's first window,
+                // two a day.
                 ("K-6".into(), 8, Some(d(11)), Some(0)),
+                ("K-7".into(), 9, Some(d(11)), Some(0)),
+                ("K-8".into(), 10, Some(d(12)), Some(0)),
             ],
             "the started one first, then an approved one, then the current sprint's"
         );
@@ -2844,13 +2924,15 @@ mod tests {
         assert_eq!(
             waits,
             vec![
-                ("K-10".into(), Some(d(-7 + 28))),
+                ("K-10".into(), Some(d(-7 + 14))),
                 ("K-11".into(), None),
                 ("K-12".into(), Some(d(5))),
                 ("K-13".into(), None),
                 ("K-14".into(), None),
-                ("K-15".into(), Some(d(10))),
-                ("K-16".into(), Some(d(-7 + 28))),
+                ("K-15".into(), Some(d(5))),
+                ("K-16".into(), Some(d(-7 + 14))),
+                // Moved into the current sprint by the owner: no later day of the plan's.
+                ("K-17".into(), None),
             ]
         );
         let days: Vec<(String, Option<i32>)> =

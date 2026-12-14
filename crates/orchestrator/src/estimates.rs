@@ -931,14 +931,16 @@ pub async fn sweep(o: &std::sync::Arc<Orchestrator>) -> Result<()> {
     .execute(&o.db)
     .await?;
     // The roadmap asked about a ticket that has since left it (taken off, declined, done in
-    // Jira): nobody needs that estimate any more, so it is not asked about again.
+    // Jira, or its project's planning switched off, but for a feature's): nobody needs that
+    // estimate any more, so it is not asked about again.
     sqlx::query(
         "update estimate_requests q set state = 'dropped'
           where q.state = 'asked' and q.requested_by = 'roadmap'
             and not exists (
-              select 1 from roadmap_items r
+              select 1 from roadmap_items r join projects p on p.slug = r.project
                where r.project = q.project and r.jira_key = q.jira_key and r.sprint_id is null
-                 and r.state in ('new', 'approved') and not r.jira_done)",
+                 and r.state in ('new', 'approved', 'held') and not r.jira_done
+                 and (p.roadmap_days > 0 or r.feature_task is not null))",
     )
     .execute(&o.db)
     .await?;

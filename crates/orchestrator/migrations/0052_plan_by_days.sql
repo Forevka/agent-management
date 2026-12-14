@@ -19,14 +19,15 @@
 --    row: the started one if one started, else one the owner approved (or a feature holds), else
 --    the current sprint's, else the newest; a placement
 --    by hand (`pinned_day`, `pinned_session`) becomes a date and a window, and one the owner
---    approved into a later sprint without placing it goes on that sprint's first window, so it
---    does not start before that sprint would have begun. Where a row started is
+--    approved into a later sprint without placing it goes on that sprint's first window, two a
+--    day from its first day, so it does not start before that sprint would have begun. Where a row started is
 --    worked out when it is read, from `started_at` in the fleet's own windows, since the window
 --    count is configuration (`FLEET_ROADMAP_SESSIONS`) this file cannot know. Rows of sprints
 --    that are over, and the other rows of a ticket that had two, stay as they were: history;
 -- 3. a feature's ticket the owner moved into a later sprint waits for that sprint's first day,
 --    and one its plan put in a later sprint (and nobody moved) waits for that sprint's first day,
---    counted in 14-day sprints from the sprint its plan was approved in, or for its Jira sprint's
+--    counted in sprints as long as the one its plan was approved in (14 days when that one is
+--    gone), unless the owner moved it, or for its Jira sprint's
 --    first day when that comes sooner (as before: the sooner of the two). One whose Jira sprint is
 --    active now waits for nothing. The Jira sprint is read from the fleet's copy of Jira
 --    (`jira_issues`, `jira_sprints`), which is what the release before this one read too;
@@ -60,20 +61,28 @@ with live as (
      order by r.jira_key, (r.state = 'started') desc, (r.state in ('approved', 'held')) desc,
               (s.starts_on <= (now() at time zone 'Europe/Kyiv')::date) desc, s.starts_on desc,
               r.id desc
+),
+-- Approved into a later sprint and not placed: from that sprint's first day on, two a day in its
+-- first window (a placement is booked whatever the window holds, so a sprint's worth placed on one
+-- window would all start together), in the order they waited in.
+ahead as (
+    select live.id,
+           row_number() over (partition by live.starts_on order by r.position, r.id) as rn
+      from live join roadmap_items r on r.id = live.id
+     where r.state = 'approved' and r.feature_task is null
+       and (r.pinned_day is null or r.pinned_session is null)
+       and live.starts_on > (now() at time zone 'Europe/Kyiv')::date
 )
 update roadmap_items r
    set sprint_id = null,
        plan_on = case when r.pinned_day is not null and r.pinned_session is not null
                       then live.starts_on + r.pinned_day
-                      when r.state = 'approved' and r.feature_task is null
-                       and live.starts_on > (now() at time zone 'Europe/Kyiv')::date
-                      then live.starts_on end,
+                      when ahead.id is not null
+                      then live.starts_on + ((ahead.rn - 1) / 2)::int end,
        plan_session = case when r.pinned_day is not null and r.pinned_session is not null
                            then r.pinned_session
-                           when r.state = 'approved' and r.feature_task is null
-                            and live.starts_on > (now() at time zone 'Europe/Kyiv')::date
-                           then 0 end
-  from live
+                           when ahead.id is not null then 0 end
+  from live left join ahead on ahead.id = live.id
  where r.id = live.id;
 
 create unique index roadmap_items_live on roadmap_items (jira_key) where sprint_id is null;
@@ -85,15 +94,21 @@ update feature_members set not_before = sprint_pin
 with due as (
     select m.feature_task, m.jira_key,
            case when sp.state = 'future' and sp.starts_at is not null
-                then least((f.approved_sprint_start + m.sprint_target * 14)::date,
+                then least((f.approved_sprint_start + m.sprint_target * len.days)::date,
                            (sp.starts_at at time zone 'Europe/Kyiv')::date)
-                else (f.approved_sprint_start + m.sprint_target * 14)::date end as day
+                else (f.approved_sprint_start + m.sprint_target * len.days)::date end as day
       from feature_members m
       join features f on f.task_id = m.feature_task
+      -- The sprints' length, from the sprint the plan was approved in (14 days when it is gone).
+      cross join lateral (
+          select coalesce((select s.ends_on - s.starts_on from sprints s
+                            where s.starts_on = f.approved_sprint_start limit 1), 14) as days) len
       left join jira_issues i on i.project = m.project and i.jira_key = m.jira_key
                              and i.gone_at is null
       left join jira_sprints sp on sp.site = i.site and sp.sprint_id = i.sprint_id
      where m.not_before is null
+       -- One the owner moved (into the current sprint, say) is where they put it.
+       and m.sprint_pin is null
        and f.approved_sprint_start is not null and m.sprint_target is not null
        and m.state not in ('done', 'dropped', 'built', 'started')
        and sp.state is distinct from 'active'

@@ -668,8 +668,10 @@ const ISSUE_WHERE: &str = "
     left join lateral (
        select r.id, r.state, r.task_id, r.usage
        from roadmap_items r
-       -- The ticket's live row: one of an old fleet sprint is history.
+       -- The ticket's live row: one of an old fleet sprint is history, and one of a project whose
+       -- planning is off is not waiting or planned (unless a feature holds it, or work began).
        where r.project = i.project and r.jira_key = i.jira_key and r.sprint_id is null
+         and (p.roadmap_days > 0 or r.feature_task is not null or r.task_id is not null)
        limit 1) r on true
     left join tasks t on t.id = r.task_id
     where i.gone_at is null and p.jira_key is not null
