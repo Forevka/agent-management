@@ -46,6 +46,8 @@ type Member = {
   built: { at: string; repo: string | null; branch: string | null; commit: string | null; note: string | null } | null
 }
 type FeatureT = {
+  /** `YYYY-MM-DD`, the fleet's today (its own time zone); absent from an older server. */
+  today?: string
   task: string
   key: string
   project: string
@@ -117,12 +119,25 @@ export default function Feature() {
   const state = useApi<FeatureT>(`/api/features/${encodeURIComponent(id)}`, 15_000)
   return (
     <Page wide>
-      <Loaded state={state}>{(f) => <FeatureBody f={f} reload={state.reload} />}</Loaded>
+      <Loaded state={state}>{(f) => <FeatureBody f={asOfToday(f)} reload={state.reload} />}</Loaded>
     </Page>
   )
 }
 
-function FeatureBody({ f, reload }: { f: FeatureT; reload: () => Promise<unknown> | void }) {
+/** The browser's own today, for a server that does not say. */
+function localToday(): string {
+  const t = new Date()
+  return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`
+}
+
+/** A not-before day only holds a ticket while it is after the fleet's today; a passed one is
+ *  dropped here, so every view shows what the ticket waits on instead. */
+function asOfToday(f: FeatureT): FeatureT & { today: string } {
+  const today = f.today ?? localToday()
+  return { ...f, today, members: f.members.map((m) => (m.not_before && m.not_before <= today ? { ...m, not_before: null } : m)) }
+}
+
+function FeatureBody({ f, reload }: { f: FeatureT & { today: string }; reload: () => Promise<unknown> | void }) {
   const [error, setError] = useState<string | null>(null)
   const moves = useMoves(f, reload)
   const waveIds = f.waves.map((w) => w.id)
@@ -296,6 +311,8 @@ type Moves = {
   error: string | null
   /** Only a running feature's tickets move. */
   running: boolean
+  /** The fleet's today, `YYYY-MM-DD`. */
+  today: string
   act: (op: string, keys: string[], to?: string) => Promise<void>
   /** The tickets the owner is choosing a not-before day for (the dialog is open), or none. */
   picking: string[] | null
@@ -308,7 +325,7 @@ type Moves = {
   removeBuilt: (m: Member) => DropdownMenuItem[]
 }
 
-function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
+function useMoves(f: FeatureT & { today: string }, reload: () => Promise<unknown> | void): Moves {
   const [busy, setBusy] = useState(false)
   const [said, setSaid] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -375,7 +392,7 @@ function useMoves(f: FeatureT, reload: () => Promise<unknown> | void): Moves {
       onSelect: () => void act('drop', [m.key]),
     },
   ]
-  return { busy, said, error, running: f.state === 'active', act, picking, pick, menu, giveUp, removeBuilt }
+  return { busy, said, error, running: f.state === 'active', today: f.today, act, picking, pick, menu, giveUp, removeBuilt }
 }
 
 /** `Tue 16 Dec`, for a `YYYY-MM-DD` day (read as that local day, not as a UTC midnight). */
@@ -397,8 +414,7 @@ function NotBeforeDialog({ moves }: { moves: Moves }) {
   const [day, setDay] = useState('')
   const keys = moves.picking
   // Not before today: an earlier day holds nothing back.
-  const today = new Date()
-  const min = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+  const min = moves.today
   const close = () => moves.pick(null)
   return (
     <Dialog

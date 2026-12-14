@@ -214,8 +214,9 @@ export default function Roadmap() {
     const from = { x: e.clientX, y: e.clientY }
     const pointer = e.pointerId
     // Started or done in Jira: nothing to plan, so a press only ever opens it.
-    // A feature's ticket waiting for its blockers is the feature's to place, not the owner's.
-    const plannable = !issue.roadmap?.task && issue.roadmap?.state !== 'held' && issue.status_category !== 'done'
+    // A feature's ticket waiting for its blockers may be dragged onto a day too: the server makes
+    // that a not-before day for it.
+    const plannable = !issue.roadmap?.task && issue.status_category !== 'done'
     let started = false
     let frame = 0
     const root = document.documentElement
@@ -712,10 +713,10 @@ function PlannerPane({
         empty="Nothing planned yet: drag tickets here from the list, or pick them there and plan them"
         onMove={(id, cell) => {
           const date = d.days[Math.floor(cell / per)]?.date
-          if (!date) return
+          if (!date) return Promise.resolve(false)
           // A day past the ticket's own project's horizon is refused by the server, whose message
-          // the page shows.
-          void act(PATH, 'place', { id: Number(id), date, session: cell % per })
+          // the page shows; the planner puts the bar back when this answers false.
+          return act(PATH, 'place', { id: Number(id), date, session: cell % per })
         }}
         onAuto={(id) => void act(PATH, 'place', { id: Number(id) })}
         onRemove={(id) => void act(PATH, 'skip', { ids: [Number(id)] })}
