@@ -15917,7 +15917,25 @@ async fn planner_flow(
     .await
     .unwrap();
     assert_eq!(hindsight_size, (Some(4), Some(3)));
-    let evs = events(db, &estimate_id).await;
+    // The session's own lines land after the review row its tool call wrote: waited for, never
+    // read at once (a race CI caught).
+    let answered = wait_for(
+        "the planner's estimate_review answer is recorded",
+        || async {
+            tool_results(db, &estimate_id)
+                .await
+                .into_iter()
+                .find(|(t, _, _)| t == "estimate_review")
+        },
+    )
+    .await;
+    let evs = wait_for("the review session's lines are recorded", || async {
+        let evs = events(db, &estimate_id).await;
+        evs.iter()
+            .any(|e| e["type"] == "review_seen")
+            .then_some(evs)
+    })
+    .await;
     let inits: Vec<&Value> = evs
         .iter()
         .filter(|e| e["type"] == "system" && e["subtype"] == "init")
@@ -15930,11 +15948,6 @@ async fn planner_flow(
         (&json!(false), &json!(true), &json!(true)),
         "the digest carries the approved plan and the orchestrator's numbers: {seen}"
     );
-    let answered = tool_results(db, &estimate_id)
-        .await
-        .into_iter()
-        .find(|(t, _, _)| t == "estimate_review")
-        .unwrap();
     assert!(
         answered.1 && answered.2.contains("left out"),
         "{answered:?}"
@@ -15997,7 +16010,16 @@ async fn planner_flow(
     .await;
     let r = review(again.clone()).await;
     assert_eq!(r.2, 2, "the failed resume, then the fresh session");
-    let evs = events(db, &estimate_id).await;
+    // Its lines may land after the review row its tool call wrote: waited for.
+    let evs = wait_for("the fresh review session's lines are recorded", || async {
+        let evs = events(db, &estimate_id).await;
+        let at = evs
+            .iter()
+            .rposition(|e| e["type"] == "system" && e["subtype"] == "init")?;
+        let fresh = evs[at]["session_id"].as_str() != Some(session_before.as_str());
+        (fresh && evs[at..].iter().any(|e| e["type"] == "review_seen")).then_some(evs)
+    })
+    .await;
     let last_init = evs
         .iter()
         .rev()
