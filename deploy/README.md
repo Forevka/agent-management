@@ -698,12 +698,15 @@ FLEET_JIRA_COMMENT_FETCHES=10   # changed tickets per account whose commenters a
 
 ### The roadmap
 
-Nothing to set up beyond a Jira key on each project. Every 15 minutes the
-orchestrator reads each project's sprint (the tickets assigned to the Jira
-account, on the project's board when one is set) into the fleet's own two-week
-sprint. New tickets go to the orchestrator to estimate, then to you as one card
-in the fleet project's "needs you" and on the Roadmap page. An approved ticket
-starts on its own when its usage window opens (at most two per window). The
+A project needs a Jira key, and its **Planning** switched on on its page (Off,
+or Rolling N days; a project starts off). Every 15 minutes the orchestrator
+reads each planning project's tickets assigned to the Jira account in its active
+and future sprints (on the project's board when one is set) and shows them on the
+Roadmap page as suggestions for the days ahead, estimated by the orchestrator.
+You plan a ticket there (wherever the plan puts it, or onto a day's window within
+its project's days), and it starts on its own when its usage window opens (at
+most two per window). Nothing starts that you did not plan, but for a feature's
+tickets, which its feature releases (also in a project whose planning is off). The
 merge request's link goes on the Jira ticket as soon as the task links it; while
 triage runs, triage decides when the ticket moves (it is told when the work
 starts and when the MR is out, with the ticket's status); with triage off, the
@@ -712,11 +715,10 @@ are local times in `FLEET_TIMEZONE`:
 
 ```sh
 FLEET_ROADMAP=1                          # 0 turns it off
+FLEET_ROADMAP_DAYS=7                     # what Planning starts at when switched on
 FLEET_ROADMAP_SESSIONS=07:00,12:00,17:00 # when windows open
 FLEET_ROADMAP_WINDOW_MINUTES=300         # how long each lasts
-FLEET_ROADMAP_SPRINT_DAYS=14
 FLEET_ROADMAP_SYNC_MINUTES=15
-FLEET_ROADMAP_START=2026-11-23           # optional: the first sprint's first day
 ```
 
 The account needs the transitions your workflow names *In Progress* and *In

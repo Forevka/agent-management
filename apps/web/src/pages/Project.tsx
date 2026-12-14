@@ -276,6 +276,50 @@ function accountLine(a: api.ClaudeAccount): string {
   return a.kind === 'api_key' ? 'API key' : 'Subscription token'
 }
 
+/** The project's planning: off, or a rolling horizon of 1 to 60 days (7 when first switched on). */
+function PlanningSetting({ days, fallback, busy, onSave }: { days: number | null; fallback: number; busy: boolean; onSave: (days: number | null) => void }) {
+  const [mode, setMode] = useState<'off' | 'rolling'>(days == null ? 'off' : 'rolling')
+  const [n, setN] = useState(String(days ?? fallback))
+  const parsed = Number(n)
+  const valid = mode === 'off' || (Number.isInteger(parsed) && parsed >= 1 && parsed <= 60)
+  const next = mode === 'off' ? null : parsed
+  return (
+    <Row gap="3" align="end">
+      <div style={{ width: '14rem' }}>
+        <Select
+          size="sm"
+          label="Planning"
+          value={mode}
+          disabled={busy}
+          onChange={(v) => setMode(v === 'rolling' ? 'rolling' : 'off')}
+          options={[
+            { value: 'rolling', label: 'Rolling', description: 'Planned onto the next days' },
+            { value: 'off', label: 'Off', description: 'Nothing suggested or planned' },
+          ]}
+        />
+      </div>
+      {mode === 'rolling' && (
+        <div style={{ width: '8rem' }}>
+          <TextField
+            type="number"
+            min={1}
+            max={60}
+            step={1}
+            label="Days (1 to 60)"
+            size="sm"
+            value={n}
+            disabled={busy}
+            onChange={(e) => setN(e.currentTarget.value)}
+          />
+        </div>
+      )}
+      <Button variant="secondary" loading={busy} disabled={!valid || next === days} onClick={() => onSave(next)}>
+        Save
+      </Button>
+    </Row>
+  )
+}
+
 export function ProjectSettings() {
   const { d, path, reload } = useProject()
   const [saving, setSaving] = useState<string | null>(null)
@@ -424,6 +468,25 @@ export function ProjectSettings() {
           </Card>
         </Section>
       )}
+
+      <Section title="Planning">
+        <Card>
+          <CardHeader
+            title="Whether the roadmap plans this project's tickets"
+            description="Rolling: the roadmap suggests this project's Jira tickets and plans them onto the next N days. Off: nothing of this project is suggested or planned; work starts only when you ask (a feature you start still runs its tickets)."
+          />
+          <CardContent>
+            <PlanningSetting
+              // Remounted when the saved value changes, so the fields show what is stored.
+              key={String(d.project.roadmap_days ?? 'off')}
+              days={d.project.roadmap_days ?? null}
+              fallback={d.project.roadmap_default_days ?? 7}
+              busy={saving === 'planning'}
+              onSave={(days) => void save('planning', { days })}
+            />
+          </CardContent>
+        </Card>
+      </Section>
 
       <Section title="Repository">
         <Card>

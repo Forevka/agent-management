@@ -371,6 +371,10 @@ export type Project = {
   /// Its colour (a palette name), and whether the owner chose it or it is the slug's default.
   color?: string
   color_set?: boolean
+  /// Its rolling planning horizon in days (1 to 60); null when roadmap planning is off for it.
+  roadmap_days?: number | null
+  /// The days it gets when switched on (the server's `FLEET_ROADMAP_DAYS`).
+  roadmap_default_days?: number
 }
 
 /// A row of the project list, which is the brain's `admin_read` shape: here `jira` is just the
@@ -486,13 +490,11 @@ export type JiraIssue = {
   estimate: Estimate | null
   /** Its latest ask for an estimate. */
   estimate_request: EstimateRequest | null
-  /** Its roadmap item in the current fleet sprint or the next one (`current` says which). */
+  /** Its live roadmap item (one per ticket). */
   roadmap: {
     item: number
     state: string
     usage: number | null
-    sprint: number | null
-    current: boolean
     task: { id: string; key: string; status: string | null } | null
   } | null
 }
@@ -599,7 +601,7 @@ export type TicketEstimates = {
   review: EstimateReview | null
 }
 
-/// One ticket of a roadmap sprint. `title` and `jira_status` are Jira's text: shown, never acted on.
+/// One ticket of the roadmap. `title` and `jira_status` are Jira's text: shown, never acted on.
 export type RoadmapItem = {
   id: number
   key: string
@@ -622,9 +624,11 @@ export type RoadmapItem = {
   state: string
   approved: boolean
   pinned: boolean
+  /** `YYYY-MM-DD` of the owner's hand placement; with `at` null it was placed past its project's horizon. */
+  pinned_on: string | null
   /** The window it is settled in (placed by hand, or where it started). */
   at: { day: number; session: number } | null
-  /** Where the plan puts it, piece by piece; empty when there is no room this sprint. */
+  /** Where the plan puts it, piece by piece; empty when there is no room in the horizon. */
   planned: { day: number; session: number; usage: number }[]
   task: { id: string; key: string; status: string; title: string } | null
   /** Whether the server's plan takes it, and how much of it: the board must agree with both. */
@@ -632,8 +636,10 @@ export type RoadmapItem = {
   plan_usage: number
   /** Why its last start failed, while it keeps failing. */
   start_error: string | null
-  /** Its Jira sprint, shown beside it (the fleet sprint it is in is what decides when it starts). */
+  /** Its Jira sprint, shown beside it (information only). */
   jira_sprint: { id: number; name: string | null; state: string | null } | null
+  /** Its project's planning horizon in days: the planner's grid may be longer than this. */
+  horizon: number
   /** `owner`: planned by hand (the roadmap's ticket list or the Jira page). */
   origin: string | null
   /** The feature whose plan put it on the roadmap (its feature owner's task). */
@@ -653,16 +659,14 @@ export type RoadmapLane = {
   now: { day: number; session: number; open: boolean }
 }
 
-export type SprintRef = { id: number; name: string; starts_on: string; ends_on: string; span: string; current: boolean; next: boolean }
-
 export type Roadmap = {
   enabled: boolean
-  sprint: SprintRef
-  /** The ids of the current fleet sprint and the next one. */
-  current: number
-  next: number
-  sprints: SprintRef[]
+  /** Day 0 is today; as many days as the longest horizon among the projects that plan. */
   days: { name: string; date: string }[]
+  /** That longest horizon, in days. */
+  horizon: number
+  /** Each project's planning: `days` is its horizon, null when planning is off for it. */
+  projects: { slug: string; name: string; days: number | null }[]
   sessions: string[]
   window_minutes: number
   limit: number
@@ -673,10 +677,8 @@ export type Roadmap = {
    *  server). */
   project_lanes?: Record<string, number>
   items: RoadmapItem[]
-  open_card: number | null
   sync: {
     at: string
-    sprint: number
     projects: Record<string, { ok: boolean; tickets?: number; error?: string }>
   } | null
 }

@@ -784,18 +784,14 @@ async fn to_brain(o: &Orchestrator, s: &SessionRow, why: &str) -> Result<()> {
         .await;
         return Ok(());
     }
-    let sprint = crate::roadmap::current_sprint(o).await?;
-    // The owner's card waits for the brain's estimate now, as it does for any it asked for.
+    // The brain's estimate is waited for now, as any it was asked for is.
     let title: Option<String> = sqlx::query_scalar(
         "update roadmap_items set asked_at = now()
-          where project = $1 and jira_key = $2 and estimated_by is null
-            and sprint_id in (select id from sprints
-                              where starts_on >= (select starts_on from sprints where id = $3))
+          where project = $1 and jira_key = $2 and estimated_by is null and sprint_id is null
          returning title",
     )
     .bind(&s.project)
     .bind(&s.jira_key)
-    .bind(sprint.id)
     .fetch_optional(&o.db)
     .await?;
     // The ask is the brain's now, from now: the page says so, and the brain gets its full time

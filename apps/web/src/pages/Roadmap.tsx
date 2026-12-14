@@ -19,21 +19,21 @@ import { TaskLink } from '../peek'
 import { FeatureCards } from './Feature'
 
 /*
- * The roadmap: what the fleet works through, sprint by sprint (see `roadmap.rs`). Two working
+ * The roadmap: what the fleet works through, day by day (see `roadmap.rs`). Two working
  * areas side by side.
  *
  * On the left, the tickets: every connected Jira, from the fleet's own copy (`/api/jira`), searched
  * and filtered as in Jira, in affectUI's Data Table. The owner picks any of them, theirs or not, in
- * any Jira sprint or the backlog, and plans them into this fleet sprint or the next; the tickets
- * the fleet suggests (the owner's own, in their Jira sprints) say they wait for that.
+ * any Jira sprint or the backlog, and plans them onto the coming days; the tickets the fleet
+ * suggests (the owner's own, in their Jira sprints) are only suggestions until they do.
  *
- * On the right, the planner: the chosen fleet sprint's Claude usage windows and the tickets that
- * fill them, in the look of affectUI's Rate Limit Planner. It shows the orchestrator's plan as it
- * is; dragging a ticket asks it to start that ticket in another window, and the plan follows.
+ * On the right, the planner: the next days' Claude usage windows and the tickets that fill them,
+ * in the look of affectUI's Rate Limit Planner. It shows the orchestrator's plan as it is;
+ * dragging a ticket asks it to start that ticket in another window, and the plan follows.
  *
  * A click on a ticket opens its details in a sheet over the right edge (the description is read
  * from Jira then, the rest is the copy); a ticket dragged from the list onto a window of the
- * planner is planned into that sprint and starts there, and onto the names, wherever it fits.
+ * planner is planned there and starts there, and onto the names, wherever it fits.
  * Ticket titles and descriptions are Jira's text, shown as text.
  */
 
@@ -42,9 +42,8 @@ const JIRA = '/api/jira'
 
 const STATUS_TONE: Record<string, TagTone> = { new: 'gray', indeterminate: 'blue', done: 'green' }
 const FLEET_TONE: Record<string, TagTone> = {
-  'Waits for you': 'amber',
-  'This sprint': 'violet',
-  'Next sprint': 'blue',
+  Suggested: 'amber',
+  Planned: 'violet',
   Started: 'green',
   Done: 'green',
   'Not now': 'gray',
@@ -58,9 +57,9 @@ function fleetOf(i: JiraIssue): string {
   if (r.task) return r.task.status === 'done' ? 'Done' : 'Started'
   switch (r.state) {
     case 'new':
-      return 'Waits for you'
+      return 'Suggested'
     case 'approved':
-      return r.current ? 'This sprint' : 'Next sprint'
+      return 'Planned'
     case 'declined':
       return 'Not now'
     case 'skipped':
@@ -87,10 +86,9 @@ function laneView(d: RoadmapT, lane: number) {
 
 export default function Roadmap() {
   const [params, setParams] = useSearchParams()
-  const sprint = params.get('sprint')
   // Which account's windows the planner shows (`?lane=`), when projects have accounts.
   const lane = Number(params.get('lane') ?? 0) || 0
-  const board = useApi<RoadmapT>(sprint ? `${PATH}?sprint=${encodeURIComponent(sprint)}` : PATH, 60_000)
+  const board = useApi<RoadmapT>(PATH, 60_000)
   const [error, setError] = useState<string | null>(null)
   const [said, setSaid] = useState<string | null>(null)
 
@@ -181,10 +179,30 @@ export default function Roadmap() {
     }
     const per = laneView(d, shownLane).per
     // On a window: placed there by hand. On the names: wherever the plan puts it, any pin gone.
-    const at = cell === null ? null : { day: Math.floor(cell / per), session: cell % per }
+    let at: { date: string; session: number } | null = null
+    if (cell !== null) {
+      const day = Math.floor(cell / per)
+      const mine = d.projects?.find((p) => p.slug === i.project)
+      // A feature's ticket (held by its plan) is accepted by the server even where planning is off:
+      // it becomes "not before that day". Ordinary tickets of such a project are refused.
+      const feature = !!d.items.find((x) => x.project === i.project && x.key === i.key)?.feature || i.roadmap?.state === 'held'
+      if (mine && mine.days == null && !feature) {
+        setError(`${i.key}: planning is off for ${mine.name}; switch it on on its project page first.`)
+        return
+      }
+      // The grid is as long as the longest project's horizon; this ticket's project may plan fewer
+      // days. The server refuses it too, this only says so without asking.
+      const horizon = feature ? null : (mine?.days ?? d.items.find((x) => x.project === i.project && x.key === i.key)?.horizon)
+      if (horizon != null && day >= horizon) {
+        setError(`${i.key} can be planned only in the next ${horizon} days (its project's horizon); drop it earlier.`)
+        return
+      }
+      const date = d.days[day]?.date
+      if (!date) return
+      at = { date, session: cell % per }
+    }
     void act(PATH, 'plan', {
       tickets: [{ project: i.project, key: i.key }],
-      sprint: d.sprint.id,
       at,
       ...(cell === null ? {} : { lane: shownLane }),
     })
@@ -196,8 +214,9 @@ export default function Roadmap() {
     const from = { x: e.clientX, y: e.clientY }
     const pointer = e.pointerId
     // Started or done in Jira: nothing to plan, so a press only ever opens it.
-    // A feature's ticket waiting for its blockers is the feature's to place, not the owner's.
-    const plannable = !issue.roadmap?.task && issue.roadmap?.state !== 'held' && issue.status_category !== 'done'
+    // A feature's ticket waiting for its blockers may be dragged onto a day too: the server makes
+    // that a not-before day for it.
+    const plannable = !issue.roadmap?.task && issue.status_category !== 'done'
     let started = false
     let frame = 0
     const root = document.documentElement
@@ -264,13 +283,12 @@ export default function Roadmap() {
         y: drag.y,
       }
     : null
-  const open = !!board.data && (board.data.sprint.current || board.data.sprint.next)
 
   return (
     <Page wide>
       <PageHeader
         title="Roadmap"
-        description="Pick tickets from any Jira you connected and plan them into this sprint or the next; each starts on its own when its usage window opens. The fleet moves it to In Progress, and to In Review with its merge request."
+        description="Pick tickets from any Jira you connected and plan them onto the coming days; each starts on its own when its usage window opens. The fleet moves it to In Progress, and to In Review with its merge request."
         action={
           <ActionButton op="sync" path={PATH} onDone={reload}>
             Read Jira now
@@ -281,6 +299,16 @@ export default function Roadmap() {
       {/* The features whose tickets the roadmap runs in their plans' order. */}
       <FeatureCards />
       {error && <ErrorNote>{error}</ErrorNote>}
+      {/* Projects whose planning is off are neither suggested nor planned here. */}
+      {(() => {
+        const off = (board.data?.projects ?? []).filter((p) => p.days == null)
+        return off.length > 0 ? (
+          <Text size="1" tone="muted">
+            Not planned here: {off.map((p) => p.name).join(', ')} (planning is off on {off.length === 1 ? 'its' : 'their'} project{' '}
+            {off.length === 1 ? 'page' : 'pages'}).
+          </Text>
+        ) : null
+      })()}
       {said && !error && (
         <Text size="1" tone="muted">
           {said}
@@ -310,16 +338,15 @@ export default function Roadmap() {
                 act={act}
                 lane={Math.min(lane, Math.max(0, (d.lanes?.length ?? 1) - 1))}
                 pickLane={(l) => set('lane', String(l), '0')}
-                pick={(id) => set('sprint', id === d.current ? '' : String(id), '')}
-                incoming={open ? incoming : null}
-                dropRef={open ? dropTarget : undefined}
+                incoming={incoming}
+                dropRef={dropTarget}
               />
             )}
           </Loaded>
         }
       />
-      {incoming && <PlannerChip incoming={incoming} hint={open ? undefined : 'choose this sprint or the next to plan'} />}
-      {shownIssue && <TicketSheet issue={shownIssue} board={board.data} act={act} onClose={() => setShown(null)} />}
+      {incoming && <PlannerChip incoming={incoming} />}
+      {shownIssue && <TicketSheet issue={shownIssue} act={act} onClose={() => setShown(null)} />}
     </Page>
   )
 }
@@ -446,10 +473,8 @@ function Tickets({
     return t
   }, [d])
 
-  const toPlan = (list: JiraIssue[], sprint: number | undefined) =>
-    act(PATH, 'plan', { tickets: list.map((i) => ({ project: i.project, key: i.key })), sprint })
-  const current = board?.sprints.find((s) => s.id === board.current)
-  const next = board?.sprints.find((s) => s.id === board.next)
+  // No `at`: the plan puts each where it fits from now.
+  const toPlan = (list: JiraIssue[]) => act(PATH, 'plan', { tickets: list.map((i) => ({ project: i.project, key: i.key })) })
   const waitingAll = (d?.issues ?? []).filter((i) => i.roadmap?.state === 'new' && !i.roadmap.task)
 
   return (
@@ -510,7 +535,7 @@ function Tickets({
           onChange={(v) => set('fleet', v, 'any')}
           options={[
             { value: 'any', label: 'On the roadmap or not' },
-            { value: 'waiting', label: 'Waiting for you' },
+            { value: 'waiting', label: 'Suggested' },
             { value: 'planned', label: 'Planned or started' },
             { value: 'none', label: 'Not on the roadmap' },
           ]}
@@ -524,13 +549,10 @@ function Tickets({
             <Text size="1" weight="medium">
               {picked.length} picked
             </Text>
-            {plannable.length > 0 && current && (
-              <BulkButton primary onClick={() => toPlan(plannable, current.id)}>
-                Plan in this sprint ({current.name})
+            {plannable.length > 0 && (
+              <BulkButton primary onClick={() => toPlan(plannable)}>
+                Plan ({plannable.length})
               </BulkButton>
-            )}
-            {plannable.length > 0 && next && (
-              <BulkButton onClick={() => toPlan(plannable, next.id)}>Plan in the next sprint ({next.name})</BulkButton>
             )}
             {waiting.length > 0 && (
               <BulkButton onClick={() => act(PATH, 'decline', { ids: waiting.map((i) => i.roadmap!.item) })}>
@@ -546,11 +568,9 @@ function Tickets({
         ) : waitingAll.length > 0 ? (
           <>
             <Text size="1" tone="muted">
-              {waitingAll.length} of your tickets wait for you: pick them and plan them, or say not now.
+              {waitingAll.length} of your tickets are suggested: pick them and plan them, or say not now.
             </Text>
-            {current && (
-              <BulkButton onClick={() => toPlan(waitingAll, current.id)}>Plan all {waitingAll.length} in this sprint</BulkButton>
-            )}
+            <BulkButton onClick={() => toPlan(waitingAll)}>Plan all {waitingAll.length}</BulkButton>
           </>
         ) : (
           <Text size="1" tone="muted">
@@ -610,7 +630,6 @@ function PlannerPane({
   act,
   lane,
   pickLane,
-  pick,
   incoming,
   dropRef,
 }: {
@@ -618,19 +637,17 @@ function PlannerPane({
   act: (path: string, op: string, body: unknown) => Promise<boolean>
   lane: number
   pickLane: (lane: number) => void
-  pick: (id: number) => void
   incoming: PlannerIncoming | null
   dropRef?: RefObject<PlannerDropTarget | null>
 }) {
   const hue = useProjectColors()
   const view = laneView(d, lane)
   const per = view.per
-  const cells = d.days.length * per
   const lanes = d.lanes ?? []
   // The shown lane's tickets only: another account's windows are another grid.
   const onBoard = d.items.filter((i) => i.on_board && (i.lane ?? 0) === lane)
   const sig = JSON.stringify(
-    onBoard.map((i) => [i.id, i.planned, i.state, i.task?.status, i.usage, i.pinned, i.title, i.start_error, i.origin, i.url, hue(i.project), i.estimate?.id]),
+    onBoard.map((i) => [i.id, i.planned, i.state, i.task?.status, i.usage, i.pinned, i.title, i.start_error, i.origin, i.url, hue(i.project), i.estimate?.id, i.horizon, i.pinned_on]),
   )
   const items = useMemo<PlannerItem[]>(
     () =>
@@ -643,6 +660,8 @@ function PlannerPane({
         pieces: i.planned.map((p) => ({ cell: p.day * per + p.session, usage: p.usage })),
         locked: i.state === 'started',
         pinned: i.pinned && i.state !== 'started',
+        horizon: i.horizon,
+        placedOn: i.pinned_on && !i.planned.length && i.state !== 'started' ? dayName(i.pinned_on) : undefined,
         status: statusOf(i),
         href: i.url ?? undefined,
         size: i.estimate?.points != null ? `${i.estimate.points} pts` : undefined,
@@ -652,12 +671,12 @@ function PlannerPane({
     [sig, per],
   )
   const byId = new Map(d.items.map((i) => [String(i.id), i]))
-  // The current sprint's clock; the next one has not begun, an old one is all past.
-  const now = d.sprint.current ? view.now.day * per + view.now.session : d.sprint.next ? null : cells
-  const open = d.sprint.current || d.sprint.next
-  const unplaced = onBoard.filter((i) => i.state !== 'started' && i.planned.length === 0)
-  const label = (s: RoadmapT['sprints'][number]) =>
-    `${s.current ? 'This sprint' : s.next ? 'Next sprint' : 'Sprint'} ${s.name} · ${s.span}`
+  // Day 0 is today: the clock is the lane's own.
+  // Day 0 is today, but once today's last window has closed the clock is on day 1 (all of day 0 is
+  // past), and before the first window of a day that follows a midnight-spanning one it is before
+  // cell 0: no marker then.
+  const rawNow = view.now.day * per + view.now.session
+  const now = rawNow < 0 ? null : rawNow
 
   return (
     <Stack gap="3">
@@ -677,21 +696,13 @@ function PlannerPane({
                 }))}
               />
             )}
-            <MenuButton
-              label="Sprint"
-              value={String(d.sprint.id)}
-              onChange={(v) => pick(Number(v))}
-              options={[...d.sprints]
-                .sort((a, b) => b.starts_on.localeCompare(a.starts_on))
-                .map((s) => ({ value: String(s.id), label: label(s) }))}
-            />
           </Row>
         }
       />
       <Planner
-        key={`${d.sprint.id}:${lane}`}
-        title={`${d.sprint.current ? 'This sprint' : d.sprint.next ? 'Next sprint' : 'Sprint'} ${d.sprint.name}${lanes.length > 1 ? ` · ${lanes[lane]?.label ?? ''}` : ''}`}
-        note={`${d.sprint.span} · ${Math.round(view.window_minutes / 60)}-hour windows`}
+        key={String(lane)}
+        title={`Plan${lanes.length > 1 ? ` · ${lanes[lane]?.label ?? ''}` : ''}`}
+        note={`next ${d.horizon} days · ${Math.round(view.window_minutes / 60)}-hour windows`}
         days={d.days}
         sessions={view.sessions}
         limit={d.limit}
@@ -699,23 +710,24 @@ function PlannerPane({
         items={items}
         incoming={incoming}
         dropRef={dropRef}
-        empty={
-          d.sprint.current || d.sprint.next
-            ? 'Nothing planned yet: drag tickets here from the list, or pick them there and plan them'
-            : 'Nothing ran in this sprint'
-        }
-        // An old sprint is history: shown, never changed.
-        onMove={open ? (id, cell) => act(PATH, 'place', { id: Number(id), day: Math.floor(cell / per), session: cell % per }) : undefined}
-        onAuto={open ? (id) => void act(PATH, 'place', { id: Number(id) }) : undefined}
-        onRemove={open ? (id) => void act(PATH, 'skip', { ids: [Number(id)] }) : undefined}
-        onSpread={open ? () => void act(PATH, 'spread', { sprint: d.sprint.id }) : undefined}
+        empty="Nothing planned yet: drag tickets here from the list, or pick them there and plan them"
+        onMove={(id, cell) => {
+          const date = d.days[Math.floor(cell / per)]?.date
+          if (!date) return Promise.resolve(false)
+          // A day past the ticket's own project's horizon is refused by the server, whose message
+          // the page shows; the planner puts the bar back when this answers false.
+          return act(PATH, 'place', { id: Number(id), date, session: cell % per })
+        }}
+        onAuto={(id) => void act(PATH, 'place', { id: Number(id) })}
+        onRemove={(id) => void act(PATH, 'skip', { ids: [Number(id)] })}
+        onSpread={() => void act(PATH, 'spread', {})}
         details={(it) => {
           const i = byId.get(it.id)
           if (!i) return null
           return (
             <Stack gap="2">
               {/* Its size, as one more estimate in the ticket's history (not once it started). */}
-              {open && i.state !== 'started' && (
+              {i.state !== 'started' && (
                 <EstimateEditor key={i.id} current={i.estimate} onSave={(body) => act(PATH, 'estimate', { id: i.id, ...body })} />
               )}
               {i.task && (
@@ -743,23 +755,9 @@ function PlannerPane({
             </Stack>
           )
         }}
-        footer={
-          d.sprint.current && unplaced.length > 0 ? (
-            <BulkButton
-              onClick={() =>
-                act(PATH, 'plan', {
-                  tickets: unplaced.map((i) => ({ project: i.project, key: i.key })),
-                  sprint: d.next,
-                })
-              }
-            >
-              Move {unplaced.length === 1 ? 'it' : `these ${unplaced.length}`} to the next sprint
-            </BulkButton>
-          ) : null
-        }
       />
       <Text size="1" tone="muted">
-        Drag a ticket from the list onto a window to start it there, or along the sprint to move it; it stays where you
+        Drag a ticket from the list onto a window to start it there, or along the days to move it; it stays where you
         put it until you let the plan place it again. A window takes two tickets, up to its usage limit; a bigger ticket
         runs on into the next windows.
       </Text>
@@ -778,32 +776,34 @@ type LiveIssue = {
   due?: string | null
 }
 
+/** `Tue 23 Dec`, for a `YYYY-MM-DD` day (as that local day). */
+const dayName = (iso: string) => {
+  const [y, m, d] = iso.split('-').map(Number)
+  return new Date(y, (m ?? 1) - 1, d ?? 1).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
+}
+
 const dayOf = (at: string | null) => (at ? new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : null)
 
 /** A ticket's details: the copy's fields at once, its description read from Jira when it opens,
  *  and what can be done with it here. */
 function TicketSheet({
   issue: i,
-  board,
   act,
   onClose,
 }: {
   issue: JiraIssue
-  board: RoadmapT | null
   act: (path: string, op: string, body: unknown) => Promise<boolean>
   onClose: () => void
 }) {
   const r = i.roadmap
   const fleet = fleetOf(i)
-  const current = board?.sprints.find((s) => s.id === board.current)
-  const next = board?.sprints.find((s) => s.id === board.next)
   const plannable = !r?.task && r?.state !== 'held' && i.status_category !== 'done'
-  const plan = (sprint: number) => act(PATH, 'plan', { tickets: [{ project: i.project, key: i.key }], sprint })
+  const plan = () => act(PATH, 'plan', { tickets: [{ project: i.project, key: i.key }] })
   const s = i.sprint
   const jiraSprint = s
     ? `${s.name ?? s.id}${s.state === 'active' ? ' · active' : s.state === 'future' ? (dayOf(s.starts_at) ? ` · starts ${dayOf(s.starts_at)}` : ' · not started') : s.state ? ` · ${s.state}` : ''}`
     : 'Backlog'
-  const onRoadmap = r && !['left', 'skipped', 'declined'].includes(r.state) ? board?.sprints.find((x) => x.id === r.sprint) : undefined
+  const onRoadmap = !!r && !['left', 'skipped', 'declined'].includes(r.state)
 
   return (
     <Sheet
@@ -822,14 +822,11 @@ function TicketSheet({
       onClose={onClose}
       footer={
         <>
-          {/* Planned already: only the other sprint is offered, which moves it there. */}
-          {plannable && current && !(r?.state === 'approved' && r.current) && (
-            <BulkButton primary onClick={() => plan(current.id)}>
-              Plan in this sprint
+          {/* Planned already: it is on the plan; drag it on the planner to move it. */}
+          {plannable && r?.state !== 'approved' && (
+            <BulkButton primary onClick={plan}>
+              Plan
             </BulkButton>
-          )}
-          {plannable && next && !(r?.state === 'approved' && !r.current) && (
-            <BulkButton onClick={() => plan(next.id)}>Plan in the next sprint</BulkButton>
           )}
           {r?.state === 'new' && !r.task && <BulkButton onClick={() => act(PATH, 'decline', { ids: [r.item] })}>Not now</BulkButton>}
           {r?.state === 'approved' && !r.task && (
@@ -855,7 +852,7 @@ function TicketSheet({
             <Badge tone={i.status_category === 'done' ? 'success' : i.status_category === 'indeterminate' ? 'info' : 'neutral'} dot>
               {i.status ?? 'No status'}
             </Badge>
-            {fleet && <Badge tone={fleet === 'Waits for you' ? 'warning' : 'neutral'}>{fleet}</Badge>}
+            {fleet && <Badge tone={fleet === 'Suggested' ? 'warning' : 'neutral'}>{fleet}</Badge>}
           </Row>
         </Stack>
         <Facts
@@ -867,14 +864,14 @@ function TicketSheet({
             ...(i.labels.length ? [['Labels', i.labels.join(', ')] as [ReactNode, ReactNode]] : []),
             ['Updated', <When at={i.updated} />],
             [
-              'Fleet',
+              'Planned',
               r?.task ? (
                 <span>
                   Task <TaskLink id={r.task.id}>{r.task.key}</TaskLink>
                   {r.task.status ? ` · ${r.task.status}` : ''}
                 </span>
               ) : onRoadmap ? (
-                `${r?.state === 'new' ? 'Suggested for ' : ''}${r?.current ? 'this sprint' : 'the next sprint'} ${onRoadmap.name}${r?.usage != null ? ` · ${r.usage}% of a window` : ''}`.replace(/^t/, 'T')
+                `${r?.state === 'new' ? 'Suggested' : 'Planned'}${r?.usage != null ? ` · ${r.usage}% of a window` : ''}`
               ) : (
                 'Not on the roadmap'
               ),

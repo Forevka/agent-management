@@ -1133,13 +1133,13 @@ pub(crate) async fn act(
         | "jira_transition" => {
             if call.tool == "jira_transition" && !orch {
                 let issue = args["issue"].as_str().context("issue required")?.trim();
-                // Its own roadmap item, or one still planned that no task has taken yet (the
-                // roadmap adopts the current sprint's only): both are the roadmap's to move.
+                // Its own roadmap item, or a live one still planned that no task has taken yet (the
+                // roadmap adopts those): both are the roadmap's to move.
                 let roadmap: bool = sqlx::query_scalar(
                     "select exists(select 1 from roadmap_items
                                     where upper(jira_key) = upper($2)
                                       and (task_id = $1
-                                           or (task_id is null
+                                           or (task_id is null and sprint_id is null
                                                and state not in ('skipped', 'left', 'done'))))",
                 )
                 .bind(&task.id)
@@ -1397,7 +1397,7 @@ pub(crate) async fn act(
                     "params": {"rule": args["id"]}}),
         )
         .await?),
-        // The roadmap (see `roadmap`): reading it and estimating are the brain's; approving what
+        // The roadmap (see `roadmap`): reading it and estimating are the brain's; planning what
         // starts is the owner's alone, so there is no tool for it.
         "roadmap" => ok(crate::roadmap::describe(o).await?),
         // Any ticket of the roadmap or the fleet's copy of Jira; complexity and effort make its
@@ -1423,11 +1423,9 @@ pub(crate) async fn act(
         "roadmap_sync" => {
             // What changed in Jira, not a full read: the brain's call must answer in time.
             crate::jira_sync::sync_all(o, false).await?;
-            let s = crate::roadmap::current_sprint(o).await?;
             let v = crate::roadmap::sync_now(o).await?;
             ok(format!(
-                "Read sprint {} from Jira: {}",
-                s.name(),
+                "Read the planning projects' tickets from Jira: {}",
                 v["projects"]
             ))
         }

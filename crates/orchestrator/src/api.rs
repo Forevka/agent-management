@@ -1706,6 +1706,27 @@ async fn project_act(
         .await?;
         return Ok(Json(json!({"done": done})));
     }
+    // How many days ahead the roadmap plans it (`days`, 1 to 60; null or 0 for off; required):
+    // the owner's.
+    if a.op == "planning" {
+        let days = match a.body.get("days") {
+            None => {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "days is required: a number of days ahead (1 to 60), or null for off".into(),
+                ));
+            }
+            Some(Value::Null) => None,
+            Some(v) => Some(v.as_i64().filter(|d| *d >= 0).ok_or_else(|| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "days is a number of days ahead, or null for off".into(),
+                )
+            })?),
+        };
+        let done = crate::roadmap::set_planning(&o, &slug, days.filter(|d| *d > 0)).await?;
+        return Ok(Json(json!({"done": done})));
+    }
     // Its colour in this UI: the owner's, like the two above.
     if a.op == "color" {
         let done =
@@ -2496,11 +2517,6 @@ async fn jira_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
 // ---------------------------------------------------------------- roadmap
 
 #[derive(Deserialize)]
-struct RoadmapQuery {
-    sprint: Option<i32>,
-}
-
-#[derive(Deserialize)]
 struct TicketQuery {
     project: String,
     key: String,
@@ -2539,9 +2555,9 @@ async fn roadmap_ticket(State(o): State<O>, h: HeaderMap, Query(q): Query<Ticket
     })))
 }
 
-async fn roadmap(State(o): State<O>, h: HeaderMap, Query(q): Query<RoadmapQuery>) -> Api {
+async fn roadmap(State(o): State<O>, h: HeaderMap) -> Api {
     guard!(o, h);
-    Ok(Json(crate::roadmap::board_json(&o, q.sprint).await?))
+    Ok(Json(crate::roadmap::board_json(&o).await?))
 }
 
 /// Which features `/api/features` lists: one project's, or all.
@@ -2594,8 +2610,8 @@ async fn feature_detail(State(o): State<O>, h: HeaderMap, Path(id): Path<String>
     Ok(Json(v))
 }
 
-/// The owner's moves of a feature's tickets (see `features::Move`): `move` with `to` (`current`,
-/// `next`, `+N`, `plan`), `start_now`, `drop` and `restore`, each with `keys` (one ticket, or a
+/// The owner's moves of a feature's tickets (see `features::Move`): `move` with `to` (a day,
+/// `YYYY-MM-DD`, or `plan`), `start_now`, `drop` and `restore`, each with `keys` (one ticket, or a
 /// whole wave). Straight through and audited, as the roadmap's own planning is.
 async fn feature_act(
     State(o): State<O>,
@@ -2616,6 +2632,15 @@ async fn feature_act(
     Ok(Json(json!({"done": done})))
 }
 
+/// A window of the roadmap as the page sends it: `{date: "YYYY-MM-DD", session}` (`day` is taken
+/// for `date` too).
+fn window_arg(v: &Value) -> Option<(chrono::NaiveDate, i32)> {
+    let date = v["date"].as_str().or(v["day"].as_str())?;
+    let date = chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok()?;
+    let session = i32::try_from(v["session"].as_i64()?).ok()?;
+    Some((date, session))
+}
+
 /// The owner's decisions on the roadmap (see `roadmap`): which tickets go on the plan, where one
 /// goes by hand, how big one is, and reading Jira now. Straight through, audited there: nobody
 /// but the owner can approve what starts, so there is no proposal to wait for.
@@ -2633,7 +2658,7 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
             let n = crate::roadmap::set_state(&o, &ids()?, &a.op, "owner").await?;
             Ok(Json(json!({"done": format!("{n} changed")})))
         }
-        // Tickets from the fleet's copy of Jira into the current sprint or the next one.
+        // Tickets from the fleet's copy of Jira onto the roadmap.
         "plan" => {
             let tickets: Vec<(String, String)> = a.body["tickets"]
                 .as_array()
@@ -2646,21 +2671,19 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
                     ))
                 })
                 .collect();
-            let sprint = a.body["sprint"].as_i64().map(|s| s as i32);
             // A ticket dropped on the planner says where it goes, in the same step: `at` is a
-            // window ({day, session}) or null for wherever the plan puts it. Without `at`, a
-            // ticket placed by hand stays where it is.
+            // window ({date, session}: a day, `YYYY-MM-DD`, and a window of it) or null for
+            // wherever the plan puts it. Without `at`, a ticket placed by hand stays where it is.
             let bad = |m: &str| ApiError(StatusCode::BAD_REQUEST, m.into());
             let pin = match a.body.get("at") {
                 None => crate::roadmap::Pin::Keep,
                 Some(Value::Null) => crate::roadmap::Pin::At(None),
                 Some(at) => {
-                    let n = |k: &str| at[k].as_i64().and_then(|v| i32::try_from(v).ok());
-                    let (Some(d), Some(s)) = (n("day"), n("session")) else {
-                        return Err(bad("at is {day, session} or null"));
+                    let Some((d, s)) = window_arg(at) else {
+                        return Err(bad("at is {date: YYYY-MM-DD, session} or null"));
                     };
-                    let ([(project, key)], Some(_)) = (tickets.as_slice(), sprint) else {
-                        return Err(bad("a window takes one ticket, in a named sprint"));
+                    let [(project, key)] = tickets.as_slice() else {
+                        return Err(bad("a window takes one ticket"));
                     };
                     // The window is a cell of the lane the page showed (one account's windows):
                     // a ticket whose project plans in another lane cannot go there, since the same
@@ -2682,22 +2705,26 @@ async fn roadmap_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Ap
                     crate::roadmap::Pin::At(Some((d, s)))
                 }
             };
-            let done =
-                crate::roadmap::plan_tickets_pinned(&o, &tickets, sprint, pin, "owner").await?;
+            let done = crate::roadmap::plan_tickets_pinned(&o, &tickets, pin, "owner").await?;
             Ok(Json(json!({"done": done})))
         }
         "spread" => {
-            let sprint = a.body["sprint"].as_i64().context("sprint is required")?;
-            let n = crate::roadmap::spread(&o, sprint as i32).await?;
+            let n = crate::roadmap::spread(&o).await?;
             Ok(Json(
                 json!({"done": format!("{n} back where the plan puts them")}),
             ))
         }
+        // `{id, date, session}` puts it in that window; `{id}` alone, back where the plan puts it.
         "place" => {
             let id = a.body["id"].as_i64().context("id is required")?;
-            let at = match (a.body["day"].as_i64(), a.body["session"].as_i64()) {
-                (Some(d), Some(s)) => Some((d as i32, s as i32)),
-                _ => None,
+            let at = match a.body.get("date").or(a.body.get("day")) {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(window_arg(&a.body).ok_or_else(|| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "a window is {date: YYYY-MM-DD, session}".into(),
+                    )
+                })?),
             };
             crate::roadmap::place(&o, id, at).await?;
             Ok(Json(json!({"done": "placed"})))

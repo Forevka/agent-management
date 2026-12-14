@@ -3118,11 +3118,12 @@ pub(crate) async fn project_json(o: &Orchestrator, slug: &str) -> Result<Value> 
         .collect();
     // Which Jira this project maps to, so the brain knows its key and board without guessing.
     // The folder is named, never its values: the credential stays in the orchestrator.
-    let jira: (Option<String>, Option<i32>, Option<String>) =
-        sqlx::query_as("select jira_key, jira_board, jira_folder from projects where slug = $1")
-            .bind(&p.slug)
-            .fetch_one(&o.db)
-            .await?;
+    let jira: (Option<String>, Option<i32>, Option<String>, Option<i32>) = sqlx::query_as(
+        "select jira_key, jira_board, jira_folder, roadmap_days from projects where slug = $1",
+    )
+    .bind(&p.slug)
+    .fetch_one(&o.db)
+    .await?;
     Ok(json!({
         "slug": p.slug,
         "name": p.name,
@@ -3140,6 +3141,10 @@ pub(crate) async fn project_json(o: &Orchestrator, slug: &str) -> Result<Value> 
         // Who approves plans of its tasks (`plan_gate`); only the owner sets it, on the project
         // page.
         "plan_gate": p.plan_gate,
+        // How many days ahead the roadmap plans it (`roadmap`); null: planning off. The owner's.
+        "roadmap_days": jira.3.filter(|d| *d > 0),
+        // What the Planning field starts at when the owner switches it on (`FLEET_ROADMAP_DAYS`).
+        "roadmap_default_days": o.cfg.roadmap.days,
         // Where its code lives, for nodes it is assigned to that clone it; only the owner sets it.
         "repo_url": p.repo_url,
         // The nodes it is assigned to and how it stands there; a node's words framed as data.
