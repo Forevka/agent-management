@@ -1429,7 +1429,7 @@ pub(crate) async fn move_locked(
             sqlx::query(
                 "update roadmap_items set state = 'skipped', feature_task = null, origin = 'owner'
                   where feature_task = $1 and jira_key = any($2) and task_id is null
-                    and state in ('held', 'approved')",
+                    and sprint_id is null and state in ('held', 'approved')",
             )
             .bind(&f.task_id)
             .bind(&ok)
@@ -1443,7 +1443,7 @@ pub(crate) async fn move_locked(
                 "with back as (
                      update roadmap_items set state = 'held'
                       where feature_task = $1 and jira_key = any($2) and state = 'approved'
-                        and task_id is null
+                        and task_id is null and sprint_id is null
                      returning jira_key)
                  update feature_members set state = 'held', updated_at = now()
                   where feature_task = $1 and state = 'released'
@@ -1541,7 +1541,7 @@ async fn release_one(
         "update feature_members m set state = 'started', task_id = r.task_id, updated_at = now()
            from roadmap_items r
           where m.feature_task = $1 and r.project = m.project and r.jira_key = m.jira_key
-            and r.task_id is not null and r.task_id <> m.feature_task
+            and r.sprint_id is null and r.task_id is not null and r.task_id <> m.feature_task
             and m.state in ('planned', 'held', 'released')",
     )
     .bind(feature)
@@ -1563,7 +1563,8 @@ async fn release_one(
         "update roadmap_items r set state = 'skipped'
            from feature_members m
           where m.feature_task = $1 and m.state = 'done' and r.feature_task = m.feature_task
-            and r.jira_key = m.jira_key and r.task_id is null and r.state in ('held', 'approved')",
+            and r.jira_key = m.jira_key and r.sprint_id is null and r.task_id is null
+            and r.state in ('held', 'approved')",
     )
     .bind(feature)
     .execute(&o.db)
@@ -2314,7 +2315,7 @@ async fn mark_built(
     sqlx::query(
         "update roadmap_items set state = 'skipped'
           where feature_task = $1 and jira_key = any($2) and task_id is null
-            and state in ('held', 'approved')",
+            and sprint_id is null and state in ('held', 'approved')",
     )
     .bind(&f.task_id)
     .bind(&marked)

@@ -151,11 +151,19 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// The window as an index into the cells from today's first window on. Yesterday's window
-    /// still running counts as today's first: the plan has no cells before today.
-    pub fn cell(&self, per_day: usize) -> usize {
-        (self.day * per_day as i64 + self.session as i64).max(0) as usize
+    /// The window as a cell from today's first window on: -1 is yesterday's last, still running
+    /// past midnight (nothing of today starts before today's first window opens), and `per_day`
+    /// is tomorrow's first, once today's last has closed.
+    pub fn cell(&self, per_day: usize) -> i64 {
+        self.day * per_day as i64 + self.session as i64
     }
+}
+
+/// Whether a ticket whose first piece is in window `first` is due at `now` (both cells from
+/// today's first window): its window has come. While yesterday's last window still runs past
+/// midnight (`now` -1), nothing planned from today on is.
+fn due(first: usize, now: i64) -> bool {
+    first as i64 <= now
 }
 
 /// Where the clock is on day `day` (from today) at `minute` after local midnight.
@@ -434,7 +442,7 @@ fn plan_usage(i: &ItemRow) -> i64 {
 /// today), if any: where it started, or where the owner put it. A placement by hand whose window
 /// has passed before the ticket started is no placement any more: the plan pours it again from
 /// `now`.
-fn settled(i: &ItemRow, cfg: &RoadmapConfig, today: NaiveDate, now: usize) -> Option<i64> {
+fn settled(i: &ItemRow, cfg: &RoadmapConfig, today: NaiveDate, now: i64) -> Option<i64> {
     let per_day = cfg.sessions.len().max(1) as i64;
     let cell = |day: NaiveDate, session: i64| (day - today).num_days() * per_day + session;
     if i.state == "started" {
@@ -450,7 +458,7 @@ fn settled(i: &ItemRow, cfg: &RoadmapConfig, today: NaiveDate, now: usize) -> Op
     }
     match (i.plan_on, i.plan_session) {
         (Some(d), Some(s)) if (0..per_day).contains(&(s as i64)) => {
-            Some(cell(d, s as i64)).filter(|&c| c >= now as i64)
+            Some(cell(d, s as i64)).filter(|&c| c >= now)
         }
         _ => None,
     }
@@ -468,7 +476,7 @@ fn plan_items(
     lane: &Lane,
     horizons: &Horizons,
     today: NaiveDate,
-    now: usize,
+    now: i64,
     keep: &dyn Fn(&ItemRow) -> bool,
 ) -> Vec<(i64, Vec<Piece>)> {
     let per_day = lane.per_day();
@@ -496,7 +504,8 @@ fn plan_items(
             })
         })
         .collect();
-    plan(&tasks, back + cells, back + now)
+    // Poured from today's first window at the earliest: the plan has no cells before today.
+    plan(&tasks, back + cells, back + now.max(0) as usize)
         .into_iter()
         .map(|(id, pieces)| {
             let pieces = pieces
@@ -602,7 +611,7 @@ pub async fn lanes(o: &Orchestrator) -> Result<Lanes> {
 
 /// Today's date, and where each lane's clock is now: its window running or next, and that as a
 /// cell from today's first window.
-async fn lane_clocks(o: &Orchestrator, lanes: &Lanes) -> Result<(NaiveDate, Vec<(Clock, usize)>)> {
+async fn lane_clocks(o: &Orchestrator, lanes: &Lanes) -> Result<(NaiveDate, Vec<(Clock, i64)>)> {
     let (today, minute) = local_now(o).await?;
     let clocks = lanes
         .lanes
@@ -936,7 +945,7 @@ fn check_window(
     today: NaiveDate,
     days: i64,
     per_day: usize,
-    now: usize,
+    now: i64,
 ) -> Result<()> {
     let d = (day - today).num_days();
     ensure!(
@@ -956,7 +965,7 @@ fn check_window(
         if per_day == 1 { "" } else { "s" }
     );
     ensure!(
-        d as usize * per_day + session as usize >= now,
+        d * per_day as i64 + session as i64 >= now,
         "that window has passed; pick one from now on"
     );
     Ok(())
@@ -1018,9 +1027,22 @@ pub async fn plan_tickets_pinned(
         let f = crate::features::get(o, &feature)
             .await?
             .with_context(|| format!("feature {feature} is gone"))?;
+        // Only the owner's explicit placement moves a feature's ticket: a day sets the day it
+        // waits for, the names column (`At(None)`) puts it back where its plan puts it (Start now
+        // and the day undone). Planning it in bulk, or adding it from the Jira page (`Keep`),
+        // changes nothing of what the owner set on the feature's page.
         let mv = match pin {
             Pin::At(Some((d, _))) => crate::features::Move::NotBefore(d),
-            _ => crate::features::Move::Clear,
+            Pin::At(None) => crate::features::Move::Clear,
+            Pin::Keep => {
+                notes.push(format!(
+                    "{} {} on {}'s plan already",
+                    keys.join(", "),
+                    if keys.len() == 1 { "is" } else { "are" },
+                    f.root_key
+                ));
+                continue;
+            }
         };
         let (moved, said) = crate::features::move_locked(o, &f, &keys, mv, actor).await?;
         if !moved.is_empty() {
@@ -1292,7 +1314,7 @@ async fn adopt(
     o: &Orchestrator,
     lanes: &Lanes,
     today: NaiveDate,
-    clocks: &[(Clock, usize)],
+    clocks: &[(Clock, i64)],
 ) -> Result<()> {
     let adopted: Vec<(i64, String, String, String)> = sqlx::query_as(
         "update roadmap_items i set task_id = l.task_id, state = 'started',
@@ -1332,18 +1354,18 @@ async fn adopt(
 }
 
 /// A cell from today's first window as its day and window.
-fn window_of(today: NaiveDate, cell: usize, per_day: usize) -> (NaiveDate, i32) {
-    let per_day = per_day.max(1);
+fn window_of(today: NaiveDate, cell: i64, per_day: usize) -> (NaiveDate, i32) {
+    let per_day = per_day.max(1) as i64;
     (
-        today + chrono::Duration::days((cell / per_day) as i64),
-        (cell % per_day) as i32,
+        today + chrono::Duration::days(cell.div_euclid(per_day)),
+        cell.rem_euclid(per_day) as i32,
     )
 }
 
 /// The window `cell` (from today's first) as people read it: `Tue 24 Nov 12:00`.
 fn when(cfg: &RoadmapConfig, today: NaiveDate, cell: usize) -> String {
     let per_day = cfg.sessions.len().max(1);
-    let (day, s) = window_of(today, cell, per_day);
+    let (day, s) = window_of(today, cell as i64, per_day);
     let m = cfg.sessions[s as usize];
     format!("{} {:02}:{:02}", day.format("%a %-d %b"), m / 60, m % 60)
 }
@@ -1492,7 +1514,7 @@ async fn start_due(
     lanes: &Lanes,
     horizons: &Horizons,
     today: NaiveDate,
-    clocks: &[(Clock, usize)],
+    clocks: &[(Clock, i64)],
 ) -> Result<()> {
     let list = items(o).await?;
     for (idx, lane) in lanes.lanes.iter().enumerate() {
@@ -1508,7 +1530,7 @@ async fn start_due(
             let Some(first) = pieces.first() else {
                 continue;
             };
-            if first.cell > now {
+            if !due(first.cell, now) {
                 continue;
             }
             let Some(i) = list.iter().find(|i| i.id == id && i.state == "approved") else {
@@ -1998,7 +2020,8 @@ pub fn on_link(o: &Arc<Orchestrator>, l: &crate::links::LinkRow) {
             }
         };
         let ids: Vec<i64> = match sqlx::query_scalar(
-            "select id from roadmap_items where task_id = $1 and jira_review_at is null",
+            "select id from roadmap_items
+              where task_id = $1 and jira_review_at is null and sprint_id is null",
         )
         .bind(&task_id)
         .fetch_all(&o.db)
@@ -2039,7 +2062,17 @@ pub async fn board_json(o: &Orchestrator) -> Result<Value> {
     let horizons = horizons(o).await?;
     let (today, clocks) = lane_clocks(o, &lanes).await?;
     let per_day = lanes.lanes[0].per_day();
-    let (clock, now) = clocks[0];
+    // The clock as a day of `days` and a window: yesterday's last window still running past
+    // midnight is shown as today's first to come (nothing of today is open yet), and after today's
+    // last window has closed the next is tomorrow's first (`day` 1).
+    let now_json = |c: Clock, n: i64, pd: usize| {
+        if n < 0 {
+            json!({"day": 0, "session": 0, "open": false})
+        } else {
+            let pd = pd.max(1) as i64;
+            json!({"day": n / pd, "session": n % pd, "open": c.open})
+        }
+    };
     let list: Vec<ItemRow> = items(o)
         .await?
         .into_iter()
@@ -2119,6 +2152,10 @@ pub async fn board_json(o: &Orchestrator) -> Result<Value> {
                 "approved": i.approved_at.is_some(),
                 // Placed by hand, in a window still to come.
                 "pinned": i.state != "started" && settled_at.is_some(),
+                // The day the owner placed it on, whenever they did: one past its project's days
+                // is shown as placed there rather than as finding no room.
+                "pinned_on": i.plan_on.filter(|_| i.plan_session.is_some())
+                    .map(|d| d.format("%Y-%m-%d").to_string()),
                 // Exactly what the server's plan takes, so the page's board agrees with it.
                 "on_board": planned(i), "plan_usage": plan_usage(i),
                 "start_error": i.start_error,
@@ -2157,17 +2194,16 @@ pub async fn board_json(o: &Orchestrator) -> Result<Value> {
         "sessions": cfg.sessions.iter().map(|m| format!("{:02}:{:02}", m / 60, m % 60)).collect::<Vec<_>>(),
         "window_minutes": cfg.window_minutes,
         "limit": LIMIT,
-        "now": {"day": now / per_day.max(1), "session": now % per_day.max(1), "open": clock.open},
+        "now": now_json(clocks[0].0, clocks[0].1, per_day),
         // One per Claude account whose projects are on the roadmap (see `Lane`): its windows and
         // where its clock is. The first is Personal's, the same as `sessions` and `now` above.
         "lanes": lanes.lanes.iter().enumerate().map(|(idx, l)| {
             let (c, n) = clocks[idx];
-            let pd = l.per_day();
             json!({
                 "account": l.account, "name": l.name, "label": l.label, "color": l.color,
                 "sessions": l.cfg.sessions.iter().map(|m| format!("{:02}:{:02}", m / 60, m % 60)).collect::<Vec<_>>(),
                 "window_minutes": l.cfg.window_minutes,
-                "now": {"day": n / pd, "session": n % pd, "open": c.open},
+                "now": now_json(c, n, l.per_day()),
             })
         }).collect::<Vec<_>>(),
         // Which lane each project's tickets plan in, for a ticket the page drags in from Jira
@@ -2584,6 +2620,51 @@ mod tests {
     }
 
     #[test]
+    fn yesterdays_window_running_past_midnight_starts_nothing_of_today() {
+        let late = cfg(&[22 * 60], 300);
+        // 01:00: yesterday's 22:00 window is still open.
+        let c = clock(&late, 0, 60);
+        assert_eq!(
+            c,
+            Clock {
+                day: -1,
+                session: 0,
+                open: true
+            }
+        );
+        let now = c.cell(1);
+        assert_eq!(now, -1, "before today's first window, not clamped onto it");
+        let lane = Lane {
+            account: None,
+            name: "personal".into(),
+            label: "Personal".into(),
+            color: "blue".into(),
+            cfg: late,
+        };
+        let horizons = Horizons {
+            days: [("a".to_owned(), 2)].into(),
+            fallback: 7,
+        };
+        let p = plan_items(
+            &[row(1, "a", "approved", 40)],
+            &[],
+            &lane,
+            &horizons,
+            day(14),
+            now,
+            &|_| true,
+        );
+        assert_eq!(p[0].1, vec![Piece { cell: 0, usage: 40 }], "planned today");
+        assert!(!due(0, now), "not started in yesterday's window");
+        assert!(due(0, 0), "started once today's opens");
+        // What is taken as started now started in the window really open: yesterday's.
+        assert_eq!(window_of(day(14), now, 1), (day(13), 0));
+        // After today's last window has closed, the clock is at tomorrow's first.
+        let after = clock(&cfg(&[7 * 60, 12 * 60], 120), 0, 23 * 60);
+        assert_eq!(after.cell(2), 2);
+    }
+
+    #[test]
     fn a_window_is_checked_against_the_projects_days() {
         let today = day(14);
         assert!(check_window(day(14), 1, today, 7, 3, 1).is_ok());
@@ -2619,6 +2700,7 @@ mod tests {
         let c = cfg(&[7 * 60, 12 * 60, 17 * 60], 300);
         assert_eq!(when(&c, day(14), 4), "Tue 15 Dec 12:00");
         assert_eq!(window_of(day(14), 4, 3), (day(15), 1));
+        assert_eq!(window_of(day(14), -1, 3), (day(13), 2));
     }
 
     /// The migration that moved the roadmap from the fleet's sprints to days (0052) touches the
@@ -2670,9 +2752,9 @@ mod tests {
                     ('p2', 'Two', 'T'), ('p3', 'Three', null)",
             // An old sprint, the current one, and the next.
             "insert into sprints (id, starts_on, ends_on) values
-                (1, current_date - 17, current_date - 3),
-                (2, current_date - 3, current_date + 11),
-                (3, current_date + 11, current_date + 25)",
+                (1, (now() at time zone 'Europe/Kyiv')::date - 17, (now() at time zone 'Europe/Kyiv')::date - 3),
+                (2, (now() at time zone 'Europe/Kyiv')::date - 3, (now() at time zone 'Europe/Kyiv')::date + 11),
+                (3, (now() at time zone 'Europe/Kyiv')::date + 11, (now() at time zone 'Europe/Kyiv')::date + 25)",
             "insert into roadmap_items (id, sprint_id, project, jira_key, title, state,
                                         pinned_day, pinned_session) values
                 (1, 2, 'p1', 'K-1', 'in both', 'new', null, null),
@@ -2683,6 +2765,18 @@ mod tests {
                 (6, 2, 'p1', 'K-5', 'started later', 'new', null, null),
                 (7, 3, 'p1', 'K-5', 'started later', 'started', null, null)",
             "insert into human_items (kind, payload) values ('sprint_plan', '{}')",
+            // A feature approved a week ago: its plan's later sprints are 14 days each from the
+            // one current then.
+            "insert into tasks (id, project, title, brief, status)
+             values ('p1-K-9', 'p1', 'Feature', '', 'waiting')",
+            "insert into features (task_id, project, root_key, state, approved_sprint_start)
+             values ('p1-K-9', 'p1', 'K-9', 'active', (now() at time zone 'Europe/Kyiv')::date - 7)",
+            "insert into feature_members (feature_task, project, jira_key, mine, sprint_target,
+                                          state, sprint_pin) values
+                ('p1-K-9', 'p1', 'K-10', true, 2, 'planned', null),
+                ('p1-K-9', 'p1', 'K-11', true, 0, 'held', null),
+                ('p1-K-9', 'p1', 'K-12', true, 2, 'planned', (now() at time zone 'Europe/Kyiv')::date + 5),
+                ('p1-K-9', 'p1', 'K-13', true, 2, 'built', null)",
         ] {
             sqlx::query(q).execute(&db).await.unwrap();
         }
@@ -2695,20 +2789,21 @@ mod tests {
         .fetch_all(&db)
         .await
         .unwrap();
-        let today: NaiveDate = sqlx::query_scalar("select current_date")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+        let today: NaiveDate =
+            sqlx::query_scalar("select (now() at time zone 'Europe/Kyiv')::date")
+                .fetch_one(&db)
+                .await
+                .unwrap();
         let d = |n: i64| today + chrono::Duration::days(n);
         assert_eq!(
             live,
             vec![
-                ("K-1".into(), 1, None, None),
+                ("K-1".into(), 2, Some(d(11 + 2)), Some(1)),
                 ("K-2".into(), 3, Some(d(11 + 2)), Some(1)),
                 ("K-4".into(), 5, Some(d(-3 + 5)), Some(0)),
                 ("K-5".into(), 7, None, None),
             ],
-            "the current sprint's row, else the next's; the started one first"
+            "the started one first, then an approved one, then the current sprint's"
         );
         let kept: Vec<(i64, Option<i32>)> = sqlx::query_as(
             "select id, sprint_id from roadmap_items where sprint_id is not null order by id",
@@ -2716,7 +2811,23 @@ mod tests {
         .fetch_all(&db)
         .await
         .unwrap();
-        assert_eq!(kept, vec![(2, Some(3)), (4, Some(1)), (6, Some(2))]);
+        assert_eq!(kept, vec![(1, Some(2)), (4, Some(1)), (6, Some(2))]);
+        // A feature's later sprints are days it waits for; the owner's pin wins, and one that is
+        // built, or due already, waits for nothing.
+        let waits: Vec<(String, Option<NaiveDate>)> =
+            sqlx::query_as("select jira_key, not_before from feature_members order by jira_key")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(
+            waits,
+            vec![
+                ("K-10".into(), Some(d(-7 + 28))),
+                ("K-11".into(), None),
+                ("K-12".into(), Some(d(5))),
+                ("K-13".into(), None),
+            ]
+        );
         let days: Vec<(String, Option<i32>)> =
             sqlx::query_as("select slug, roadmap_days from projects order by slug")
                 .fetch_all(&db)

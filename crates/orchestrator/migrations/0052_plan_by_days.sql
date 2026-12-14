@@ -16,13 +16,19 @@
 -- 1. projects with a Jira and rows on the roadmap plan 7 days ahead; every other project's
 --    planning is off;
 -- 2. each ticket's row in an open fleet sprint (the current one or a later one) becomes its live
---    row: the started one if one started, else the current sprint's, else the newest; a placement
+--    row: the started one if one started, else one the owner approved (or a feature holds), else
+--    the current sprint's, else the newest; a placement
 --    by hand (`pinned_day`, `pinned_session`) becomes a date and a window. Where a row started is
 --    worked out when it is read, from `started_at` in the fleet's own windows, since the window
 --    count is configuration (`FLEET_ROADMAP_SESSIONS`) this file cannot know. Rows of sprints
 --    that are over, and the other rows of a ticket that had two, stay as they were: history;
--- 3. a feature's ticket the owner moved into a later sprint waits for that sprint's first day;
+-- 3. a feature's ticket the owner moved into a later sprint waits for that sprint's first day,
+--    and one its plan put in a later sprint (and nobody moved) waits for that sprint's first day,
+--    counted in 14-day sprints from the sprint its plan was approved in;
 -- 4. open sprint plan cards are withdrawn: the owner plans tickets on the roadmap page now.
+--
+-- "Today" is the fleet's own day, in Europe/Kyiv: the zone is configuration (`FLEET_TIMEZONE`),
+-- which a migration cannot read, and this is the zone the fleet runs in.
 
 alter table projects add column roadmap_days integer;
 comment on column projects.roadmap_days is
@@ -45,9 +51,10 @@ update projects p set roadmap_days = 7
 with live as (
     select distinct on (r.jira_key) r.id, s.starts_on
       from roadmap_items r join sprints s on s.id = r.sprint_id
-     where s.ends_on > current_date
-     order by r.jira_key, (r.state = 'started') desc, (s.starts_on <= current_date) desc,
-              s.starts_on desc, r.id desc
+     where s.ends_on > (now() at time zone 'Europe/Kyiv')::date
+     order by r.jira_key, (r.state = 'started') desc, (r.state in ('approved', 'held')) desc,
+              (s.starts_on <= (now() at time zone 'Europe/Kyiv')::date) desc, s.starts_on desc,
+              r.id desc
 )
 update roadmap_items r
    set sprint_id = null,
@@ -62,8 +69,16 @@ create unique index roadmap_items_live on roadmap_items (jira_key) where sprint_
 
 -- 3.
 update feature_members set not_before = sprint_pin
- where sprint_pin is not null and sprint_pin > current_date
+ where sprint_pin is not null and sprint_pin > (now() at time zone 'Europe/Kyiv')::date
    and state not in ('done', 'dropped');
+update feature_members m
+   set not_before = (f.approved_sprint_start + m.sprint_target * 14)::date
+  from features f
+ where f.task_id = m.feature_task and m.not_before is null
+   and f.approved_sprint_start is not null and m.sprint_target is not null
+   and (f.approved_sprint_start + m.sprint_target * 14)::date
+       > (now() at time zone 'Europe/Kyiv')::date
+   and m.state not in ('done', 'dropped', 'built', 'started');
 
 -- 4.
 update human_items

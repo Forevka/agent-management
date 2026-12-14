@@ -10,8 +10,8 @@ below is one release. How to add to this file is in `CLAUDE.md`
 - **The roadmap plans by days, per project, instead of in the fleet's own two-week sprints.**
   - Each project has a **Planning** setting on its page: Off, or Rolling N days (1–60). Off: none
     of its Jira tickets are suggested, and nothing of it can be planned; a feature in it still
-    runs its tickets, since you started it on purpose. Switched on without a number, a project
-    plans `FLEET_ROADMAP_DAYS` ahead (new, default 7).
+    runs its tickets, since you started it on purpose. `FLEET_ROADMAP_DAYS` (new, default 7) is
+    the number of days the setting starts at when you switch a project on.
   - Your tickets in a planning project's active and future Jira sprints show on the roadmap as
     **suggestions**. There is no approval card any more: you plan a ticket (wherever the plan puts
     it, or dragged onto a day's window within its project's days) and it starts when its window
@@ -24,7 +24,8 @@ below is one release. How to add to this file is in `CLAUDE.md`
     `parallel` and the project's agent cap, and not before the day you set for it, if you set one
     (**Not before…** on the feature's page, or by planning it onto a day from the roadmap);
     **Start now** still releases it at once. A wave names no sprint: a plan stored with one still
-    reads, and the sprint is dropped.
+    reads, and the sprint is dropped. Tickets that were planned for a later fleet sprint (by you,
+    or by their feature's plan) keep that sprint's first day as their not-before day.
   - Old `S-n` codes still read, as over. `FLEET_ROADMAP_SPRINT_DAYS` and `FLEET_ROADMAP_START` are
     no longer used (the orchestrator says so in its log when they are set).
 - **Migration 0052** adds `projects.roadmap_days`, `roadmap_items.plan_on`, `plan_session`,
@@ -32,14 +33,17 @@ below is one release. How to add to this file is in `CLAUDE.md`
   `not null` on `roadmap_items.sprint_id`, and adds a unique index for one live row
   (`sprint_id` null) per ticket. It changes existing rows: projects with a Jira and rows on the
   roadmap plan 7 days ahead (every other project's planning is off); each ticket's row in the
-  current or a later fleet sprint becomes its live row (the started one first, else the current
-  sprint's, else the newest), with a placement by hand turned into its date and window; a
-  feature's ticket the owner moved into a later sprint waits for that sprint's first day; and open
-  sprint plan cards are withdrawn. Rows of past sprints stay as history. **Dry-run it against a
+  current or a later fleet sprint becomes its live row (the started one first, then one you
+  approved or a feature holds, then the current sprint's, then the newest), with a placement by
+  hand turned into its date and window; a feature's ticket you moved into a later sprint, or its
+  plan put in one, waits for that sprint's first day (counted in 14-day sprints from the one its
+  plan was approved in); and open sprint plan cards are withdrawn. "Today" is the day in
+  Europe/Kyiv. Rows of past sprints stay as history. **Dry-run it against a
   copy of the live database before merging.**
-- **After a rollback** the previous release does not see the live rows: its own sync suggests
-  your tickets again in its sprint, and nothing starts until you approve them again on its card.
-  A ticket that started under this release is not moved to In Review by it.
+- **After a rollback** the previous release does not see the live rows. It carries tickets you
+  added by hand back into its sprint as approved, so they may start without a new approval; your
+  own Jira tickets come back as suggestions, waiting for its card. A ticket that started under
+  this release is not moved to In Review by it.
 
 ## v0.2.56 — 2026-12-13
 

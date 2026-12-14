@@ -1704,11 +1704,18 @@ async fn project_act(
         .await?;
         return Ok(Json(json!({"done": done})));
     }
-    // How many days ahead the roadmap plans it (`days`, 1 to 60), or null for off: the owner's.
+    // How many days ahead the roadmap plans it (`days`, 1 to 60; null or 0 for off; required):
+    // the owner's.
     if a.op == "planning" {
-        let days = match &a.body["days"] {
-            Value::Null => None,
-            v => Some(v.as_i64().filter(|d| *d >= 0).ok_or_else(|| {
+        let days = match a.body.get("days") {
+            None => {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "days is required: a number of days ahead (1 to 60), or null for off".into(),
+                ));
+            }
+            Some(Value::Null) => None,
+            Some(v) => Some(v.as_i64().filter(|d| *d >= 0).ok_or_else(|| {
                 ApiError(
                     StatusCode::BAD_REQUEST,
                     "days is a number of days ahead, or null for off".into(),

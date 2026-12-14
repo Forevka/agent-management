@@ -4207,6 +4207,13 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     )
     .await;
     assert_eq!(status, 400, "a project plans 1 to 60 days ahead");
+    let (status, _) = api_post_status(
+        o,
+        "/api/projects/road",
+        json!({"op": "planning", "body": {}}),
+    )
+    .await;
+    assert_eq!(status, 400, "how many days is said, or null for off");
     let said = api_post(
         o,
         "/api/projects/road",
@@ -4216,6 +4223,7 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     assert!(said["done"].as_str().unwrap().contains("7 days"), "{said}");
     let shown = api_get(o, "/api/projects/road").await;
     assert_eq!(shown["project"]["roadmap_days"], 7, "{shown}");
+    assert_eq!(shown["project"]["roadmap_default_days"], 7, "{shown}");
     let report = crate::roadmap::sync(o).await.unwrap();
     // ROAD-1, 2, 4, 5 and next sprint's 6; not the epic, not someone else's ROAD-7.
     assert_eq!(report["projects"]["road"]["tickets"], json!(5), "{report}");
@@ -4494,6 +4502,11 @@ async fn roadmap_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     assert_eq!(
         item(&board, "ROAD-6")["at"],
         json!({"day": 3, "session": 0}),
+        "{board}"
+    );
+    assert_eq!(
+        item(&board, "ROAD-6")["pinned_on"],
+        json!(date(3)),
         "{board}"
     );
     // A day past the project's seven, or one gone by, is refused before anything changes.
@@ -14871,6 +14884,34 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     crate::roadmap::tick(o).await.unwrap();
     assert_eq!(member_state().await, "held", "its day has not come");
     assert_eq!(open_row().await.as_deref(), Some("held"));
+    // Planning it in bulk from the roadmap (no window), or adding it from the Jira page, leaves
+    // what the owner set on the feature's page alone: it is on its feature's plan already.
+    let member_set = || async {
+        sqlx::query_as::<_, (Option<chrono::NaiveDate>, bool)>(
+            "select not_before, start_now from feature_members
+              where feature_task = $1 and jira_key = $2",
+        )
+        .bind(&task_id)
+        .bind(mine2)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let bulk = json!({"op": "plan", "body": {"tickets": [{"project": "demo", "key": mine2}]}});
+    let (_, bulked) = api_post_status(o, "/api/roadmap", bulk.clone()).await;
+    assert!(bulked.to_string().contains("plan already"), "{bulked}");
+    let (_, bulked) = api_post_status(
+        o,
+        "/api/jira",
+        json!({"op": "roadmap_add", "body": {"project": "demo", "key": mine2}}),
+    )
+    .await;
+    assert!(bulked.to_string().contains("plan already"), "{bulked}");
+    assert_eq!(
+        member_set().await,
+        (Some(today + chrono::Duration::days(2)), false),
+        "its day stays"
+    );
     if first.3.is_none() {
         let first_row: String = sqlx::query_scalar(
             "select state from roadmap_items where feature_task = $1 and jira_key = $2",
@@ -14902,7 +14943,9 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap();
     assert_eq!(placed_on, None, "{placed_on:?}");
-    // Started in its window: stopped, so its node's slot is free for what follows.
+    let (_, bulked) = api_post_status(o, "/api/roadmap", bulk.clone()).await;
+    assert!(bulked.to_string().contains("plan already"), "{bulked}");
+    assert!(member_set().await.1, "Start now stays after a bulk plan"); // Started in its window: stopped, so its node's slot is free for what follows.
     let second_task: Option<String> = sqlx::query_scalar(
         "select task_id from roadmap_items where feature_task = $1 and jira_key = $2 and task_id is not null",
     )

@@ -243,15 +243,15 @@ impl JiraConfig {
 /// The roadmap's calendar (see `roadmap`): days from today, each cut into Claude usage windows
 /// that start at `sessions` (local time in `secretary.timezone`) and last `window_minutes`. What
 /// one window can take is 100 (percent of its usage limit). How many days ahead a project plans is
-/// its own setting (`projects.roadmap_days`); `days` is what a project switched on starts with.
+/// its own setting (`projects.roadmap_days`); `days` is what that setting starts at.
 #[derive(Debug, Clone)]
 pub struct RoadmapConfig {
     /// Off: no Jira is read for it and nothing starts on its own. On by default; it does nothing
     /// for a project without a Jira key or with planning off, and nothing anywhere until the owner
     /// plans a ticket.
     pub enabled: bool,
-    /// `FLEET_ROADMAP_DAYS`: the horizon a project gets when the owner switches its planning on
-    /// without saying how far.
+    /// `FLEET_ROADMAP_DAYS`: what a project's Planning setting starts at when the owner switches
+    /// it on (the project JSON's `roadmap_default_days`).
     pub days: i64,
     /// Window start times, as minutes after local midnight, ascending.
     pub sessions: Vec<u32>,

@@ -715,7 +715,7 @@ are local times in `FLEET_TIMEZONE`:
 
 ```sh
 FLEET_ROADMAP=1                          # 0 turns it off
-FLEET_ROADMAP_DAYS=7                     # days ahead for a project switched on
+FLEET_ROADMAP_DAYS=7                     # what Planning starts at when switched on
 FLEET_ROADMAP_SESSIONS=07:00,12:00,17:00 # when windows open
 FLEET_ROADMAP_WINDOW_MINUTES=300         # how long each lasts
 FLEET_ROADMAP_SYNC_MINUTES=15

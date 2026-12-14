@@ -3143,6 +3143,8 @@ pub(crate) async fn project_json(o: &Orchestrator, slug: &str) -> Result<Value> 
         "plan_gate": p.plan_gate,
         // How many days ahead the roadmap plans it (`roadmap`); null: planning off. The owner's.
         "roadmap_days": jira.3.filter(|d| *d > 0),
+        // What the Planning field starts at when the owner switches it on (`FLEET_ROADMAP_DAYS`).
+        "roadmap_default_days": o.cfg.roadmap.days,
         // Where its code lives, for nodes it is assigned to that clone it; only the owner sets it.
         "repo_url": p.repo_url,
         // The nodes it is assigned to and how it stands there; a node's words framed as data.
