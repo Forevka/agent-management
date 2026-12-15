@@ -95,6 +95,9 @@ pub trait Chat: Send + Sync + 'static {
     async fn typing(&self, from: From, topic: Option<i64>) -> Result<()>;
     async fn edit(&self, from: From, message_id: i64, html: &str, keyboard: Keyboard)
     -> Result<()>;
+    /// Replaces only a message's buttons (an empty keyboard removes them), leaving its text: a
+    /// tick on a pick-several question redraws the boxes and nothing else.
+    async fn edit_keyboard(&self, from: From, message_id: i64, keyboard: Keyboard) -> Result<()>;
     async fn send_file(
         &self,
         from: From,
@@ -180,6 +183,10 @@ pub mod fake {
             from: From,
             id: i64,
             html: String,
+            keyboard: Keyboard,
+        },
+        EditKeyboard {
+            id: i64,
             keyboard: Keyboard,
         },
         React(i64, String),
@@ -322,6 +329,13 @@ pub mod fake {
                 html: html.into(),
                 keyboard,
             });
+            Ok(())
+        }
+        async fn edit_keyboard(&self, _from: From, id: i64, keyboard: Keyboard) -> Result<()> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::EditKeyboard { id, keyboard });
             Ok(())
         }
         async fn send_file(

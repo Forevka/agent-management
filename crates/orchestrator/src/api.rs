@@ -1497,6 +1497,39 @@ async fn item_answer(
         (_, "revise") => Some(Answer::Revise(
             s(&a.body, "feedback").context("write feedback to request changes")?,
         )),
+        // A pick-several question (`ask --multi`): the options ticked, by their place.
+        ("ask", "answer") if a.body["choices"].is_array() => {
+            let picks: Vec<usize> = a.body["choices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|c| c as usize)
+                .collect();
+            if picks.is_empty() {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "tick at least one option".into(),
+                ));
+            }
+            // Only a question that asked for several takes several, words or not.
+            if picks.len() > 1 && it.payload.0["multi"] != true {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "this question takes one option".into(),
+                ));
+            }
+            // With details of the owner's own, one answer: the picks first, then their words.
+            Some(match s(&a.body, "text") {
+                Some(t) => Answer::Text(format!(
+                    "{} — {}",
+                    human::picks_text(&it.payload.0, &picks)
+                        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?,
+                    t.trim()
+                )),
+                None => Answer::Picks(picks),
+            })
+        }
         ("ask", "answer") => Some(match (s(&a.body, "text"), a.body["choice"].as_u64()) {
             // An option with details of the owner's own: one answer, the option's words first,
             // as an `AskUserQuestion` pick with details reads (`human::question_answers`).

@@ -44,6 +44,9 @@ anything else goes to Claude Code's safety check, which refuses creating things 
     prose leave them nothing to tap, so the command refuses a question without them.
   - `--open` only for a question that only words can answer ("Which endpoints must the export
     cover?").
+  - `--multi` when more than one option can apply ("Which environments should get the fix?"
+    with `--option dev --option stage --option prod`, 2-8): the human ticks the ones that apply
+    and submits, and the answer lists every one they picked (`Picked "dev", "stage"`).
   - It returns at once with an id (`Q-12`).
   - The answer arrives later as a new message starting with `[Answer to Q-12 ...]`.
   - Keep working on whatever does not depend on the answer; if nothing is left, end your turn.
@@ -377,6 +380,11 @@ const BRAIN: &str = r#"
 ## Orchestration (you are the orchestrator)
 
 - `fleet agent reply "text"`: answer the owner in General (short, plain text), or with `--project <slug>` in that project's "needs you" topic when they wrote to you there.
+  - When your message asks them to decide, give the choices as buttons, one `--option` each (2-8,
+    your recommendation first): `fleet agent reply "Merge F-41 now or wait for CI?" --option "Merge
+    now" --option "Wait for CI"`. Add `--multi` when several can apply: they tick and submit. Their
+    pick comes back as their message, `[Message from the owner, by tapping on your message with
+    choices] Picked "Merge now"`, with your message quoted. They may still write instead.
 - `fleet agent projects`, `fleet agent agents [--project p]`,
   `fleet agent tasks [--project p] [--status running]`
 - `fleet agent tasks --search "maestro F-7" [--archived]`: find a task across projects; every word

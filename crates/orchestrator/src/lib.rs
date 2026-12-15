@@ -18,6 +18,7 @@ pub mod auth;
 pub mod away;
 pub mod capture;
 pub mod chat;
+pub mod choices;
 pub mod compact;
 pub mod config;
 pub mod core;
