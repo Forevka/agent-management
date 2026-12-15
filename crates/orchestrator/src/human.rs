@@ -320,14 +320,79 @@ async fn announce_with(
     let task_ref = task
         .map(|t| format!(" · <b>{}</b>", esc(&t.id)))
         .unwrap_or_default();
+    let (html, keyboard) = card(row, &task_ref)?;
+    // An agent's request can be snoozed or closed from its card (see `snooze`).
+    let mut keyboard = keyboard;
+    if crate::snooze::snoozable(row) {
+        keyboard.push(crate::snooze::buttons(row));
+    }
+    // Plan and question pages need a magic link; replace the placeholder now that we have the id.
+    let keyboard = with_links(o, row.id, keyboard).await?;
+    // A reply draft answers the owner in the Inbox, where they asked for it; everything else is
+    // in its project's "needs you" (the fleet's own project's, for what has none).
+    let topic = if row.kind == "reply" {
+        crate::topics::inbox(o).await?
+    } else {
+        tasks::needs_you(o, row.project.as_deref().unwrap_or(&o.cfg.brain_project)).await?
+    };
+    // What needs the owner sounds ("needs you"), and so does the draft they are waiting for;
+    // an FYI item does not.
+    let notify = if !quiet && (row.blocking || row.kind == "reply") {
+        Notify::Sound
+    } else {
+        Notify::Silent
+    };
+    let msg = o
+        .chat
+        .send(
+            From::Orchestrator,
+            Some(topic),
+            &html,
+            keyboard,
+            None,
+            notify,
+        )
+        .await?;
+    let state: String =
+        sqlx::query_scalar("update human_items set tg_msg = $2 where id = $1 returning state")
+            .bind(row.id)
+            .bind(msg)
+            .fetch_one(&o.db)
+            .await?;
+    settle_late_copy(o, row.id, msg, &state).await;
+    Ok(())
+}
+
+/// What an item's card says and the buttons it carries (before the snooze row and the web
+/// links): posted by [`announce`], and redrawn when the owner ticks an option of a pick-several
+/// question ([`pick_button`]).
+fn card(row: &HumanItemRow, task_ref: &str) -> Result<(String, Keyboard)> {
     let p = &row.payload.0;
-    let (html, keyboard): (String, Keyboard) = match row.kind.as_str() {
+    Ok(match row.kind.as_str() {
         "ask" => {
             let q = p["question"].as_str().unwrap_or_default();
             let options: Vec<&str> = p["options"]
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
+            // Pick several (`ask --multi`): each option a box to tick, then Submit.
+            if is_multi_ask(row) {
+                let picked = row.picked.clone().unwrap_or_default();
+                let kb = crate::choices::tick_rows(
+                    &options,
+                    &picked,
+                    |i| format!("h|{}|t{i}", row.id),
+                    format!("h|{}|s", row.id),
+                );
+                return Ok((
+                    format!(
+                        "❓ <b>Q-{}</b>{task_ref}\n{}\n<i>Tick every one that applies, then Submit; or reply to this message in your own words.</i>",
+                        row.id,
+                        esc(q)
+                    ),
+                    kb,
+                ));
+            }
             let kb = options
                 .iter()
                 .enumerate()
@@ -362,6 +427,24 @@ async fn announce_with(
                 "Answer on the web",
                 link_placeholder(row.id),
             )]];
+            // A single multiple-choice question is ticked right in Telegram, then submitted.
+            if is_multi_question(row) {
+                let labels: Vec<&str> = qs[0]["options"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|o| o["label"].as_str().unwrap_or("?"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let picked = row.picked.clone().unwrap_or_default();
+                kb.extend(crate::choices::tick_rows(
+                    &labels,
+                    &picked,
+                    |i| format!("q|{}|t{i}", row.id),
+                    format!("q|{}|s", row.id),
+                ));
+            }
             // A single single-choice question can be answered right in Telegram.
             if qs.len() == 1 && !qs[0]["multiSelect"].as_bool().unwrap_or(false) {
                 for (i, opt) in qs[0]["options"]
@@ -514,47 +597,152 @@ async fn announce_with(
             ]],
         ),
         other => bail!("unknown item kind {other}"),
+    })
+}
+
+/// The most options a card offers as boxes to tick: more do not fit a phone's screen, and the web
+/// takes the rest.
+const MAX_TICKS: usize = 8;
+
+/// An agent's pick-several question (`ask --multi`) with options to tick.
+fn is_multi_ask(row: &HumanItemRow) -> bool {
+    let p = &row.payload.0;
+    row.kind == "ask"
+        && p["multi"] == true
+        && p["options"]
+            .as_array()
+            .is_some_and(|a| (2..=MAX_TICKS).contains(&a.len()))
+}
+
+/// One `AskUserQuestion` that takes several options, few enough to tick in Telegram. Several
+/// questions on one card are answered on the web.
+fn is_multi_question(row: &HumanItemRow) -> bool {
+    let qs = &shown(&row.payload.0)["questions"];
+    row.kind == "question"
+        && qs.as_array().is_some_and(|a| a.len() == 1)
+        && qs[0]["multiSelect"] == true
+        && qs[0]["options"]
+            .as_array()
+            .is_some_and(|a| (1..=MAX_TICKS).contains(&a.len()))
+}
+
+/// How many options a pick-several card offers.
+fn tick_count(row: &HumanItemRow) -> usize {
+    let options = if row.kind == "ask" {
+        &row.payload.0["options"]
+    } else {
+        &shown(&row.payload.0)["questions"][0]["options"]
     };
-    // An agent's request can be snoozed or closed from its card (see `snooze`).
-    let mut keyboard = keyboard;
+    options.as_array().map_or(0, Vec::len)
+}
+
+/// A card's whole keyboard as it is posted: its own buttons, the snooze row, the web links.
+async fn card_keyboard(o: &Orchestrator, row: &HumanItemRow) -> Result<Keyboard> {
+    let (_, mut kb) = card(row, "")?;
     if crate::snooze::snoozable(row) {
-        keyboard.push(crate::snooze::buttons(row));
+        kb.push(crate::snooze::buttons(row));
     }
-    // Plan and question pages need a magic link; replace the placeholder now that we have the id.
-    let keyboard = with_links(o, row.id, keyboard).await?;
-    // A reply draft answers the owner in the Inbox, where they asked for it; everything else is
-    // in its project's "needs you" (the fleet's own project's, for what has none).
-    let topic = if row.kind == "reply" {
-        crate::topics::inbox(o).await?
-    } else {
-        tasks::needs_you(o, row.project.as_deref().unwrap_or(&o.cfg.brain_project)).await?
+    with_links(o, row.id, kb).await
+}
+
+/// A tick or a Submit on a pick-several card: `h|<id>|t<n>` and `h|<id>|s` for an agent's `ask`,
+/// the same with `q|` for an `AskUserQuestion`. A one-tap answer (`h|<id>|<n>`) is not one.
+pub fn is_pick_button(data: &str) -> bool {
+    let mut parts = data.splitn(3, '|');
+    matches!(parts.next(), Some("h" | "q"))
+        && parts.next().is_some_and(|id| id.parse::<i64>().is_ok())
+        && parts.next().is_some_and(|c| {
+            c == "s"
+                || c.strip_prefix('t')
+                    .is_some_and(|n| n.parse::<usize>().is_ok())
+        })
+}
+
+/// The owner's tick or Submit on a pick-several card. A tick (or an untick) is kept on the item,
+/// in one statement so that two quick taps never lose one another, and redraws the buttons of the
+/// message pressed; Submit answers the item with what is ticked, as the web would.
+pub async fn pick_button(o: &Arc<Orchestrator>, data: &str, msg: Option<i64>) -> Result<String> {
+    let mut parts = data.splitn(3, '|');
+    parts.next();
+    let id: i64 = parts
+        .next()
+        .unwrap_or_default()
+        .parse()
+        .context("bad button")?;
+    let action = parts.next().unwrap_or_default();
+    let row = item(o, id).await?;
+    ensure!(
+        is_multi_ask(&row) || is_multi_question(&row),
+        "Q-{id} is not answered by ticking"
+    );
+    // Submit goes to `answer` whatever the item's state: one its agent closed itself meanwhile
+    // still passes the owner's picks on (`late_answer`), and any other says it is done already.
+    if action != "s" && row.state != "open" {
+        return Ok(format!("Q-{id} is already {}", row.state));
+    }
+    if action == "s" {
+        let mut picked: Vec<usize> = row
+            .picked
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|i| usize::try_from(i).ok())
+            .collect();
+        picked.sort_unstable();
+        picked.dedup();
+        ensure!(
+            !picked.is_empty(),
+            "Tick at least one first, or reply to the message in your own words."
+        );
+        let ans = if row.kind == "ask" {
+            Answer::Picks(picked)
+        } else {
+            let mut m = serde_json::Map::new();
+            m.insert("0".into(), json!(picked));
+            Answer::Questions(m)
+        };
+        return answer(o, id, ans, By::Owner).await;
+    }
+    let n: i32 = action
+        .strip_prefix('t')
+        .and_then(|n| n.parse().ok())
+        .context("bad button")?;
+    ensure!(
+        usize::try_from(n).is_ok_and(|n| n < tick_count(&row)),
+        "no such option"
+    );
+    let row: Option<HumanItemRow> = sqlx::query_as(
+        "update human_items
+            set picked = case when $2 = any(coalesce(picked, '{}'))
+                              then array_remove(picked, $2)
+                              else array_append(coalesce(picked, '{}'), $2) end
+          where id = $1 and state = 'open' returning *",
+    )
+    .bind(id)
+    .bind(n)
+    .fetch_optional(&o.db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(format!("Q-{id} was answered meanwhile"));
     };
-    // What needs the owner sounds ("needs you"), and so does the draft they are waiting for;
-    // an FYI item does not.
-    let notify = if !quiet && (row.blocking || row.kind == "reply") {
-        Notify::Sound
-    } else {
-        Notify::Silent
-    };
-    let msg = o
-        .chat
-        .send(
-            From::Orchestrator,
-            Some(topic),
-            &html,
-            keyboard,
-            None,
-            notify,
-        )
-        .await?;
-    let state: String =
-        sqlx::query_scalar("update human_items set tg_msg = $2 where id = $1 returning state")
-            .bind(row.id)
-            .bind(msg)
-            .fetch_one(&o.db)
-            .await?;
-    settle_late_copy(o, row.id, msg, &state).await;
-    Ok(())
+    // The tick is kept whatever Telegram says: a redraw that fails only leaves the boxes behind,
+    // and Submit reads the ticks from the item.
+    if let Some(m) = msg {
+        let redrawn = match card_keyboard(o, &row).await {
+            Ok(kb) => o.chat.edit_keyboard(From::Orchestrator, m, kb).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = redrawn {
+            tracing::warn!("redrawing Q-{id}'s boxes failed: {e:#}");
+        }
+        // Answered while the boxes were being redrawn (on the web, or closed by its agent): the
+        // retired copy must not get its buttons back from this redraw.
+        if item(o, id).await.is_ok_and(|r| r.state != "open") {
+            let _ = o.chat.edit_keyboard(From::Orchestrator, m, vec![]).await;
+        }
+    }
+    let on = row.picked.as_deref().unwrap_or_default().contains(&n);
+    Ok(if on { "Ticked" } else { "Unticked" }.into())
 }
 
 /// The most characters of a handed-over text a card shows; the rest is on the web, with Copy.
@@ -706,6 +894,8 @@ pub enum Answer {
     /// Picked option `n` (ask / single question) or typed text.
     Choice(usize),
     Text(String),
+    /// Several options of a pick-several `ask` (`ask --multi`), by their place.
+    Picks(Vec<usize>),
     /// Plan approved, optionally with answers to pending questions.
     Approve,
     /// Plan rejected with feedback for the agent.
@@ -1074,6 +1264,15 @@ async fn apply(
                     .context("no such option")?
                     .to_owned(),
                 Answer::Text(t) => t,
+                // Only a question that asked for several takes several.
+                Answer::Picks(picks) => {
+                    ensure!(
+                        p["multi"] == true || picks.len() == 1,
+                        "Q-{} takes one option",
+                        row.id
+                    );
+                    picks_text(p, &picks)?
+                }
                 _ => bail!("answer Q-{} with an option or text", row.id),
             };
             let task = o
@@ -1409,8 +1608,28 @@ fn late_answer(row: &HumanItemRow, ans: &Answer) -> Option<String> {
     match ans {
         Answer::Text(t) => Some(t.clone()),
         Answer::Choice(i) => row.payload.0["options"][*i].as_str().map(str::to_owned),
+        Answer::Picks(picks) => picks_text(&row.payload.0, picks).ok(),
         _ => None,
     }
+}
+
+/// The options of an `ask` picked, as its agent reads them: each label, quoted, in the order the
+/// agent gave them.
+pub(crate) fn picks_text(p: &Value, picks: &[usize]) -> Result<String> {
+    let mut picks = picks.to_vec();
+    picks.sort_unstable();
+    picks.dedup();
+    ensure!(!picks.is_empty(), "pick at least one option");
+    let labels = picks
+        .iter()
+        .map(|i| {
+            p["options"][*i]
+                .as_str()
+                .map(|l| format!("“{l}”"))
+                .with_context(|| format!("there is no option {i}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("Picked {}", labels.join(", ")))
 }
 
 /// The agent's own question (an `ask` of its task), settled another way: the owner told the
@@ -2066,6 +2285,7 @@ mod tests {
             carded_at: None,
             snoozed_until: None,
             reminder_msg: None,
+            picked: None,
         }
     }
 

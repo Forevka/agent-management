@@ -44,6 +44,10 @@ pub enum AgentCmd {
         /// A question only words can answer, with no choices to tap.
         #[arg(long)]
         open: bool,
+        /// The human may pick several of the options (2-8): they tick the ones that apply and
+        /// submit, and you get every one they picked.
+        #[arg(long, conflicts_with = "open")]
+        multi: bool,
     },
     /// Close your own question (Q-12) when it was answered another way: the human wrote to you on
     /// your task's page, or the orchestrator passed their answer on. Otherwise it stays on their board as
@@ -377,6 +381,13 @@ pub enum AgentCmd {
         text: String,
         #[arg(long)]
         project: Option<String>,
+        /// A choice the human taps instead of typing (repeat, 2-8): their pick comes back to you
+        /// as their message.
+        #[arg(long = "option")]
+        options: Vec<String>,
+        /// The human may tick several of the options, then submit.
+        #[arg(long)]
+        multi: bool,
     },
     /// Pass the owner's wishes on to the secretary (e.g. what to ignore, what is a todo).
     SecretaryNote { text: String },
@@ -1250,7 +1261,14 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             options,
             fyi,
             open,
+            multi,
         } => {
+            if multi && !(2..=8).contains(&options.len()) {
+                bail!(
+                    "--multi offers several options to tick: give 2-8, one --option each \
+                     (--option \"Postgres\" --option \"Redis\" --option \"Kafka\")"
+                );
+            }
             // A decision written as prose ("OK to push and open the MR?") left the human a card
             // with nothing to tap (Q-145, Q-146, Q-148): its choices are buttons, or the question
             // says it wants words. Checked here, so nothing changes on the wire or for an older
@@ -1262,10 +1280,13 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
                      first your recommendation); for a question only words can answer, add --open"
                 );
             }
-            (
-                "ask_human",
-                json!({"question": stdin_if_dash(question)?, "options": options, "blocking": !fyi}),
-            )
+            let mut args =
+                json!({"question": stdin_if_dash(question)?, "options": options, "blocking": !fyi});
+            // Only when asked for, so a question of one choice reads on the wire as it always has.
+            if multi {
+                args["multi"] = json!(true);
+            }
+            ("ask_human", args)
         }
         AgentCmd::CloseQuestion { id, note } => ("ask_close", json!({"id": id, "note": note})),
         AgentCmd::Tell { agent, message } => (
@@ -1596,10 +1617,26 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             "triage_propose_order",
             json!({"line": line, "scope": scope, "why": why}),
         ),
-        AgentCmd::Reply { text, project } => (
-            "reply_owner",
-            json!({"text": stdin_if_dash(text)?, "project": project}),
-        ),
+        AgentCmd::Reply {
+            text,
+            project,
+            options,
+            multi,
+        } => {
+            if (multi || !options.is_empty()) && !(2..=8).contains(&options.len()) {
+                bail!(
+                    "a reply with choices gives 2-8 of them, one --option each \
+                     (--option \"Yes, merge it\" --option \"No, wait\")"
+                );
+            }
+            let mut args = json!({"text": stdin_if_dash(text)?, "project": project});
+            // Only when there are some, so a plain reply reads on the wire as it always has.
+            if !options.is_empty() {
+                args["options"] = json!(options);
+                args["multi"] = json!(multi);
+            }
+            ("reply_owner", args)
+        }
         AgentCmd::SecretaryNote { text } => {
             ("secretary_note", json!({"text": stdin_if_dash(text)?}))
         }
@@ -3423,6 +3460,24 @@ mod tests {
         );
         let (_, a) = ask(&["The shed had two coats already.", "--fyi"]).unwrap();
         assert_eq!(a["blocking"], json!(false));
+        // Pick several: 2-8 options, and `multi` on the wire only when asked for.
+        let (_, a) = ask(&["Which?", "--option", "A", "--option", "B", "--multi"]).unwrap();
+        assert_eq!(
+            (a["multi"].clone(), a["options"].clone()),
+            (json!(true), json!(["A", "B"]))
+        );
+        assert!(a.get("multi").is_some());
+        let (_, a) = ask(&["Push?", "--option", "Yes", "--option", "No"]).unwrap();
+        assert!(a.get("multi").is_none());
+        assert!(ask(&["Which?", "--option", "A", "--multi"]).is_err());
+        // The orchestrator's reply with choices to tap.
+        let (t, a) = call(&["reply", "Merge?", "--option", "Yes", "--option", "No"]);
+        assert_eq!(
+            (t, a["options"].clone(), a["multi"].clone()),
+            ("reply_owner", json!(["Yes", "No"]), json!(false))
+        );
+        let (_, a) = call(&["reply", "hi"]);
+        assert_eq!(a, json!({"text": "hi", "project": null}));
         assert_eq!(call(&["tell", "bob", "review pls"]).0, "ask_agent");
         let (t, a) = call(&["memory", "retain", "fact", "--shared"]);
         assert_eq!(

@@ -281,8 +281,14 @@ function Snooze({ item, path, onDone }: { item: ItemT; path: string; onDone: (sa
   )
 }
 
+/// Keyed by the item, so that following a link from one item to another starts the page afresh:
+/// a choice picked, boxes ticked or words written for one item never carry over to the next.
 export default function Item() {
   const { id = '' } = useParams()
+  return <ItemPage key={id} id={id} />
+}
+
+function ItemPage({ id }: { id: string }) {
   const path = `/api/items/${encodeURIComponent(id)}`
   const state = useApi<ItemT>(path)
   const [busy, setBusy] = useState<string | null>(null)
@@ -291,6 +297,7 @@ export default function Item() {
   const [feedback, setFeedback] = useState('')
   const [text, setText] = useState('')
   const [choice, setChoice] = useState<string>('')
+  const [ticked, setTicked] = useState<number[]>([])
   const [answers, setAnswers] = useState<Answers>({})
 
   const send = async (op: string, body: Record<string, unknown> = {}) => {
@@ -402,7 +409,24 @@ export default function Item() {
                   <CardHeader title={<RefText text={str(p.question) || it.summary} />} />
                   <CardContent>
                     <Stack gap="3">
-                      {((p.options as unknown[]) ?? []).length > 0 && (
+                      {/* Pick several (`ask --multi`): every option that applies is ticked. */}
+                      {p.multi === true && (
+                        <Stack gap="2">
+                          {((p.options as unknown[]) ?? []).map((o, i) => (
+                            <Checkbox
+                              key={i}
+                              variant="card"
+                              label={str(o)}
+                              checked={ticked.includes(i)}
+                              onChange={(e) => {
+                                const on = e.currentTarget.checked
+                                setTicked((t) => (on ? [...t.filter((x) => x !== i), i] : t.filter((x) => x !== i)))
+                              }}
+                            />
+                          ))}
+                        </Stack>
+                      )}
+                      {p.multi !== true && ((p.options as unknown[]) ?? []).length > 0 && (
                         <RadioGroup
                           name={`ask-${it.id}`}
                           value={choice}
@@ -415,7 +439,7 @@ export default function Item() {
                       )}
                       <TextArea
                         // With an option picked these are details for it, sent with it.
-                        label={choice !== '' ? 'Add details (optional)' : 'Or answer in your own words'}
+                        label={choice !== '' || ticked.length > 0 ? 'Add details (optional)' : 'Or answer in your own words'}
                         value={text}
                         onChange={(e) => setText(e.currentTarget.value)}
                         minRows={2}
@@ -435,10 +459,11 @@ export default function Item() {
                         void send('answer', {
                           ...(text.trim() ? { text } : {}),
                           ...(choice !== '' ? { choice: Number(choice) } : {}),
+                          ...(ticked.length > 0 ? { choices: [...ticked].sort((a, b) => a - b) } : {}),
                         })
                       }
                       loading={busy === 'answer'}
-                      disabled={!text.trim() && choice === ''}
+                      disabled={!text.trim() && choice === '' && ticked.length === 0}
                     >
                       Send answer
                     </Button>

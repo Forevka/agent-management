@@ -279,6 +279,10 @@ pub struct HumanItemRow {
     /// Its latest reminder (`human::remind`), the one with the snooze buttons.
     #[sqlx(default)]
     pub reminder_msg: Option<i64>,
+    /// The options ticked so far on a pick-several question's card, by their place, until the
+    /// owner presses Submit (`human::pick_button`).
+    #[sqlx(default)]
+    pub picked: Option<Vec<i32>>,
 }
 
 /// Task states. Kept as text in the database so they read well in SQL.

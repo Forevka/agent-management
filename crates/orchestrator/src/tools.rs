@@ -325,6 +325,15 @@ pub(crate) async fn act(
         "ask_human" => {
             let question = args["question"].as_str().context("question required")?;
             let blocking = args["blocking"].as_bool().unwrap_or(true);
+            // Pick several (`ask --multi`): the owner ticks the options that apply, then submits.
+            let multi = args["multi"] == true;
+            if multi {
+                let n = args["options"].as_array().map_or(0, Vec::len);
+                ensure!(
+                    (2..=8).contains(&n),
+                    "a question to pick several from needs 2-8 options, one --option each"
+                );
+            }
             // The same question asked again, in older words, is withdrawn, and so is a call the
             // session moved on from (an `AskUserQuestion` it abandoned): the owner answers the
             // live one instead of guessing which of two identical cards still counts. A question
@@ -351,7 +360,11 @@ pub(crate) async fn act(
                     agent_id: Some(agent.id.clone()),
                     kind: "ask",
                     blocking,
-                    payload: json!({"question": question, "options": args["options"]}),
+                    payload: if multi {
+                        json!({"question": question, "options": args["options"], "multi": true})
+                    } else {
+                        json!({"question": question, "options": args["options"]})
+                    },
                     node_id: None,
                     call_id: None,
                 },
@@ -1745,8 +1758,29 @@ pub(crate) async fn act(
                 Some(p) => Some(tasks::needs_you(o, p).await?),
                 None => None,
             };
+            let options: Vec<String> = args["options"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let multi = args["multi"] == true;
             // The answer the owner is waiting for: it sounds, and ends "typing…".
             o.stop_working(&task.id);
+            // With choices the owner taps (or ticks and submits) instead of typing.
+            if !options.is_empty() || multi {
+                let project = args["project"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty());
+                let id = crate::choices::send(o, topic, project, text, options, multi).await?;
+                return ok(format!(
+                    "sent with buttons; the owner's pick reaches you as their message (choice {id})"
+                ));
+            }
             o.chat
                 .send(
                     From::Orchestrator,

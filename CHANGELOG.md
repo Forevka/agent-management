@@ -7,6 +7,31 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Buttons to tap instead of typing, in Telegram.**
+  - **The orchestrator's own messages can carry choices.**
+    - `fleet agent reply "…" --option A --option B` (2-8 options, in General or with `--project`
+      in its "needs you"): one tap answers. With `--multi` the owner ticks ⬜/✅, and Submit sends
+      what is ticked.
+    - The pick reaches the orchestrator as the owner's message, with its own message quoted.
+    - Once answered, the buttons go and the message says what was picked. Buttons answer for 7
+      days; typing an answer instead works as ever.
+  - **Agents can ask a pick-several question:** `fleet agent ask "…" --option … --option … --multi`
+    (2-8 options).
+    - Its card has boxes to tick and Submit, and the agent gets every option picked
+      (`Picked "dev", "prod"`).
+    - The web page shows checkboxes for it, with room for the owner's own words.
+  - **A single multiple-choice question an agent's Claude asks** (`AskUserQuestion` with
+    `multiSelect`) is ticked and submitted right in Telegram too. Before, it was answered only on
+    the web. Several questions on one card still go to the web.
+- **Migration 0053:** `human_items.picked` (nullable, the ticks before Submit) and a new
+  `owner_choices` table. Both are add-only.
+- **Rollback:** v0.2.57 ignores both. Its buttons for these answer "bad option" or "unknown button",
+  and a typed reply or the web still answers.
+- **Nodes:** they need this release for `ask --multi` and `reply --option`. They update
+  themselves.
+
+## v0.2.57 — 2026-12-14
+
 - **The roadmap plans by days, per project, instead of in the fleet's own two-week sprints.**
   - Each project has a **Planning** setting on its page: Off, or Rolling N days (1–60). Off: none
     of its Jira tickets are suggested, and nothing of it can be planned; a feature in it still

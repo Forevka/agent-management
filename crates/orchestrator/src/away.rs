@@ -185,6 +185,9 @@ impl Chat for Quiet {
     ) -> Result<()> {
         self.inner.edit(from, message_id, html, keyboard).await
     }
+    async fn edit_keyboard(&self, from: From, message_id: i64, keyboard: Keyboard) -> Result<()> {
+        self.inner.edit_keyboard(from, message_id, keyboard).await
+    }
     async fn send_file(
         &self,
         from: From,

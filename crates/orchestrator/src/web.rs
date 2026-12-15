@@ -321,6 +321,7 @@ mod tests {
             carded_at: None,
             snoozed_until: None,
             reminder_msg: None,
+            picked: None,
         }
     }
 

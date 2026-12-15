@@ -8958,6 +8958,434 @@ async fn snooze_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     .await;
 }
 
+/// Buttons the owner taps instead of typing: an agent's pick-several question (`ask --multi`)
+/// ticked, unticked and submitted from its card, an `AskUserQuestion` that takes several answered
+/// the same way, the web's ticks, and the orchestrator's own message with choices (`reply
+/// --option`, one tap and `--multi`), whose pick reaches the brain as the owner's message.
+async fn pick_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    // A session that waits to be written to, with its plan approved. The fake completes its task
+    // on the first answer it hears, which closes what else it asked, so each question that is
+    // answered gets a task of its own.
+    // Before the next one, the last one's session ends, so that Alice is free again and the
+    // project grows no agent for it (later flows count them).
+    let ended = || async move {
+        let open: Vec<TaskRow> = sqlx::query_as(
+            "select * from tasks where project = 'demo' and running and title like 'Ask%'",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap();
+        for t in open {
+            tasks::stop(o, &t, false).await.unwrap();
+            let id = t.id.clone();
+            wait_for("the asking session ends", || async {
+                o.task(&id).await.unwrap().filter(|t| !t.running)
+            })
+            .await;
+        }
+    };
+    let fresh = |title: &'static str| async move {
+        ended().await;
+        let task = tasks::create_task(
+            o,
+            CreateTask {
+                project: "demo".into(),
+                title: title.into(),
+                brief: "live-session: ask the owner and wait.".into(),
+                ticket: None,
+                agent: Some("Alice".into()),
+                new_agent: None,
+                model: None,
+                effort: None,
+            },
+        )
+        .await
+        .unwrap();
+        let id = task.id.clone();
+        wait_for("the session answers its brief", || async {
+            let t = o.task(&id).await.unwrap()?;
+            let answered = events(db, &id).await.iter().any(|e| e["type"] == "result");
+            (t.agent_id.is_some() && t.node_id.is_some() && t.running && answered).then_some(())
+        })
+        .await;
+        let t = o.task(&id).await.unwrap().unwrap();
+        sqlx::query("update tasks set status = 'running', plan_approved = true where id = $1")
+            .bind(&id)
+            .execute(db)
+            .await
+            .unwrap();
+        (id, t.agent_id.unwrap(), t.node_id.unwrap())
+    };
+    let (id, agent, _) = fresh("Ask to pick several").await;
+    let data = |kb: &crate::chat::Keyboard| -> Vec<String> {
+        kb.iter().flatten().filter_map(|b| b.data.clone()).collect()
+    };
+    let texts = |kb: &crate::chat::Keyboard| -> Vec<String> {
+        kb.iter().flatten().map(|b| b.text.clone()).collect()
+    };
+    let redrawn = |msg: i64| {
+        chat.ops
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::EditKeyboard { id, keyboard } if *id == msg => Some(keyboard.clone()),
+                _ => None,
+            })
+    };
+    // The card of an item, posted afresh, and its keyboard.
+    let card = |q: i64| async move {
+        let row = crate::human::item(o, q).await.unwrap();
+        sqlx::query("update human_items set route = null where id = $1")
+            .bind(q)
+            .execute(db)
+            .await
+            .unwrap();
+        crate::human::announce(o, &row, None).await.unwrap();
+        let msg = crate::human::item(o, q).await.unwrap().tg_msg.unwrap();
+        let kb = chat
+            .sent()
+            .into_iter()
+            .find(|(m, ..)| *m == msg)
+            .map(|(.., kb)| kb)
+            .unwrap();
+        (msg, kb)
+    };
+
+    // 1. An agent's pick-several question: boxes, ticked and unticked, then Submit.
+    let e = call_as(
+        o,
+        &agent,
+        &id,
+        "ask_human",
+        json!({"question": "Which?", "options": ["One"], "multi": true, "blocking": true}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("2-8 options"), "{e}");
+    call_as(
+        o,
+        &agent,
+        &id,
+        "ask_human",
+        json!({"question": "Which environments get the fix?",
+               "options": ["dev", "stage", "prod"], "multi": true, "blocking": true}),
+    )
+    .await
+    .unwrap();
+    let q: i64 = sqlx::query_scalar("select max(id) from human_items where task_id = $1")
+        .bind(&id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let (msg, kb) = card(q).await;
+    assert_eq!(
+        data(&kb)[..4],
+        [
+            format!("h|{q}|t0"),
+            format!("h|{q}|t1"),
+            format!("h|{q}|t2"),
+            format!("h|{q}|s")
+        ],
+        "{kb:?}"
+    );
+    assert_eq!(texts(&kb)[..4], ["⬜ dev", "⬜ stage", "⬜ prod", "Submit"]);
+    // Snooze stays the last row.
+    assert_eq!(data(&kb).last(), Some(&format!("z|{q}|nn")));
+    // Submit with nothing ticked is refused, and answers nothing.
+    let e = crate::human::pick_button(o, &format!("h|{q}|s"), Some(msg))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("Tick at least one"), "{e}");
+    for (press, said) in [
+        ("t0", "Ticked"),
+        ("t2", "Ticked"),
+        ("t1", "Ticked"),
+        ("t1", "Unticked"),
+    ] {
+        let r = crate::human::pick_button(o, &format!("h|{q}|{press}"), Some(msg))
+            .await
+            .unwrap();
+        assert_eq!(r, said, "{press}");
+    }
+    let kb = redrawn(msg).expect("the boxes are redrawn");
+    assert_eq!(
+        texts(&kb)[..4],
+        ["✅ dev", "⬜ stage", "✅ prod", "Submit (2)"]
+    );
+    assert!(
+        crate::human::pick_button(o, &format!("h|{q}|t9"), Some(msg))
+            .await
+            .is_err()
+    );
+    let r = crate::human::pick_button(o, &format!("h|{q}|s"), Some(msg))
+        .await
+        .unwrap();
+    assert!(r.contains("Picked “dev”, “prod”"), "{r}");
+    wait_for("the agent hears every pick", || async {
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = $1 and kind = 'in' and data like $2",
+        )
+        .bind(&id)
+        .bind(format!(
+            "[Answer to Q-{q} from the human] Picked “dev”, “prod”%"
+        ))
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    })
+    .await;
+    // Once answered, a tap says so and changes nothing.
+    let r = crate::human::pick_button(o, &format!("h|{q}|t1"), Some(msg))
+        .await
+        .unwrap();
+    assert!(r.contains("already"), "{r}");
+
+    // 2. The web ticks the same way, with details of the owner's own.
+    let (id, agent, _) = fresh("Ask the web to pick several").await;
+    call_as(
+        o,
+        &agent,
+        &id,
+        "ask_human",
+        json!({"question": "Which reviewers?", "options": ["Ann", "Bob", "Cy"],
+               "multi": true, "blocking": true}),
+    )
+    .await
+    .unwrap();
+    let q2: i64 = sqlx::query_scalar("select max(id) from human_items where task_id = $1")
+        .bind(&id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let r = api_post(
+        o,
+        &format!("/api/items/Q-{q2}"),
+        json!({"op": "answer", "body": {"choices": [2, 0], "text": "Cy first"}}),
+    )
+    .await;
+    assert!(
+        r["done"]
+            .to_string()
+            .contains("Picked “Ann”, “Cy” — Cy first"),
+        "{r}"
+    );
+    // A one-choice question takes one pick, however it is sent.
+    let (id, agent, _) = fresh("Ask for one").await;
+    call_as(
+        o,
+        &agent,
+        &id,
+        "ask_human",
+        json!({"question": "Red or blue?", "options": ["Red", "Blue"], "blocking": true}),
+    )
+    .await
+    .unwrap();
+    let q3: i64 = sqlx::query_scalar("select max(id) from human_items where task_id = $1")
+        .bind(&id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let (msg3, kb3) = card(q3).await;
+    let row3 = crate::human::item(o, q3).await.unwrap();
+    assert_eq!(
+        row3.state,
+        "open",
+        "Q-{q3} waits on the owner: {:?} {:?}",
+        row3.answer,
+        sqlx::query_as::<_, (String, Value)>(
+            "select action, detail from audit_log where detail::text like $1 order by id"
+        )
+        .bind(format!("%{q3}%"))
+        .fetch_all(db)
+        .await
+    );
+    assert_eq!(data(&kb3)[..2], [format!("h|{q3}|0"), format!("h|{q3}|1")]);
+    assert!(
+        crate::human::pick_button(o, &format!("h|{q3}|t0"), Some(msg3))
+            .await
+            .is_err()
+    );
+    let r = owner_answer(o, q3, crate::human::Answer::Picks(vec![0, 1])).await;
+    assert!(r.is_err(), "{r:?}");
+    owner_answer(o, q3, crate::human::Answer::Choice(1))
+        .await
+        .unwrap();
+
+    // 3. An `AskUserQuestion` that takes several, answered from its card.
+    let (id, agent, node) = fresh("Ask Claude's question").await;
+    let question = crate::human::create(
+        o,
+        crate::human::NewItem {
+            task: Some(&o.task(&id).await.unwrap().unwrap()),
+            project: None,
+            agent_id: Some(agent.clone()),
+            kind: "question",
+            blocking: true,
+            payload: json!({"tool_name": "AskUserQuestion", "input": {"questions": [{
+                "question": "Which checks?", "header": "Checks", "multiSelect": true,
+                "options": [{"label": "fmt", "description": ""}, {"label": "clippy"},
+                            {"label": "tests"}]}]}}),
+            node_id: Some(node.clone()),
+            call_id: Some("pick-flow-question".into()),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let (qmsg, qkb) = card(question).await;
+    // The web link first, then the boxes and Submit.
+    assert_eq!(
+        data(&qkb)[..4],
+        [
+            format!("q|{question}|t0"),
+            format!("q|{question}|t1"),
+            format!("q|{question}|t2"),
+            format!("q|{question}|s")
+        ],
+        "{qkb:?}"
+    );
+    assert!(qkb[0][0].url.is_some(), "{qkb:?}");
+    for press in ["t2", "t0"] {
+        crate::human::pick_button(o, &format!("q|{question}|{press}"), Some(qmsg))
+            .await
+            .unwrap();
+    }
+    let r = crate::human::pick_button(o, &format!("q|{question}|s"), Some(qmsg))
+        .await
+        .unwrap();
+    assert!(r.contains(&format!("Q-{question}")), "{r}");
+    let answer: Value = sqlx::query_scalar("select answer from human_items where id = $1")
+        .bind(question)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(answer["Which checks?"], "fmt, tests", "{answer}");
+
+    // 4. The orchestrator's own message with choices: one tap answers, and it reaches the brain.
+    let e = call_as(
+        o,
+        crate::model::BRAIN_AGENT,
+        crate::model::BRAIN_TASK,
+        "reply_owner",
+        json!({"text": "Merge?", "options": ["Yes"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("2-8 different options"), "{e}");
+    call_as(
+        o,
+        crate::model::BRAIN_AGENT,
+        crate::model::BRAIN_TASK,
+        "reply_owner",
+        json!({"text": "Merge F-41 now?", "options": ["Merge now", "Wait for CI"]}),
+    )
+    .await
+    .unwrap();
+    let (cid, cmsg): (i64, i64) =
+        sqlx::query_as("select id, tg_msg from owner_choices order by id desc limit 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let (topic, ckb) = chat
+        .sent()
+        .into_iter()
+        .find(|(m, ..)| *m == cmsg)
+        .map(|(_, topic, _, kb)| (topic, kb))
+        .unwrap();
+    assert_eq!(topic, None, "in General");
+    assert_eq!(data(&ckb), [format!("oc|{cid}|0"), format!("oc|{cid}|1")]);
+    let r = crate::choices::button(o, &format!("oc|{cid}|1"), Some(cmsg))
+        .await
+        .unwrap();
+    assert!(r.contains("Wait for CI"), "{r}");
+    assert!(
+        chat.ops.lock().unwrap().iter().any(|op| matches!(op,
+            Op::Edit { id, html, keyboard, .. }
+                if *id == cmsg && html.contains("You picked") && keyboard.is_empty())),
+        "the message says what was picked, and its buttons go"
+    );
+    let heard = |needle: &'static str| async move {
+        wait_for(&format!("the brain hears {needle:?}"), || async {
+            sqlx::query_scalar::<_, String>(
+                "select data from task_events where task_id = $1 and kind = 'in'
+                   and data like '%by tapping on your message with choices%' and data like $2",
+            )
+            .bind(crate::model::BRAIN_TASK)
+            .bind(format!("%{needle}%"))
+            .fetch_optional(db)
+            .await
+            .unwrap()
+        })
+        .await
+    };
+    let said = heard("Picked “Wait for CI”").await;
+    assert!(said.contains("Merge F-41 now?"), "{said}");
+    let r = crate::choices::button(o, &format!("oc|{cid}|0"), Some(cmsg))
+        .await
+        .unwrap();
+    assert_eq!(r, "Already answered.");
+
+    // Pick several, in a project's "needs you".
+    call_as(
+        o,
+        crate::model::BRAIN_AGENT,
+        crate::model::BRAIN_TASK,
+        "reply_owner",
+        json!({"text": "Which go out today?", "project": "demo",
+               "options": ["F-1", "F-2", "F-3"], "multi": true}),
+    )
+    .await
+    .unwrap();
+    let (cid, cmsg): (i64, i64) =
+        sqlx::query_as("select id, tg_msg from owner_choices order by id desc limit 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let needs_you = tasks::needs_you(o, "demo").await.unwrap();
+    let (topic, ckb) = chat
+        .sent()
+        .into_iter()
+        .find(|(m, ..)| *m == cmsg)
+        .map(|(_, topic, _, kb)| (topic, kb))
+        .unwrap();
+    assert_eq!(topic, Some(needs_you));
+    assert_eq!(texts(&ckb), ["⬜ F-1", "⬜ F-2", "⬜ F-3", "Submit"]);
+    let r = crate::choices::button(o, &format!("oc|{cid}|s"), Some(cmsg))
+        .await
+        .unwrap();
+    assert!(r.contains("Tick at least one"), "{r}");
+    for n in [2, 0] {
+        assert_eq!(
+            crate::choices::button(o, &format!("oc|{cid}|{n}"), Some(cmsg))
+                .await
+                .unwrap(),
+            "Ticked"
+        );
+    }
+    assert_eq!(
+        texts(&redrawn(cmsg).unwrap()),
+        ["✅ F-1", "⬜ F-2", "✅ F-3", "Submit (2)"]
+    );
+    let r = crate::choices::button(o, &format!("oc|{cid}|s"), Some(cmsg))
+        .await
+        .unwrap();
+    assert!(r.contains("“F-1”, “F-3”"), "{r}");
+    let said = heard("Picked “F-1”, “F-3”").await;
+    assert!(said.contains("in demo · needs you"), "{said}");
+    assert!(o.task(&id).await.unwrap().is_some());
+    ended().await;
+    // No agent was grown for these questions: Alice took each in turn.
+    let grown: i64 = sqlx::query_scalar(
+        "select count(distinct agent_id) from tasks where project = 'demo' and title like 'Ask%'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(grown, 1, "one agent asked them all");
+}
+
 /// Claude accounts per project (see `accounts`): the owner adds one (the orchestrator may not),
 /// a project's runs sign in with its primary and nothing else, a run cut off by its limit carries
 /// on under the fallback at once and silently, the next run goes back to the primary once it is
@@ -16615,7 +17043,10 @@ async fn topic_cleanup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Fak
         events(db, "brain").await.into_iter().find_map(|e| {
             e["message"]["content"][0]["text"]
                 .as_str()
-                .filter(|t| t.starts_with("got: [Message from the owner in demo · needs you"))
+                .filter(|t| {
+                    t.starts_with("got: [Message from the owner in demo · needs you")
+                        && !t.contains("by tapping on your message")
+                })
                 .map(str::to_owned)
         })
     })
@@ -21382,6 +21813,7 @@ async fn lifecycle() {
     Box::pin(wakeup_flow(&o, &db)).await;
     Box::pin(watch_flow(&o, &db)).await;
     Box::pin(snooze_flow(&o, &db, &chat)).await;
+    Box::pin(pick_flow(&o, &db, &chat)).await;
     // Node 3 runs demo by now (the first node was revoked in step 12).
     Box::pin(accounts_flow(&o, &db, &chat, &data_dir3)).await;
     Box::pin(agent_chatter_flow(&o, &db, &chat)).await;

@@ -182,6 +182,13 @@ impl Chat for TelegramChat {
             )
             .await?)
     }
+    async fn edit_keyboard(&self, _from: From, message_id: i64, keyboard: Keyboard) -> Result<()> {
+        let m = markup(&keyboard);
+        Ok(self
+            .orchestrator
+            .edit_message_reply_markup(self.chat_id, message_id, m.as_ref())
+            .await?)
+    }
     async fn send_file(
         &self,
         _from: From,
@@ -317,6 +324,28 @@ async fn handle_update(o: &Arc<Orchestrator>, bot: &Bot, chat_id: i64, u: Update
         if let Some(data) = cb.data.as_deref().filter(|d| crate::snooze::is_button(d)) {
             let msg = cb.message.as_ref().map(|m| m.message_id);
             let reply = crate::snooze::button(o, data, msg)
+                .await
+                .unwrap_or_else(|e| format!("Failed: {e:#}"));
+            let _ = bot
+                .answer_callback_query(&cb.id, Some(&clip(&reply, 190)))
+                .await;
+            return;
+        }
+        // A choice under the orchestrator's own message (see `choices`).
+        if let Some(data) = cb.data.as_deref().filter(|d| crate::choices::is_button(d)) {
+            let msg = cb.message.as_ref().map(|m| m.message_id);
+            let reply = crate::choices::button(o, data, msg)
+                .await
+                .unwrap_or_else(|e| format!("Failed: {e:#}"));
+            let _ = bot
+                .answer_callback_query(&cb.id, Some(&clip(&reply, 190)))
+                .await;
+            return;
+        }
+        // A tick or a Submit on a pick-several question's card (see `human::pick_button`).
+        if let Some(data) = cb.data.as_deref().filter(|d| human::is_pick_button(d)) {
+            let msg = cb.message.as_ref().map(|m| m.message_id);
+            let reply = human::pick_button(o, data, msg)
                 .await
                 .unwrap_or_else(|e| format!("Failed: {e:#}"));
             let _ = bot
@@ -977,5 +1006,61 @@ mod tests {
         assert!(matches!(callback("x|5|n").unwrap(), (5, Answer::Dismiss)));
         assert!(callback("zz|5|n").is_err());
         assert!(callback("h|x|1").is_err());
+        // Ticks and Submit on a pick-several card are not one-tap answers.
+        for pick in ["h|12|t3", "h|12|s", "q|4|t0", "q|4|s"] {
+            assert!(human::is_pick_button(pick), "{pick}");
+        }
+        for answer in ["h|12|3", "q|4|0", "p|5|ok", "h|x|s", "h|12|tx", "c|3|s"] {
+            assert!(!human::is_pick_button(answer), "{answer}");
+        }
+    }
+
+    /// Every button's data belongs to one handler at most: a prefix two modules share sends a
+    /// press to the first one asked (a choice's `c|` once pressed triage card C-n instead).
+    #[test]
+    fn every_button_has_one_handler() {
+        let samples = [
+            "c|3|0",
+            "oc|3|0",
+            "oc|3|s",
+            "h|3|t0",
+            "h|3|s",
+            "q|3|t1",
+            "q|3|s",
+            "h|3|0",
+            "q|3|0",
+            "p|3|ok",
+            "a|3|y",
+            "x|3|n",
+            "z|3|2h",
+            "hb|1|undo",
+            "rt|1|y",
+            "wf|1|run",
+            "t|1|done",
+            "r|1|x",
+            "ar|1|undo",
+        ];
+        for d in samples {
+            let handlers = [
+                crate::triage::is_card_button(d),
+                crate::agent_rules::is_button(d),
+                crate::secretary::is_button(d),
+                crate::workflows::is_button(d),
+                crate::retro::is_button(d),
+                crate::choices::is_button(d),
+                human::is_pick_button(d),
+                crate::snooze::is_button(d),
+                crate::habits::is_button(d),
+            ];
+            assert!(
+                handlers.iter().filter(|h| **h).count() <= 1,
+                "{d}: {handlers:?}"
+            );
+        }
+        assert!(crate::choices::is_button("oc|3|0"));
+        assert!(!crate::choices::is_button("c|3|0"));
+        assert!(!crate::triage::is_card_button("oc|3|0"));
+        // An older release reads a choice's button as no button of its own.
+        assert!(callback("oc|3|0").is_err());
     }
 }
