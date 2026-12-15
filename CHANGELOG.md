@@ -7,6 +7,16 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **The web UI builds again from a fresh affectUI download.** affectUI added an optional
+  `workspaceLogo` to its App Shell (Pro) after it was locked, and a release build refuses a Pro file
+  that changed since. The lock now takes the new file; without the new property the App Shell is
+  as before. This release ships everything listed under v0.2.58.
+
+## v0.2.58 — 2026-12-15
+
+Tagged but never released: its release build failed on the changed affectUI file above. Everything
+below ships in the next release.
+
 - **Buttons to tap instead of typing, in Telegram.**
   - **The orchestrator's own messages can carry choices.**
     - `fleet agent reply "…" --option A --option B` (2-8 options, in General or with `--project`
