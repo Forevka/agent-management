@@ -9296,7 +9296,7 @@ async fn pick_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         .unwrap();
     assert_eq!(topic, None, "in General");
     assert_eq!(data(&ckb), [format!("oc|{cid}|0"), format!("oc|{cid}|1")]);
-    let r = crate::choices::button(o, &format!("oc|{cid}|1"))
+    let r = crate::choices::button(o, &format!("oc|{cid}|1"), Some(cmsg))
         .await
         .unwrap();
     assert!(r.contains("Wait for CI"), "{r}");
@@ -9322,7 +9322,7 @@ async fn pick_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     };
     let said = heard("Picked “Wait for CI”").await;
     assert!(said.contains("Merge F-41 now?"), "{said}");
-    let r = crate::choices::button(o, &format!("oc|{cid}|0"))
+    let r = crate::choices::button(o, &format!("oc|{cid}|0"), Some(cmsg))
         .await
         .unwrap();
     assert_eq!(r, "Already answered.");
@@ -9352,13 +9352,13 @@ async fn pick_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         .unwrap();
     assert_eq!(topic, Some(needs_you));
     assert_eq!(texts(&ckb), ["⬜ F-1", "⬜ F-2", "⬜ F-3", "Submit"]);
-    let r = crate::choices::button(o, &format!("oc|{cid}|s"))
+    let r = crate::choices::button(o, &format!("oc|{cid}|s"), Some(cmsg))
         .await
         .unwrap();
     assert!(r.contains("Tick at least one"), "{r}");
     for n in [2, 0] {
         assert_eq!(
-            crate::choices::button(o, &format!("oc|{cid}|{n}"))
+            crate::choices::button(o, &format!("oc|{cid}|{n}"), Some(cmsg))
                 .await
                 .unwrap(),
             "Ticked"
@@ -9368,7 +9368,7 @@ async fn pick_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         texts(&redrawn(cmsg).unwrap()),
         ["✅ F-1", "⬜ F-2", "✅ F-3", "Submit (2)"]
     );
-    let r = crate::choices::button(o, &format!("oc|{cid}|s"))
+    let r = crate::choices::button(o, &format!("oc|{cid}|s"), Some(cmsg))
         .await
         .unwrap();
     assert!(r.contains("“F-1”, “F-3”"), "{r}");

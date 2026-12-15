@@ -281,8 +281,14 @@ function Snooze({ item, path, onDone }: { item: ItemT; path: string; onDone: (sa
   )
 }
 
+/// Keyed by the item, so that following a link from one item to another starts the page afresh:
+/// a choice picked, boxes ticked or words written for one item never carry over to the next.
 export default function Item() {
   const { id = '' } = useParams()
+  return <ItemPage key={id} id={id} />
+}
+
+function ItemPage({ id }: { id: string }) {
   const path = `/api/items/${encodeURIComponent(id)}`
   const state = useApi<ItemT>(path)
   const [busy, setBusy] = useState<string | null>(null)

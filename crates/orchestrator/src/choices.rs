@@ -201,7 +201,7 @@ pub fn is_button(data: &str) -> bool {
 /// The owner's press: a tap answers a one-tap choice; on a pick-several one it ticks or unticks
 /// (and redraws the boxes), and Submit answers with what is ticked. Returns what the owner is
 /// shown, in a line.
-pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
+pub async fn button(o: &Arc<Orchestrator>, data: &str, pressed: Option<i64>) -> Result<String> {
     let mut parts = data.splitn(3, '|');
     parts.next();
     let id: i64 = parts
@@ -223,7 +223,7 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
             .bind(id)
             .execute(&o.db)
             .await?;
-        if let Some(m) = row.tg_msg {
+        if let Some(m) = row.tg_msg.or(pressed) {
             let _ = o.chat.edit_keyboard(From::Orchestrator, m, vec![]).await;
         }
         return Ok("Too old to answer by a tap: write your answer instead.".into());
@@ -256,7 +256,7 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
             };
             // The tick is kept whatever Telegram says: a redraw that fails only leaves the boxes
             // behind, and Submit reads the ticks from here.
-            if let Some(m) = ticked.tg_msg
+            if let Some(m) = ticked.tg_msg.or(pressed)
                 && let Err(e) = o
                     .chat
                     .edit_keyboard(From::Orchestrator, m, keyboard(&ticked))
@@ -329,9 +329,15 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str) -> Result<String> {
         .await?;
         return Err(e.context("not passed on; tap again"));
     }
-    // The message keeps its words and says what was picked; its buttons go.
-    if let Some(m) = row.tg_msg {
-        let shown = format!("{}\n\n✔ <i>You picked:</i> {}", row.html, esc(&quoted));
+    // The message keeps its words and says what was picked, first, so that cutting a long
+    // message to Telegram's limit cuts its end and never the pick; its buttons go. The message
+    // pressed stands in for one whose id was not stored yet (a tap right after it was posted).
+    if let Some(m) = row.tg_msg.or(pressed) {
+        let shown = format!(
+            "✔ <i>You picked:</i> {}\n\n{}",
+            esc(&clip(&quoted, 1500)),
+            row.html
+        );
         let _ = o.chat.edit(From::Orchestrator, m, &shown, vec![]).await;
     }
     o.audit(

@@ -675,7 +675,9 @@ pub async fn pick_button(o: &Arc<Orchestrator>, data: &str, msg: Option<i64>) ->
         is_multi_ask(&row) || is_multi_question(&row),
         "Q-{id} is not answered by ticking"
     );
-    if row.state != "open" {
+    // Submit goes to `answer` whatever the item's state: one its agent closed itself meanwhile
+    // still passes the owner's picks on (`late_answer`), and any other says it is done already.
+    if action != "s" && row.state != "open" {
         return Ok(format!("Q-{id} is already {}", row.state));
     }
     if action == "s" {
@@ -732,6 +734,11 @@ pub async fn pick_button(o: &Arc<Orchestrator>, data: &str, msg: Option<i64>) ->
         };
         if let Err(e) = redrawn {
             tracing::warn!("redrawing Q-{id}'s boxes failed: {e:#}");
+        }
+        // Answered while the boxes were being redrawn (on the web, or closed by its agent): the
+        // retired copy must not get its buttons back from this redraw.
+        if item(o, id).await.is_ok_and(|r| r.state != "open") {
+            let _ = o.chat.edit_keyboard(From::Orchestrator, m, vec![]).await;
         }
     }
     let on = row.picked.as_deref().unwrap_or_default().contains(&n);

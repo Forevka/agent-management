@@ -333,7 +333,8 @@ async fn handle_update(o: &Arc<Orchestrator>, bot: &Bot, chat_id: i64, u: Update
         }
         // A choice under the orchestrator's own message (see `choices`).
         if let Some(data) = cb.data.as_deref().filter(|d| crate::choices::is_button(d)) {
-            let reply = crate::choices::button(o, data)
+            let msg = cb.message.as_ref().map(|m| m.message_id);
+            let reply = crate::choices::button(o, data, msg)
                 .await
                 .unwrap_or_else(|e| format!("Failed: {e:#}"));
             let _ = bot
