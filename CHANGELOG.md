@@ -7,6 +7,11 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- The feature cards on the board and the roadmap have their width again: since v0.2.60 a card
+  with Refine under it was squeezed to a narrow strip.
+
+## v0.2.60 — 2026-12-16
+
 - **Refinement: work out requirements with an agent on a board, and answer its questions on one
   page.**
   - **A refinement board** for every feature (Refine on its card on the board, and on its page),
