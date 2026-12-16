@@ -24,7 +24,8 @@ export const PATCHES = {
       '                      <span style={item.color ? ({ "--muted": item.color, "--ink": item.color, display: "contents" } as CSSProperties) : undefined}><Icon icon={item.icon} size={16} /></span>\n                      <span className="ui-as-side__text" title={item.label}>',
     ],
     [
-      '  className?: string;\n};\n\nexport function AppShell({',
+      // The props' end: affectUI's own mark follows the type since 2026-12-16.
+      '  className?: string;\n};\n\n/** affectUI\'s mark',
       '  className?: string;\n' +
         '  /** (fleet patch) The workspace menu, in place of the sample one */\n' +
         '  workspaceItems?: MenuItem[];\n' +
@@ -34,7 +35,7 @@ export const PATCHES = {
         '  commands?: CommandGroup[];\n' +
         '  /** (fleet patch) A command of `commands` was run */\n' +
         '  onCommand?: (id: string, query?: string) => void;\n' +
-        '};\n\nexport function AppShell({',
+        '};\n\n/** affectUI\'s mark',
     ],
     [
       '  rail: railNav,\n}: AppShellProps) {',

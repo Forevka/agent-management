@@ -39,6 +39,8 @@ below is one release. How to add to this file is in `CLAUDE.md`
   a revised plan as raw text, and answers their Telegram buttons "unknown button" or "bad option".
 - **Nodes:** they need this release for `ask --form`, `decisions`, `refine` and `feature replan`.
   They update themselves.
+- **affectUI's App Shell changed upstream again** (its own mark for a workspace named "affectui");
+  the lock takes it, and one patch moved to the new place. The fleet's sidebar looks as before.
 
 ## v0.2.59 — 2026-12-15
 
