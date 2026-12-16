@@ -73,7 +73,118 @@ export type Item = {
   /// Whether it can be snoozed, and closed as not needed (a plan cannot be closed).
   snoozable?: boolean
   closable?: boolean
+  /** A questionnaire's saved draft (`op: 'draft'`), one entry per question; null before any. */
+  draft?: (FormAnswer | null)[] | null
+  /** A questionnaire's answer once sent: {form: FormAnswer[], decisions: number[], text, by},
+   *  `form` and `decisions` one entry per question in the flat order. */
+  answer?: unknown
 }
+
+// ---------------------------------------------------------------- refinement
+
+/** One option of a questionnaire's question. */
+export type QuestionOption = { label: string; description: string | null }
+
+/** One question of a questionnaire: its why, 2 to 6 options, the one the agent recommends. */
+export type Question = {
+  text: string
+  why: string | null
+  options: QuestionOption[]
+  /** An index into `options`. */
+  recommended: number | null
+  /** Pick several. */
+  multi: boolean
+}
+
+/** A questionnaire (an item of kind `questionnaire`): one request of many questions, in sections.
+ *  Questions are numbered across sections, section 1's first, and answered in that flat order. */
+export type QuestionnairePayload = {
+  title: string
+  intro: string | null
+  sections: { title: string; questions: Question[] }[]
+}
+
+/** The answer to one question: the options picked, by place, and the owner's own words. */
+export type FormAnswer = { picks: number[]; text: string }
+
+export type QuestionnaireItem = {
+  id: number
+  state: 'open' | 'answered' | 'cancelled' | string
+  created_at: string
+  payload: QuestionnairePayload
+  draft: (FormAnswer | null)[] | null
+  answer: unknown
+}
+
+export type RefineCardKind = 'ticket' | 'attachment' | 'item' | 'decision' | 'note' | 'area'
+
+/** A card on a refinement board, its title resolved by the server. */
+export type RefineCard = {
+  id: number
+  kind: RefineCardKind
+  /** `BIOINS-6250`, `A-27`, `Q-304`, `D-3`; null for a note or an area. */
+  ref: string | null
+  title: string
+  /** A note's text; a decision's answer. */
+  body: string | null
+  /** A ticket's status, an item's state, a decision's `current`/`superseded`, an attachment's kind. */
+  state: string | null
+  x: number
+  y: number
+  w: number
+  h: number
+  /** The area card it sits in. */
+  area: number | null
+  by: 'owner' | 'agent' | 'orchestrator' | string
+  /** A ticket's Jira page; a link attachment's address. */
+  url: string | null
+  /** A ticket's project in the fleet, which its description is read through (it may be another than the task's). */
+  project?: string | null
+}
+
+export type RefineMessage = { id: number; from_owner: boolean; text: string; at: string; round: number }
+
+/** A decision (D-n): one answer to one question, kept as data. Changing one makes a new one that
+ *  supersedes it. */
+export type Decision = {
+  id: number
+  question: string
+  answer: string
+  option: string | null
+  recommended: boolean
+  by: string
+  at: string
+  item: number | null
+  round: number | null
+  superseded_by: number | null
+  note: string | null
+}
+
+export type RefineRound = { n: number; started_at: string; item: number | null; finished_at: string | null }
+
+/** `GET /api/refine/<task>`: a task's refinement board, its chat, rounds and decisions. */
+export type Refine = {
+  task: {
+    id: string
+    key: string
+    title: string
+    project: string
+    kind: string | null
+    status: string
+    agent: string | null
+    working: boolean
+  }
+  board: null | { state: 'open' | 'closed'; round: number; opened_at: string; closed_at: string | null }
+  cards: RefineCard[]
+  messages: RefineMessage[]
+  rounds: RefineRound[]
+  /** Newest first, superseded ones included. */
+  decisions: Decision[]
+  questionnaire: QuestionnaireItem | null
+}
+
+/** Where a task's or a feature's refinement stands, for the pages that offer Refine. */
+export type RefineSummary = { state: 'open' | 'closed'; round: number; open_questions?: number }
 
 /** One thing a task belongs to in somebody else's tracker. */
 export type TaskLink = {
@@ -148,6 +259,8 @@ export type Task = {
   external?: TaskExternal | null
   /** The Claude account its newest run signed in with; `null` while no project has an account. */
   account?: TaskAccount | null
+  /** Its refinement board, if one was ever opened (`refine`); absent from an older server. */
+  refine?: RefineSummary | null
 }
 
 /** Which Claude account a task runs under (`accounts`): its label, in the account's hue, and

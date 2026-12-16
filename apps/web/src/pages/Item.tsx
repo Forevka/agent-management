@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
@@ -7,6 +7,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { TextArea } from '@/components/ui/text-area'
 import { Page, PageHeader, Row, Section, Stack, Text } from '@/components/fx/layout'
 import { Note } from '@/components/fx/note'
+import { Questionnaire, type QuestionnaireData } from '@/components/fx/questionnaire'
 import { RadioGroup } from '@/components/fx/radio'
 import { RefText } from '@/components/fx/refs'
 import * as api from '../api'
@@ -188,6 +189,9 @@ const WITH_FORM = [
   'reply',
   'deliverable',
   'policy_proposal',
+  'questionnaire',
+  'feature_replan',
+  'refine_proposal',
 ]
 
 /// Copies a text the owner is handed (a deliverable), saying so on the button. Without
@@ -300,7 +304,10 @@ function ItemPage({ id }: { id: string }) {
   const [ticked, setTicked] = useState<number[]>([])
   const [answers, setAnswers] = useState<Answers>({})
 
-  const send = async (op: string, body: Record<string, unknown> = {}) => {
+  const navigate = useNavigate()
+  /// `after`, when given, runs instead of showing what the answer said (an accepted proposal opens
+  /// what it proposed).
+  const send = async (op: string, body: Record<string, unknown> = {}, after?: () => void) => {
     setBusy(op)
     setError(null)
     try {
@@ -312,8 +319,11 @@ function ItemPage({ id }: { id: string }) {
           .filter(([, qs]) => Object.keys(qs).length > 0),
       )
       const questions = Object.keys(kept).length > 0 ? { questions: kept } : {}
-      const r = await api.act<{ done: string[] }>(path, op, { ...body, ...questions })
-      setDone(r.done)
+      const r = await api.act<{ done: string[] | string }>(path, op, { ...body, ...questions })
+      const said = Array.isArray(r.done) ? r.done : [String(r.done ?? '')]
+      // Answered elsewhere meanwhile ("Q-12 is already dismissed"): say so rather than go on.
+      if (after && !said.some((s) => / is already /.test(s))) after()
+      else setDone(said)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -344,7 +354,9 @@ function ItemPage({ id }: { id: string }) {
             ? 'the agent is stopped until you answer.'
             : it.kind === 'ask'
               ? 'your answer reaches the agent as a message; it keeps working meanwhile.'
-              : ''
+              : it.kind === 'questionnaire'
+                ? 'your answers reach the agent as one message, each a decision; it keeps working meanwhile.'
+                : ''
           return (
             <>
               <PageHeader
@@ -468,6 +480,106 @@ function ItemPage({ id }: { id: string }) {
                       Send answer
                     </Button>
                   </CardFooter>
+                </Card>
+              )}
+
+              {/* Many questions in one request: the same form as on the refinement board. */}
+              {it.kind === 'questionnaire' && it.payload && (
+                <Questionnaire
+                  item={{
+                    id: it.id,
+                    state: it.state,
+                    payload: it.payload as unknown as QuestionnaireData['payload'],
+                    draft: it.draft,
+                    answer: it.answer,
+                  }}
+                  onAnswered={(said) => setDone(said)}
+                  stateNote={false}
+                />
+              )}
+
+              {/* A running feature's revised plan: what changes, why in its owner's words, and the
+                  plan itself as the original plan's approval shows it. */}
+              {it.kind === 'feature_replan' && (
+                <>
+                  <Card>
+                    <CardHeader
+                      title={<RefText text={str(p.title) || it.summary} />}
+                      description={
+                        typeof p.why === 'string' && p.why
+                          ? <>Why, in the feature owner's words: <RefText text={p.why} /></>
+                          : undefined
+                      }
+                    />
+                    {typeof p.summary === 'string' && p.summary && (
+                      <CardContent>
+                        <Text as="p" size="2" breakAll style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
+                          <RefText text={p.summary} />
+                        </Text>
+                      </CardContent>
+                    )}
+                    {it.state === 'open' && (
+                      <CardFooter>
+                        <Row gap="2">
+                          <Button onClick={() => void send('accept')} loading={busy === 'accept'}>
+                            Approve the revised plan
+                          </Button>
+                          <Button variant="secondary" onClick={() => void send('dismiss')} loading={busy === 'dismiss'}>
+                            Keep the old plan
+                          </Button>
+                        </Row>
+                      </CardFooter>
+                    )}
+                  </Card>
+                  {!!p.feature_plan && <FeaturePlan snap={p.feature_plan as FeaturePlanSnap} />}
+                </>
+              )}
+
+              {/* An agent asks for a refinement board for its task: opening it is the owner's call. */}
+              {it.kind === 'refine_proposal' && (
+                <Card>
+                  <CardHeader
+                    title={<RefText text={str(p.title) || `Open a refinement board for ${str(p.key) || str(p.task)}?`} />}
+                    description={
+                      <>
+                        {str(p.key) || str(p.task)}
+                        {typeof p.task_title === 'string' && p.task_title ? `: ${p.task_title}` : ''}
+                        {typeof p.proposed_by === 'string' ? `. Proposed by ${p.proposed_by}.` : ''}
+                      </>
+                    }
+                  />
+                  {typeof p.why === 'string' && p.why && (
+                    <CardContent>
+                      <Stack gap="1">
+                        <Text size="1" tone="muted">
+                          Why, in the agent's words
+                        </Text>
+                        <Text as="p" size="2" breakAll style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
+                          <RefText text={p.why} />
+                        </Text>
+                      </Stack>
+                    </CardContent>
+                  )}
+                  {it.state === 'open' && (
+                    <CardFooter>
+                      <Row gap="2">
+                        <Button
+                          onClick={() =>
+                            void send('accept', {}, () =>
+                              // The task's board: the same page serves a feature's.
+                              navigate(`/tasks/${encodeURIComponent(str(p.task) || it.task || '')}/refine`),
+                            )
+                          }
+                          loading={busy === 'accept'}
+                        >
+                          Open the board
+                        </Button>
+                        <Button variant="secondary" onClick={() => void send('dismiss')} loading={busy === 'dismiss'}>
+                          Not now
+                        </Button>
+                      </Row>
+                    </CardFooter>
+                  )}
                 </Card>
               )}
 

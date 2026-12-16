@@ -38,6 +38,7 @@ import Kit from './pages/Kit'
 import KitItem from './pages/KitItem'
 import Item from './pages/Item'
 import Feature from './pages/Feature'
+import Refine from './pages/Refine'
 
 // Before the first paint: the owner's choice of light or dark is on <html> already, so the page
 // never flashes the wrong one (see components/fx/theme.tsx).
@@ -54,6 +55,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/tasks" element={<Tasks />} />
           <Route path="/tasks/:id" element={<TaskDetail />} />
           <Route path="/tasks/:id/session" element={<Session />} />
+          <Route path="/tasks/:id/refine" element={<Refine />} />
           <Route path="/sessions" element={<Sessions />} />
           <Route path="/projects" element={<Projects />} />
           {/* A project is a directory: each section its own URL, under one header and its tabs. */}
@@ -83,6 +85,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/kit/:id" element={<KitItem />} />
           <Route path="/items/:id" element={<Item />} />
           <Route path="/features/:id" element={<Feature />} />
+          <Route path="/features/:id/refine" element={<Refine />} />
         </Route>
       </Routes>
     </BrowserRouter>

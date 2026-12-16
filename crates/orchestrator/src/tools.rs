@@ -410,6 +410,69 @@ pub(crate) async fn act(
                 row.id, row.id
             ))
         }
+        // Many questions as one item, answered on one page (see `questionnaire`). An earlier open
+        // one of the task is replaced: the owner answers the live one.
+        "ask_form" => {
+            ensure!(
+                !is_brain,
+                "a questionnaire is an agent's, about its own task: the orchestrator asks the owner in General"
+            );
+            let payload = crate::questionnaire::payload(&args["form"])?;
+            // One the owner has started answering is theirs to finish: replacing it would throw
+            // their answers away.
+            let started: Option<i64> = sqlx::query_scalar(
+                "select id from human_items where task_id = $1 and kind = $2 and state = 'open'
+                    and draft is not null and draft <> '[]'::jsonb limit 1",
+            )
+            .bind(&task.id)
+            .bind(crate::questionnaire::KIND)
+            .fetch_optional(&o.db)
+            .await?;
+            if let Some(q) = started {
+                bail!(
+                    "the owner has started answering Q-{q}: wait for their answers, then ask what \
+                     is still open in a new questionnaire (or say it in the board's chat)"
+                );
+            }
+            let n = crate::questionnaire::questions(&payload).len();
+            let row = human::create(
+                o,
+                NewItem {
+                    task: Some(&task),
+                    project: None,
+                    agent_id: Some(agent.id.clone()),
+                    kind: crate::questionnaire::KIND,
+                    blocking: true,
+                    payload,
+                    node_id: None,
+                    call_id: None,
+                },
+            )
+            .await?;
+            let replaced = crate::questionnaire::replace_open(o, &task.id, row.id).await?;
+            crate::refine::link_round(o, &task.id, row.id, &replaced).await?;
+            let replaced = match replaced.as_slice() {
+                [] => String::new(),
+                ids => format!(
+                    " It replaces {}, which no longer waits for answers.",
+                    ids.iter()
+                        .map(|i| format!("Q-{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
+            ok(format!(
+                "Queued as Q-{} ({n} questions). The answers arrive together as a message starting \
+                 with [Answers to Q-{}], each recorded as a decision (D-n).{replaced}",
+                row.id, row.id
+            ))
+        }
+        // A refinement board (see `refine`): its own task's, and decisions; the orchestrator may
+        // read any task's decisions and propose a board for any task.
+        name @ ("decisions" | "refine_show" | "refine_say" | "refine_note" | "refine_area"
+        | "refine_propose") => {
+            ok(crate::refine::agent_tool(o, &task, &agent.id, is_brain, name, &args).await?)
+        }
         // Its own question, settled another way (a follow-up, the owner in the topic): closed by
         // the agent, which is the one that knows (see `human::close_own_question`).
         "ask_close" => {

@@ -737,7 +737,8 @@ pub async fn scope(
                 .await?;
         }
         // What cannot move as simply (a checklist, links, attachments, wakeups, waits, shared
-        // conversations, a workflow, a feature, a roadmap item) keeps it, finished, rather than
+        // conversations, a workflow, a feature, a roadmap item, a refinement board, the owner's
+        // decisions) keeps it, finished, rather than
         // being deleted with it.
         let keeps: bool = sqlx::query_scalar(
             "select exists(select 1 from milestones where task_id = $1)
@@ -748,7 +749,9 @@ pub async fn scope(
                  or exists(select 1 from task_feeds where task_id = $1)
                  or exists(select 1 from workflows where task_id = $1)
                  or exists(select 1 from features where task_id = $1)
-                 or exists(select 1 from roadmap_items where task_id = $1)",
+                 or exists(select 1 from roadmap_items where task_id = $1)
+                 or exists(select 1 from refine_boards where task_id = $1)
+                 or exists(select 1 from decisions where task_id = $1)",
         )
         .bind(&current.id)
         .fetch_one(&mut *tx)
@@ -1294,7 +1297,7 @@ pub async fn gate(o: &Orchestrator, tool: &str, args: &Value, own: &TaskRow) -> 
         | "triage_item" | "people" | "workflow_list" | "feed_read" | "feed_search"
         | "memory_retain" | "memory_recall" | "memory_reflect" | "memory_banks" | "jira_issue"
         | "jira_search" | "jira_sprint" | "jira_check" | "attachment_read" | "attachments"
-        | "wake_list" => Gate::Direct,
+        | "wake_list" | "decisions" => Gate::Direct,
         // Its own task's work (the tools themselves keep each to the caller's task).
         // What it works on: a new task of its own needs no tap; a ticket the fleet has no task for
         // yet, or a task that is not waiting for the owner, does (taking one over stops its
@@ -1304,6 +1307,7 @@ pub async fn gate(o: &Orchestrator, tool: &str, args: &Value, own: &TaskRow) -> 
         | "milestone_done"
         | "milestone_skip"
         | "ask_human"
+        | "ask_form"
         | "ask_close"
         | "post"
         | "complete"

@@ -7,6 +7,41 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Refinement: work out requirements with an agent on a board, and answer its questions on one
+  page.**
+  - **A refinement board** for every feature (Refine on its card on the board, and on its page),
+    and for any other task the owner opens one for, or whose agent asks for one
+    (`fleet agent refine propose --why`, an owner-only card).
+    - A free canvas with the work's tickets, files, questions and decisions already on it. The
+      owner drops files (they become the task's attachments), writes notes, groups cards in areas
+      and opens any card.
+    - A chat with the task's agent beside it, where `@` names a card. The agent answers there
+      (`fleet agent refine say`) and can add notes and areas.
+    - **Start refinement** hands the agent the board as arranged, and asks for one questionnaire
+      back.
+  - **Questionnaires:** `fleet agent ask --form` (JSON on stdin) puts many questions in one item, in
+    sections, each with its options, a recommended one, a why and room for the owner's own words.
+    - Answered on one web page (and in the board's Questions tab), with a draft kept on the server
+      and "Use recommended for every unanswered".
+    - Its Telegram card links to the page and, when every question has a recommendation, offers
+      Accept all recommended, confirmed in a message of its own.
+    - Never triage's.
+  - **Decisions (D-n):** every answer is recorded as one. The owner can change one on the board,
+    which records a new decision and tells the agent. `fleet agent decisions` lists them; D-n
+    codes link and show a card on hover.
+  - **A running feature's plan can change:** `fleet agent feature plan` stores a revised plan, and
+    `fleet agent feature replan --why` puts it to the owner, who approves it as the first one.
+  - Agents are told to ask several questions as one questionnaire, never several `ask`s or one
+    `ask` holding them all, and the orchestrator to send requirements to the board.
+- **Migration 0054:** new tables `refine_boards`, `refine_cards`, `refine_messages`,
+  `refine_rounds` and `decisions`, and `human_items.draft` (nullable). All add-only.
+- **Rollback:** v0.2.59 ignores the new tables. It shows a questionnaire, a refinement proposal or
+  a revised plan as raw text, and answers their Telegram buttons "unknown button" or "bad option".
+- **Nodes:** they need this release for `ask --form`, `decisions`, `refine` and `feature replan`.
+  They update themselves.
+
+## v0.2.59 — 2026-12-15
+
 - **The web UI builds again from a fresh affectUI download.** affectUI added an optional
   `workspaceLogo` to its App Shell (Pro) after it was locked, and a release build refuses a Pro file
   that changed since. The lock now takes the new file; without the new property the App Shell is

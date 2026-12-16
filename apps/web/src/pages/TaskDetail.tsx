@@ -609,6 +609,10 @@ export default function TaskDetail() {
                         Edit
                       </Button>
                     )}
+                    {/* A board to work out requirements with its agent, before it asks anything. */}
+                    <Button size="sm" variant="secondary" onClick={() => navigate(`/tasks/${encodeURIComponent(d.task.id)}/refine`)}>
+                      {d.task.refine?.state === 'open' ? 'Refining' : 'Refine'}
+                    </Button>
                     {/* A finished task has nothing to stop; a live run of one (a follow-up) does. */}
                     {(d.task.running || !FINISHED.includes(d.task.status)) && (
                       <ActionButton

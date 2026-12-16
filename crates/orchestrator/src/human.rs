@@ -282,7 +282,10 @@ pub(crate) async fn create_with(
     }
     if item.blocking
         && let Some(task) = item.task
-        && matches!(item.kind, "ask" | "question" | "permission")
+        && matches!(
+            item.kind,
+            "ask" | "question" | "permission" | crate::questionnaire::KIND
+        )
     {
         sqlx::query("update tasks set status = 'waiting', updated_at = now() where id = $1 and status = 'running'")
             .bind(&task.id)
@@ -407,6 +410,41 @@ fn card(row: &HumanItemRow, task_ref: &str) -> Result<(String, Keyboard)> {
                 kb,
             )
         }
+        crate::questionnaire::KIND => {
+            crate::questionnaire::card(row, task_ref, link_placeholder(row.id))
+        }
+        crate::features::FEATURE_REPLAN => (
+            format!(
+                "🧭 <b>Q-{}</b>{task_ref} A revised plan for <b>{}</b>: {}\n<blockquote expandable>{}</blockquote>",
+                row.id,
+                esc(p["feature_plan"]["root"].as_str().unwrap_or_default()),
+                esc(p["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()),
+                esc(&clip(p["why"].as_str().unwrap_or_default(), 1500))
+            ),
+            vec![
+                vec![Button::url("Open the plan", link_placeholder(row.id))],
+                vec![
+                    Button::callback("Approve", format!("x|{}|y", row.id)),
+                    Button::callback("Keep the old plan", format!("x|{}|n", row.id)),
+                ],
+            ],
+        ),
+        crate::refine::PROPOSAL => (
+            format!(
+                "🧩 <b>Q-{}</b>{task_ref} Its agent asks for a refinement board: to gather what the work needs with you before it goes on.\n<blockquote expandable>{}</blockquote>",
+                row.id,
+                esc(&clip(p["why"].as_str().unwrap_or_default(), 1500))
+            ),
+            vec![vec![
+                Button::callback("Open the board", format!("x|{}|y", row.id)),
+                Button::callback("Not now", format!("x|{}|n", row.id)),
+            ]],
+        ),
         "plan" => (
             format!("📋 <b>Q-{}</b>{task_ref}: plan ready for review.", row.id),
             vec![
@@ -902,6 +940,8 @@ pub enum Answer {
     Revise(String),
     /// Answers to AskUserQuestion: question text -> answer.
     Questions(serde_json::Map<String, Value>),
+    /// A questionnaire's answers, one per question in order (see `questionnaire`).
+    Form(Vec<crate::questionnaire::FormAnswer>),
     Allow,
     Deny,
     Accept,
@@ -979,7 +1019,8 @@ pub(crate) fn owner_only(row: &HumanItemRow, ans: &Answer) -> Option<&'static st
             | "sprint_plan"
             | "retro_proposal"
             | "policy_proposal"
-            | crate::features::FEATURE_PROPOSAL,
+            | crate::features::FEATURE_PROPOSAL
+            | crate::refine::PROPOSAL,
             Answer::Accept,
         ) => Some("starting work or changing standing orders is the owner's"),
         // A joined session reads the fleet and works in the owner's name: only the owner lets
@@ -995,7 +1036,12 @@ pub(crate) fn owner_only(row: &HumanItemRow, ans: &Answer) -> Option<&'static st
         ("plan", Answer::Approve) if row.payload.0["feature_plan"].is_object() => {
             Some("a feature's plan is the owner's")
         }
+        (crate::features::FEATURE_REPLAN, _) => Some("a feature's plan is the owner's"),
         (crate::deliverables::DELIVERABLE, _) => Some("a deliverable is handed to the owner"),
+        // What a piece of work is to be: the owner's decisions, each recorded as one.
+        (crate::questionnaire::KIND, _) => {
+            Some("a questionnaire's answers are the owner's decisions")
+        }
         ("permission", Answer::Allow) if permission_needs_owner(&row.payload.0) => {
             Some("it touches credentials or secrets")
         }
@@ -1124,6 +1170,14 @@ pub async fn answer(o: &Arc<Orchestrator>, id: i64, ans: Answer, by: By) -> Resu
         let row = item(o, id).await?;
         if by_triage && row.state == "open" {
             bail!("Q-{id} is with the owner now");
+        }
+        // A questionnaire answered meanwhile (Accept all recommended from Telegram, another
+        // tab): the answers sent now are not recorded, and the page must say so, not "sent".
+        if matches!(ans, Answer::Form(_)) {
+            bail!(
+                "Q-{id} is already {}: these answers were not recorded. Reload to see what was",
+                row.state
+            );
         }
         // The agent closed its own question (`close_own_question`) while the owner was writing
         // their answer: it may say something else than what the agent took as settled ("no, use
@@ -1256,6 +1310,49 @@ async fn apply(
                 "not needed (denied)".into(),
                 json!({"allow": false, "not_needed": true}),
             ))
+        }
+        // Closed as not needed: its agent goes on without the answers.
+        (crate::questionnaire::KIND, Answer::NotNeeded) => {
+            let task = o
+                .task(
+                    row.task_id
+                        .as_deref()
+                        .context("questionnaire has no task")?,
+                )
+                .await?
+                .context("task gone")?;
+            tasks::deliver(
+                o,
+                &task,
+                format!(
+                    "[Answer to Q-{} from the human] Not needed: they closed this questionnaire. \
+                     Go on without it.",
+                    row.id
+                ),
+            )
+            .await?;
+            Ok((
+                "not needed".into(),
+                json!({"not_needed": true, "text": "Not needed (closed by the owner)"}),
+            ))
+        }
+        (crate::questionnaire::KIND, Answer::Form(form)) => {
+            crate::questionnaire::apply(o, row, form, by).await
+        }
+        (crate::questionnaire::KIND, _) => {
+            bail!("Q-{} is a questionnaire: answer it on the web", row.id)
+        }
+        (crate::features::FEATURE_REPLAN, Answer::Accept) => {
+            crate::features::answer_replan(o, row, true).await
+        }
+        (crate::features::FEATURE_REPLAN, Answer::Dismiss) => {
+            crate::features::answer_replan(o, row, false).await
+        }
+        (crate::refine::PROPOSAL, Answer::Accept) => {
+            crate::refine::answer_proposal(o, row, true).await
+        }
+        (crate::refine::PROPOSAL, Answer::Dismiss) => {
+            crate::refine::answer_proposal(o, row, false).await
         }
         ("ask", ans) => {
             let text = match ans {
@@ -2286,6 +2383,7 @@ mod tests {
             snoozed_until: None,
             reminder_msg: None,
             picked: None,
+            draft: None,
         }
     }
 

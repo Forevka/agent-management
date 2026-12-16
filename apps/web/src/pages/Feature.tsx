@@ -70,6 +70,8 @@ type FeatureT = {
   outside: { key: string; who: string; why: string; title: string | null; done: boolean }[]
   /** Everything it put to the owner, newest first: what is open, and what was decided. */
   items: Item[]
+  /** Its refinement board, if one was ever opened (absent from a server that does not say). */
+  refine?: api.RefineSummary | null
 }
 
 const STATE_TEXT: Record<string, string> = {
@@ -139,6 +141,7 @@ function asOfToday(f: FeatureT): FeatureT & { today: string } {
 
 function FeatureBody({ f, reload }: { f: FeatureT & { today: string }; reload: () => Promise<unknown> | void }) {
   const [error, setError] = useState<string | null>(null)
+  const navigate = useNavigate()
   const moves = useMoves(f, reload)
   const waveIds = f.waves.map((w) => w.id)
   const stages: CaseStage[] = f.waves.map((w, n) => ({ id: w.id, label: `Wave ${n + 1}${w.label ? ` · ${w.label}` : ''}` }))
@@ -223,6 +226,12 @@ function FeatureBody({ f, reload }: { f: FeatureT & { today: string }; reload: (
       <PageHeader
         title={`Feature ${f.root}${f.title ? ` · ${f.title}` : ''}`}
         description={f.area || undefined}
+        // Where the owner and the feature owner work out what the feature is to be.
+        action={
+          <Button size="sm" variant="secondary" onClick={() => navigate(`/features/${encodeURIComponent(f.task)}/refine`)}>
+            {refineText(f.refine)}
+          </Button>
+        }
         meta={
           <Row gap="2">
             <Badge tone={tone} dot>
@@ -664,6 +673,15 @@ type FeatureCardT = {
   members: { key: string; state: string; by: string | null }[]
   /** What it waits on the owner for now. */
   open_items?: Item[]
+  /** Its refinement board, if one was ever opened (absent from an older server). */
+  refine?: api.RefineSummary | null
+}
+
+/** "Refine", or where an open board stands: its round and the questions waiting on the owner. */
+function refineText(r: api.RefineSummary | null | undefined, short = false): string {
+  if (!r || r.state !== 'open') return 'Refine'
+  const parts = ['Refining', r.round > 0 && !short ? `round ${r.round}` : null, r.open_questions ? `${r.open_questions} to answer` : null]
+  return parts.filter(Boolean).join(' · ')
 }
 
 /** What a feature's card says it is doing: one option each, picked by the server's state. */
@@ -694,9 +712,11 @@ export function FeatureCards({ project }: { project?: string }) {
         const done = f.members.length > 0 && f.members.every((m) => m.state === 'done')
         const status = f.needs_you > 0 ? 'needs_you' : f.state === 'dormant' && done ? 'done' : f.state
         const names = [...new Set([f.owner, ...f.members.map((m) => m.by)].filter((n): n is string => !!n))]
+        // The card's own tray shows only while it is open, so the way to its refinement board sits
+        // under it, always in view.
         return (
+          <Stack key={f.task} gap="1">
           <ProjectCard
-            key={f.task}
             title={`${f.root} · ${f.title}`}
             // The ring counts what has landed: done, or built in the feature branch.
             tasks={f.members.map((m) => ({ id: m.key, label: `${m.key} · ${STATE_TEXT[m.state] ?? m.state}`, done: landed(m), assignee: m.by ?? undefined }))}
@@ -722,6 +742,16 @@ export function FeatureCards({ project }: { project?: string }) {
             }
             trigger="click"
           />
+          <Row>
+            <Button
+              variant={f.refine?.state === 'open' ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={() => navigate(`/features/${encodeURIComponent(f.task)}/refine`)}
+            >
+              {refineText(f.refine)}
+            </Button>
+          </Row>
+          </Stack>
         )
       })}
     </Row>

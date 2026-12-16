@@ -342,6 +342,21 @@ async fn handle_update(o: &Arc<Orchestrator>, bot: &Bot, chat_id: i64, u: Update
                 .await;
             return;
         }
+        // Accept all recommended on a questionnaire's card, and its confirmation.
+        if let Some(data) = cb
+            .data
+            .as_deref()
+            .filter(|d| crate::questionnaire::is_button(d))
+        {
+            let msg = cb.message.as_ref().map(|m| m.message_id);
+            let reply = crate::questionnaire::button(o, data, msg)
+                .await
+                .unwrap_or_else(|e| format!("Failed: {e:#}"));
+            let _ = bot
+                .answer_callback_query(&cb.id, Some(&clip(&reply, 190)))
+                .await;
+            return;
+        }
         // A tick or a Submit on a pick-several question's card (see `human::pick_button`).
         if let Some(data) = cb.data.as_deref().filter(|d| human::is_pick_button(d)) {
             let msg = cb.message.as_ref().map(|m| m.message_id);
@@ -1039,6 +1054,8 @@ mod tests {
             "t|1|done",
             "r|1|x",
             "ar|1|undo",
+            "qn|3|all",
+            "qn|3|ok",
         ];
         for d in samples {
             let handlers = [
@@ -1051,6 +1068,7 @@ mod tests {
                 human::is_pick_button(d),
                 crate::snooze::is_button(d),
                 crate::habits::is_button(d),
+                crate::questionnaire::is_button(d),
             ];
             assert!(
                 handlers.iter().filter(|h| **h).count() <= 1,
@@ -1062,5 +1080,7 @@ mod tests {
         assert!(!crate::triage::is_card_button("oc|3|0"));
         // An older release reads a choice's button as no button of its own.
         assert!(callback("oc|3|0").is_err());
+        assert!(crate::questionnaire::is_button("qn|3|all"));
+        assert!(callback("qn|3|all").is_err());
     }
 }
