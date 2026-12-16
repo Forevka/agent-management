@@ -95,24 +95,43 @@ export function Questionnaire({
   const timer = useRef(0)
   const pending = useRef<FormAnswer[] | null>(null)
 
+  // Draft writes go one after another, so a slow one never lands after a newer one and puts
+  // older answers back; each waits for the one before.
+  const chain = useRef<Promise<unknown>>(Promise.resolve())
+  const latest = useRef(0)
+  const write = (list: FormAnswer[]) => {
+    const next = chain.current.then(
+      () => api.act(path, 'draft', { answers: list.map((a) => (answered(a) ? a : null)) }),
+      () => api.act(path, 'draft', { answers: list.map((a) => (answered(a) ? a : null)) }),
+    )
+    chain.current = next.catch(() => {})
+    return next
+  }
   const saveDraft = async (list: FormAnswer[]) => {
+    const mine = ++latest.current
     setSaving('saving')
     try {
-      await api.act(path, 'draft', { answers: list.map((a) => (answered(a) ? a : null)) })
-      setSaving('saved')
-      setDraftError(null)
+      await write(list)
+      // Only the newest write says how things stand.
+      if (mine === latest.current) {
+        setSaving('saved')
+        setDraftError(null)
+      }
     } catch (e) {
-      setSaving(null)
-      setDraftError(e instanceof Error ? e.message : String(e))
+      if (mine === latest.current) {
+        setSaving(null)
+        setDraftError(e instanceof Error ? e.message : String(e))
+      }
     }
   }
 
-  // Leaving the page with a change not yet saved saves it then.
+  // Leaving the page with a change not yet saved saves it then, after any write still on its way.
   useEffect(
     () => () => {
       window.clearTimeout(timer.current)
-      if (pending.current) void api.act(path, 'draft', { answers: pending.current.map((a) => (answered(a) ? a : null)) }).catch(() => {})
+      if (pending.current) void write(pending.current).catch(() => {})
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [path],
   )
 

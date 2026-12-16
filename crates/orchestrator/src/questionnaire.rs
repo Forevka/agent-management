@@ -502,18 +502,63 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str, msg: Option<i64>) -> Resu
 
 /// The agent's earlier open questionnaires of the same task, replaced by its new one: the owner
 /// answers the live one. Returns their ids.
+///
+/// In one transaction under the task's row lock, so two new ones at once leave the newer open
+/// (each replaces only older ones), and an older one the owner has started answering (a saved
+/// draft, read under the same lock as a draft save's row) is kept: then the new one is withdrawn
+/// instead, and the agent is told why.
 pub async fn replace_open(o: &Arc<Orchestrator>, task_id: &str, by_item: i64) -> Result<Vec<i64>> {
+    let mut tx = o.db.begin().await?;
+    sqlx::query("select 1 from tasks where id = $1 for update")
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+    let started: Option<i64> = sqlx::query_scalar(
+        "select id from human_items
+          where task_id = $1 and kind = $2 and state = 'open' and id < $3
+            and draft is not null and draft <> '[]'::jsonb
+          limit 1 for update",
+    )
+    .bind(task_id)
+    .bind(KIND)
+    .bind(by_item)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(q) = started {
+        let withdrawn: Option<HumanItemRow> = sqlx::query_as(
+            "update human_items set state = 'cancelled', answered_at = now(),
+                    answer = jsonb_build_object('settled_elsewhere', 'the owner was answering Q-' || $2::text)
+              where id = $1 and state = 'open' returning *",
+        )
+        .bind(by_item)
+        .bind(q)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if let Some(w) = withdrawn {
+            human::retire_copies(
+                o,
+                vec![w],
+                &format!("withdrawn: the owner is answering Q-{q}"),
+            );
+        }
+        bail!(
+            "the owner has started answering Q-{q}: Q-{by_item} is withdrawn. Wait for their \
+             answers, then ask what is still open in a new questionnaire"
+        );
+    }
     let ids: Vec<i64> = sqlx::query_scalar(
         "update human_items set state = 'cancelled', answered_at = now(),
                 answer = jsonb_build_object('settled_elsewhere', 'replaced by Q-' || $3::text)
-          where task_id = $1 and kind = $2 and state = 'open' and id <> $3
+          where task_id = $1 and kind = $2 and state = 'open' and id < $3
           returning id",
     )
     .bind(task_id)
     .bind(KIND)
     .bind(by_item)
-    .fetch_all(&o.db)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     if !ids.is_empty() {
         let rows: Vec<HumanItemRow> =
             sqlx::query_as("select * from human_items where id = any($1)")

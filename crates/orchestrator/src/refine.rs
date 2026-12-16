@@ -51,6 +51,9 @@ const AREA_COLS: usize = 2;
 /// The longest chat message and note.
 const MAX_TEXT: usize = 8000;
 
+/// The most characters a round hands its agent at once.
+const MAX_PACKET: usize = 200_000;
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct BoardRow {
     pub task_id: String,
@@ -341,10 +344,14 @@ struct Shown {
     project: Option<String>,
 }
 
+/// `agent`: for what an agent reads, a ticket is only one of the task's own project (the copy of
+/// Jira holds every project's, and what an agent may read is `jira`'s to say); the owner's board
+/// shows every one.
 async fn resolve(
     o: &Orchestrator,
     task: &TaskRow,
     refs: &[String],
+    agent: bool,
 ) -> Result<HashMap<String, Shown>> {
     let mut out = HashMap::new();
     let num = |p: &str| -> Vec<i64> {
@@ -370,10 +377,12 @@ async fn resolve(
            from unnest($1::text[]) k
            left join lateral (select summary, status, site, project from jira_issues
                                where jira_key = k and gone_at is null
+                                 and (not $3 or project = $2)
                                order by (project = $2) desc limit 1) i on true",
     )
     .bind(&tickets)
     .bind(&task.project)
+    .bind(agent)
     .fetch_all(&o.db)
     .await?;
     for (k, summary, status, project, url) in rows {
@@ -465,7 +474,7 @@ pub async fn json(o: &Arc<Orchestrator>, task: &TaskRow) -> Result<Value> {
     .fetch_all(&o.db)
     .await?;
     let refs: Vec<String> = cards.iter().filter_map(|c| c.ref_.clone()).collect();
-    let shown = resolve(o, task, &refs).await?;
+    let shown = resolve(o, task, &refs, false).await?;
     let cards: Vec<Value> = cards
         .iter()
         .map(|c| {
@@ -847,7 +856,7 @@ async fn reference_lines(
         .filter(|c| !c.starts_with("note:"))
         .cloned()
         .collect();
-    let shown = resolve(o, task, &refs).await?;
+    let shown = resolve(o, task, &refs, true).await?;
     let mut out = Vec::new();
     for c in codes {
         if let Some(n) = c.strip_prefix("note:").and_then(|n| n.parse::<i64>().ok()) {
@@ -956,29 +965,41 @@ pub async fn start_round(o: &Arc<Orchestrator>, task: &TaskRow) -> Result<i32> {
             .fetch_one(&o.db)
             .await?;
     let n = b.round + 1;
-    let packet = packet(o, task, n, b.round, previous).await?;
-    // The round is counted before the agent is told, so a second press says it is on.
-    let claimed =
-        sqlx::query("update refine_boards set round = $2 where task_id = $1 and round = $3")
-            .bind(&task.id)
-            .bind(n)
-            .bind(b.round)
-            .execute(&o.db)
-            .await?
-            .rows_affected();
-    ensure!(claimed > 0, "a round was just started");
+    let mut packet = packet(o, task, n, b.round, previous).await?;
+    // A board of a thousand notes would make a message no link carries: the rest is on the board.
+    if packet.chars().count() > MAX_PACKET {
+        packet = format!(
+            "{}\n\n(Cut here: the board holds more. `fleet agent refine show` reads it.)",
+            clip(&packet, MAX_PACKET)
+        );
+    }
+    // The round is counted before the agent is told, so a second press says it is on; in one
+    // transaction with the round's row, and only on an open board, so a Finish at the same moment
+    // either comes first (no round) or after (and ends it).
+    let mut tx = o.db.begin().await?;
+    let claimed = sqlx::query(
+        "update refine_boards set round = $2 where task_id = $1 and round = $3 and state = 'open'",
+    )
+    .bind(&task.id)
+    .bind(n)
+    .bind(b.round)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    ensure!(claimed > 0, "a round was just started, or the board closed");
     // A round that never brought a questionnaire (nothing to ask, or its turn failed) is over.
     sqlx::query(
         "update refine_rounds set finished_at = now() where task_id = $1 and finished_at is null",
     )
     .bind(&task.id)
-    .execute(&o.db)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("insert into refine_rounds (task_id, n, started_by) values ($1, $2, 'owner')")
         .bind(&task.id)
         .bind(n)
-        .execute(&o.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     if let Err(e) = tasks::deliver_as(
         o,
         task,
@@ -1042,7 +1063,7 @@ async fn packet(
             .collect()
     };
     let refs: Vec<String> = cards.iter().filter_map(|(c, _)| c.ref_.clone()).collect();
-    let shown = resolve(o, task, &refs).await?;
+    let shown = resolve(o, task, &refs, true).await?;
     let line = |c: &CardRow, at: &chrono::DateTime<chrono::Utc>| -> Option<String> {
         let new = since.is_some_and(|s| *at > s);
         let mark = if new { " (new)" } else { "" };

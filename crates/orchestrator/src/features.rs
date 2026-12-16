@@ -2238,6 +2238,43 @@ async fn replan(
     ))
 }
 
+/// The tasks of a feature's tickets at work land their work the new way from now on: each is
+/// told. Returns the tickets whose tasks were told.
+async fn tell_at_work(
+    o: &Arc<Orchestrator>,
+    f: &FeatureRow,
+    new: &Branching,
+) -> Result<Vec<String>> {
+    let at_work: Vec<(String, String)> = sqlx::query_as(
+        "select m.jira_key, m.task_id from feature_members m
+          where m.feature_task = $1 and m.state in ('started', 'built') and m.task_id is not null",
+    )
+    .bind(&f.task_id)
+    .fetch_all(&o.db)
+    .await?;
+    let mut told = Vec::new();
+    for (key, id) in at_work {
+        let Some(t) = o.task(&id).await? else {
+            continue;
+        };
+        if tasks::is_finished(&t) {
+            continue;
+        }
+        let msg = format!(
+            "[Follow-up from the orchestrator] How the feature {} lands changed: {} {} Why: {}",
+            f.root_key,
+            new.landing(),
+            lands_text(new),
+            tasks::untrusted(&new.why, 500)
+        );
+        match tasks::deliver(o, &t, msg).await {
+            Ok(_) => told.push(key),
+            Err(e) => tracing::warn!("telling {id} of {}'s branching failed: {e:#}", f.root_key),
+        }
+    }
+    Ok(told)
+}
+
 /// The owner's answer to a revised plan (`human::apply`).
 pub(crate) async fn answer_replan(
     o: &Arc<Orchestrator>,
@@ -2249,7 +2286,57 @@ pub(crate) async fn answer_replan(
         .await?
         .context("task gone")?;
     if approve {
-        apply_plan(o, row).await?;
+        let before = get(o, &task.id).await?.context("the feature is gone")?;
+        let old_branching = before
+            .plan
+            .as_ref()
+            .and_then(|p| serde_json::from_value::<Spec>(p.0.clone()).ok())
+            .map(|s| s.branching);
+        let new_keys: Vec<String> = row.payload.0["feature_plan"]["spec"]["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["key"].as_str().map(str::to_uppercase))
+            .collect();
+        {
+            // Under the roadmap's lock, as the owner's own moves are: the tickets the revision
+            // leaves out, not started yet, come off the plan and the roadmap (one at work keeps
+            // its task), then the revision becomes the plan.
+            let lock = o.task_lock("~roadmap");
+            let _held = lock.lock().await;
+            let omitted: Vec<String> = sqlx::query_scalar(
+                "select jira_key from feature_members
+                  where feature_task = $1 and state in ('planned', 'held', 'released')
+                    and jira_key <> all($2)",
+            )
+            .bind(&task.id)
+            .bind(&new_keys)
+            .fetch_all(&o.db)
+            .await?;
+            if !omitted.is_empty() && before.state == "active" {
+                move_locked(o, &before, &omitted, Move::Drop, "owner").await?;
+            }
+            apply_plan(o, row).await?;
+        }
+        // How it lands changed with it: the tasks at work are told, as on `feature branching`.
+        if let Some(after) = get(o, &task.id).await?
+            && let Some(new) = after
+                .plan
+                .as_ref()
+                .and_then(|p| serde_json::from_value::<Spec>(p.0.clone()).ok())
+                .map(|s| s.branching)
+            && old_branching.as_ref().is_some_and(|old| {
+                Branching {
+                    why: String::new(),
+                    ..old.clone()
+                } != Branching {
+                    why: String::new(),
+                    ..new.clone()
+                }
+            })
+        {
+            tell_at_work(o, &after, &new).await?;
+        }
         let _ = crate::tasks::deliver(
             o,
             &task,
@@ -2711,34 +2798,7 @@ async fn set_branching(
         )),
     )
     .await;
-    // The tasks of its tickets at work land their work the new way from now on.
-    let at_work: Vec<(String, String)> = sqlx::query_as(
-        "select m.jira_key, m.task_id from feature_members m
-          where m.feature_task = $1 and m.state in ('started', 'built') and m.task_id is not null",
-    )
-    .bind(&f.task_id)
-    .fetch_all(&o.db)
-    .await?;
-    let mut told = Vec::new();
-    for (key, id) in at_work {
-        let Some(t) = o.task(&id).await? else {
-            continue;
-        };
-        if tasks::is_finished(&t) {
-            continue;
-        }
-        let msg = format!(
-            "[Follow-up from the orchestrator] How the feature {} lands changed: {} {} Why: {}",
-            f.root_key,
-            new.landing(),
-            lands_text(&new),
-            tasks::untrusted(&new.why, 500)
-        );
-        match tasks::deliver(o, &t, msg).await {
-            Ok(_) => told.push(key),
-            Err(e) => tracing::warn!("telling {id} of {}'s branching failed: {e:#}", f.root_key),
-        }
-    }
+    let told = tell_at_work(o, f, &new).await?;
     crate::roadmap::tick_soon(o);
     Ok(format!(
         "It lands {} now (was: {before}).{}{}",
