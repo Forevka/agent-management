@@ -9386,6 +9386,448 @@ async fn pick_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     assert_eq!(grown, 1, "one agent asked them all");
 }
 
+/// Refinement (see `refine` and `questionnaire`): an agent asks for a board, the owner opens it,
+/// puts a file and a note on it and talks to the agent with mentions, starts a round, and answers
+/// the agent's questionnaire on one page; every answer is a decision, one changed later, and a
+/// second questionnaire is accepted whole from Telegram.
+async fn refine_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    let task = tasks::create_task(
+        o,
+        CreateTask {
+            project: "demo".into(),
+            title: "Refine the patient KB".into(),
+            brief: "live-session: wait for the owner.".into(),
+            ticket: None,
+            agent: Some("Alice".into()),
+            new_agent: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    .unwrap();
+    let id = task.id.clone();
+    wait_for("the refining session answers its brief", || async {
+        let t = o.task(&id).await.unwrap()?;
+        let answered = events(db, &id).await.iter().any(|e| e["type"] == "result");
+        (t.agent_id.is_some() && t.running && answered).then_some(())
+    })
+    .await;
+    sqlx::query("update tasks set status = 'running', plan_approved = true where id = $1")
+        .bind(&id)
+        .execute(db)
+        .await
+        .unwrap();
+    let agent = o.task(&id).await.unwrap().unwrap().agent_id.unwrap();
+    let idr = id.as_str();
+    let heard = |needle: String| async move {
+        wait_for(&format!("the agent hears {needle:?}"), || async {
+            sqlx::query_scalar::<_, String>(
+                "select data from task_events where task_id = $1 and kind = 'in' and data like $2
+                  order by id desc limit 1",
+            )
+            .bind(idr)
+            .bind(format!("%{needle}%"))
+            .fetch_optional(db)
+            .await
+            .unwrap()
+        })
+        .await
+    };
+    let board = || async move { api_get(o, &format!("/api/refine/{idr}")).await };
+    let act = |op: &'static str, body: Value| async move {
+        api_post_status(
+            o,
+            &format!("/api/refine/{idr}"),
+            json!({"op": op, "body": body}),
+        )
+        .await
+    };
+
+    // No board yet: the agent is told how to ask for one, and asks.
+    assert!(board().await["board"].is_null());
+    let e = call_as(o, &agent, &id, "refine_say", json!({"text": "hello"}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("refine propose"), "{e}");
+    call_as(
+        o,
+        &agent,
+        &id,
+        "refine_propose",
+        json!({"why": "The client meeting changes the scope."}),
+    )
+    .await
+    .unwrap();
+    let proposal: (i64, Option<String>) = sqlx::query_as(
+        "select id, route from human_items where task_id = $1 and kind = 'refine_proposal'",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(proposal.1, None, "the owner's, never triage's");
+    let triage = human::answer(
+        o,
+        proposal.0,
+        Answer::Accept,
+        human::By::Triage {
+            reason: "looks useful".into(),
+        },
+    )
+    .await;
+    assert!(triage.is_err(), "{triage:?}");
+    owner_answer(o, proposal.0, Answer::Accept).await.unwrap();
+    heard("They opened".into()).await;
+
+    // The board: its default areas, and a file attached to the task on it.
+    let b = board().await;
+    assert_eq!(b["board"]["state"], "open", "{b}");
+    let areas: Vec<String> = b["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "area")
+        .map(|c| c["title"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(areas, ["Tickets", "Files", "Questions", "Decisions"]);
+    call_as(
+        o,
+        &agent,
+        &id,
+        "attach_url",
+        json!({"url": "https://example.com/transcript", "title": "Meeting \"transcript\""}),
+    )
+    .await
+    .unwrap();
+    let b = board().await;
+    let file = b["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "attachment")
+        .cloned()
+        .expect("the attachment has a card");
+    let files_area = b["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["title"] == "Files")
+        .unwrap()["id"]
+        .clone();
+    assert_eq!(file["area"], files_area, "{file}");
+    let a_ref = file["ref"].as_str().unwrap().to_owned();
+
+    // The owner arranges it: a note, an area of their own, the file moved into it.
+    let (s, r) = act(
+        "note",
+        json!({"text": "Consent is the client's main worry", "x": 0, "y": 600}),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let note = r["id"].as_i64().unwrap();
+    let (s, r) = act(
+        "area",
+        json!({"title": "Consent", "x": 0, "y": 500, "w": 600, "h": 400}),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let area = r["id"].as_i64().unwrap();
+    let (s, r) = act(
+        "move",
+        json!({"cards": [{"id": note, "x": 20, "y": 560, "area": area},
+                         {"id": file["id"], "x": 300, "y": 560, "area": area}]}),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let (s, _) = act("remove", json!({"id": 999_999})).await;
+    assert_eq!(s, 400);
+
+    // The chat: their words, with what they mention named for the agent to read.
+    let (s, r) = act(
+        "say",
+        json!({"text": format!("Start from {a_ref} and note:{note}")}),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let said = heard("[Refinement chat, from the human".into()).await;
+    assert!(said.contains(&format!("read-attachment {a_ref}")), "{said}");
+    assert!(
+        said.contains("the owner's note: Consent is the client's main worry"),
+        "{said}"
+    );
+    call_as(
+        o,
+        &agent,
+        &id,
+        "refine_say",
+        json!({"text": "Reading it now."}),
+    )
+    .await
+    .unwrap();
+    let b = board().await;
+    let chat_said: Vec<bool> = b["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["from_owner"].as_bool().unwrap())
+        .collect();
+    assert_eq!(chat_said, [true, false]);
+
+    // Start refinement: the board by area, titles quoted as data.
+    let (s, r) = act("start", json!({})).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["round"], 1);
+    let packet = heard("[Refinement round 1".into()).await;
+    assert!(
+        packet.contains("Area \"Consent\" (the owner grouped these)"),
+        "{packet}"
+    );
+    assert!(
+        packet.contains("\"Meeting \\\"transcript\\\"\""),
+        "{packet}"
+    );
+    assert!(packet.contains("ONE questionnaire"), "{packet}");
+
+    // The agent's questionnaire: one item, the owner's, a card with the web and no Accept all
+    // (a question has no recommendation).
+    let form = json!({"title": "TrustCore v2", "sections": [
+        {"title": "Data", "questions": [
+            {"text": "Restore window?", "options": ["30 days", "60 days"], "recommended": 0},
+            {"text": "Which sources?", "options": ["Guidelines", "Textbooks", "Community"],
+             "multi": true, "recommended": 0}]},
+        {"title": "Consent", "questions": [
+            {"text": "Who records consent?", "options": ["Admin", "Practice"]}]}]});
+    call_as(o, &agent, &id, "ask_form", json!({"form": form}))
+        .await
+        .unwrap();
+    let q: (i64, Option<String>, String) = sqlx::query_as(
+        "select id, route, kind from human_items where task_id = $1 and kind = 'questionnaire'",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(q.1, None, "never triage's");
+    let qid = q.0;
+    let item_row = human::item(o, qid).await.unwrap();
+    let msg = item_row.tg_msg.expect("a card");
+    let kb = chat
+        .sent()
+        .into_iter()
+        .find(|(m, ..)| *m == msg)
+        .map(|(.., kb)| kb)
+        .unwrap();
+    assert!(kb[0][0].url.is_some(), "{kb:?}");
+    assert!(
+        !kb.iter()
+            .flatten()
+            .any(|b| b.data.as_deref() == Some(&format!("qn|{qid}|all"))),
+        "{kb:?}"
+    );
+    let round: Option<i64> =
+        sqlx::query_scalar("select item_id from refine_rounds where task_id = $1 and n = 1")
+            .bind(&id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(round, Some(qid), "the round's questionnaire");
+    // A text reply to its card is no answer: the web is.
+    assert!(
+        owner_answer(o, qid, Answer::Text("all defaults".into()))
+            .await
+            .is_err()
+    );
+
+    // A draft is kept, then the answers: one in words, one of several, one recommended.
+    let r = api_post(
+        o,
+        &format!("/api/items/Q-{qid}"),
+        json!({"op": "draft", "body": {"answers": [{"picks": [0], "text": ""}, null, null]}}),
+    )
+    .await;
+    assert_eq!(r["done"], "saved", "{r}");
+    let item = api_get(o, &format!("/api/items/Q-{qid}")).await;
+    assert_eq!(item["draft"][0]["picks"], json!([0]), "{item}");
+    assert_eq!(item["payload"]["sections"][1]["title"], "Consent", "{item}");
+    let (s, _) = api_post_status(
+        o,
+        &format!("/api/items/Q-{qid}"),
+        json!({"op": "answer", "body": {"form": [{"picks": [0]}, {"picks": [0, 2]}]}}),
+    )
+    .await;
+    assert_eq!(s, 400, "every question needs an answer");
+    let r = api_post(
+        o,
+        &format!("/api/items/Q-{qid}"),
+        json!({"op": "answer", "body": {"form": [
+            {"picks": [0], "text": ""},
+            {"picks": [2, 0], "text": ""},
+            {"picks": [], "text": "The practice, with an admin's check"}]}}),
+    )
+    .await;
+    assert!(r["done"].to_string().contains("3 answers recorded"), "{r}");
+    let answers = heard(format!("[Answers to Q-{qid} from the human]")).await;
+    assert!(answers.contains("→ 30 days (D-"), "{answers}");
+    assert!(answers.contains("→ Guidelines, Community (D-"), "{answers}");
+    assert!(
+        answers.contains("→ The practice, with an admin's check (D-"),
+        "{answers}"
+    );
+    let decided: Vec<(i64, bool)> =
+        sqlx::query_as("select id, recommended from decisions where task_id = $1 order by id")
+            .bind(&id)
+            .fetch_all(db)
+            .await
+            .unwrap();
+    assert_eq!(
+        decided.iter().map(|d| d.1).collect::<Vec<_>>(),
+        [true, false, false]
+    );
+    let finished: bool = sqlx::query_scalar(
+        "select finished_at is not null from refine_rounds where task_id = $1 and n = 1",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(finished, "the round is over");
+    let listed = call_as(o, &agent, &id, "decisions", json!({}))
+        .await
+        .unwrap()
+        .unwrap()
+        .result;
+    assert!(listed.contains(&format!("D-{}", decided[0].0)), "{listed}");
+    // A code for each, to hover.
+    let refs = crate::refs::resolve(o, &[format!("D-{}", decided[0].0)])
+        .await
+        .unwrap();
+    assert_eq!(
+        refs[&format!("D-{}", decided[0].0)]["detail"],
+        "30 days",
+        "{refs:?}"
+    );
+
+    // The owner changes a decision: a new one takes its place, and the agent hears it.
+    let (s, r) = act(
+        "decision",
+        json!({"id": decided[0].0, "answer": "60 days", "note": "Travis asked again"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let changed = heard("[Decision changed by the human]".into()).await;
+    assert!(
+        changed.contains("→ 60 days") && changed.contains("(was: 30 days)"),
+        "{changed}"
+    );
+    let b = board().await;
+    let current: Vec<i64> = b["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "decision")
+        .filter_map(|c| c["ref"].as_str()?.strip_prefix("D-")?.parse().ok())
+        .collect();
+    assert!(
+        !current.contains(&decided[0].0),
+        "the old one leaves the board: {current:?}"
+    );
+    assert_eq!(current.len(), 3, "{current:?}");
+    assert!(b["decisions"][0]["note"] == "Travis asked again", "{b}");
+
+    // A second questionnaire, every question with a recommendation: accepted whole from Telegram,
+    // after a confirmation of its own. A third replaces an open one.
+    let all = json!({"title": "Follow-ups", "questions": [
+        {"text": "Ship v2 first?", "options": ["Yes", "No"], "recommended": "Yes"}]});
+    call_as(o, &agent, &id, "ask_form", json!({"form": all.clone()}))
+        .await
+        .unwrap();
+    let first: i64 = sqlx::query_scalar(
+        "select max(id) from human_items where task_id = $1 and kind = 'questionnaire'",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let r = call_as(o, &agent, &id, "ask_form", json!({"form": all}))
+        .await
+        .unwrap()
+        .unwrap()
+        .result;
+    assert!(r.contains(&format!("replaces Q-{first}")), "{r}");
+    let q2: i64 = sqlx::query_scalar(
+        "select max(id) from human_items where task_id = $1 and kind = 'questionnaire'",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let card = human::item(o, q2).await.unwrap().tg_msg.unwrap();
+    let r = crate::questionnaire::button(o, &format!("qn|{q2}|all"), Some(card))
+        .await
+        .unwrap();
+    assert!(r.contains("Confirm"), "{r}");
+    assert_eq!(human::item(o, q2).await.unwrap().state, "open");
+    let r = crate::questionnaire::button(o, &format!("qn|{q2}|ok"), Some(card))
+        .await
+        .unwrap();
+    assert!(r.contains("1 answers recorded"), "{r}");
+    heard(format!("[Answers to Q-{q2} from the human]")).await;
+    // Answers sent on the web after that are refused, not taken as sent.
+    let (s, r) = api_post_status(
+        o,
+        &format!("/api/items/Q-{q2}"),
+        json!({"op": "answer", "body": {"form": [{"picks": [1]}]}}),
+    )
+    .await;
+    assert_eq!(s, 400, "{r}");
+
+    // A round that brings no questionnaire (nothing to ask) does not hold the board: the next
+    // start ends it.
+    let (s, r) = act("start", json!({})).await;
+    assert_eq!((s.as_u16(), r["round"].clone()), (200, json!(2)), "{r}");
+    let (s, r) = act("start", json!({})).await;
+    assert_eq!((s.as_u16(), r["round"].clone()), (200, json!(3)), "{r}");
+    let open_rounds: i64 = sqlx::query_scalar(
+        "select count(*) from refine_rounds where task_id = $1 and finished_at is null",
+    )
+    .bind(&id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(open_rounds, 1, "only the newest is open");
+
+    // A worker speaks only of its own task's decisions; Finish closes the board.
+    let e = call_as(
+        o,
+        &agent,
+        &id,
+        "decisions",
+        json!({"task": crate::model::BRAIN_TASK}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("own task"), "{e}");
+    let summary = api_get(o, &format!("/api/tasks/{id}")).await;
+    assert_eq!(summary["task"]["refine"]["round"], 3, "{summary}");
+    let (s, _) = act("finish", json!({})).await;
+    assert_eq!(s, 200);
+    assert!(
+        call_as(o, &agent, &id, "refine_note", json!({"text": "late"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(board().await["board"]["state"], "closed");
+
+    // Its session ends, so Alice is free for the flows after this one.
+    let t = o.task(&id).await.unwrap().unwrap();
+    tasks::stop(o, &t, false).await.unwrap();
+    wait_for("the refining session ends", || async {
+        o.task(&id).await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+}
+
 /// Claude accounts per project (see `accounts`): the owner adds one (the orchestrator may not),
 /// a project's runs sign in with its primary and nothing else, a run cut off by its limit carries
 /// on under the fallback at once and silently, the next run goes back to the primary once it is
@@ -11045,12 +11487,12 @@ async fn session_flow(
     assert_eq!(r["ok"], true, "what waited is handed over");
     let t = o.task(&target.id).await.unwrap().unwrap();
     tasks::stop(o, &t, false).await.unwrap();
-    let ended = wait_for("the stop ends the session on the fleet's side", || async {
-        Some(row_of(join3).await).filter(|r| r.state == "left")
+    // A stopped task is over: it goes back to its own agent, held for nobody. The session is
+    // marked left first and let go of the task just after, so the test waits for both.
+    wait_for("the stop ends the session, holding nothing", || async {
+        Some(row_of(join3).await).filter(|r| r.state == "left" && !r.holds)
     })
     .await;
-    // A stopped task is over: it goes back to its own agent, held for nobody.
-    assert!(!ended.holds);
     let t = o.task(&target.id).await.unwrap().unwrap();
     assert_eq!(
         (t.agent_id.as_deref(), t.status.as_str(), t.running),
@@ -15088,8 +15530,9 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     // Its plan was written with sprints for its waves, as plans were before the roadmap planned
     // by days: it is still read, and the sprints are dropped.
     let members: Vec<(String, bool, i32, bool)> = sqlx::query_as(
+        // The roadmap's tick the approval asks for may already have put them on it (`held`).
         "select jira_key, mine, wave, sprint_target is null from feature_members
-          where feature_task = $1 and state = 'planned' order by position",
+          where feature_task = $1 and state in ('planned', 'held') order by position",
     )
     .bind(&task_id)
     .fetch_all(db)
@@ -15102,6 +15545,64 @@ async fn feature_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
             (mine2.to_owned(), true, 1, true),
         ]
     );
+    // Once it runs, a revised plan is put to the owner without a Claude call (after a refinement,
+    // say), the owner's alone, and approved it becomes the feature's as the first did.
+    let owner_agent = task.agent_id.clone().unwrap();
+    let e = call_as(
+        o,
+        &owner_agent,
+        &task_id,
+        "feature_replan",
+        json!({"why": "x"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("store the revised plan first"),
+        "{e}"
+    );
+    let stored = call_as(
+        o,
+        &owner_agent,
+        &task_id,
+        "feature_plan",
+        json!({"spec": f.plan.as_ref().unwrap().0.clone()}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        stored.result.contains("Revised plan stored"),
+        "{}",
+        stored.result
+    );
+    call_as(
+        o,
+        &owner_agent,
+        &task_id,
+        "feature_replan",
+        json!({"why": "The refinement settled consent: same tickets, clearer whys."}),
+    )
+    .await
+    .unwrap();
+    let replan: HumanItemRow = sqlx::query_as(
+        "select * from human_items where task_id = $1 and kind = $2 and state = 'open'",
+    )
+    .bind(&task_id)
+    .bind(crate::features::FEATURE_REPLAN)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(replan.route, None);
+    assert!(
+        human::answer(o, replan.id, Answer::Accept, human::By::PlanGate)
+            .await
+            .is_err()
+    );
+    owner_answer(o, replan.id, Answer::Accept).await.unwrap();
+    let f = crate::features::get(o, &task_id).await.unwrap().unwrap();
+    assert_eq!((f.state.as_str(), f.plan_version), ("active", 2));
+    assert!(f.draft.is_none());
     let outside: Vec<(String, bool)> = sqlx::query_as(
         "select on_key, outside from feature_deps where feature_task = $1 and jira_key = $2 order by on_key",
     )
@@ -21814,6 +22315,7 @@ async fn lifecycle() {
     Box::pin(watch_flow(&o, &db)).await;
     Box::pin(snooze_flow(&o, &db, &chat)).await;
     Box::pin(pick_flow(&o, &db, &chat)).await;
+    Box::pin(refine_flow(&o, &db, &chat)).await;
     // Node 3 runs demo by now (the first node was revoked in step 12).
     Box::pin(accounts_flow(&o, &db, &chat, &data_dir3)).await;
     Box::pin(agent_chatter_flow(&o, &db, &chat)).await;

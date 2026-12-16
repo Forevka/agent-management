@@ -27,7 +27,13 @@ use crate::{
 };
 
 /// The items that carry the buttons: an agent's requests of the owner.
-pub const KINDS: [&str; 4] = ["ask", "plan", "question", "permission"];
+pub const KINDS: [&str; 5] = [
+    "ask",
+    "plan",
+    "question",
+    "permission",
+    crate::questionnaire::KIND,
+];
 
 /// How long the agent is told a snooze is for, and when a snooze ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +261,7 @@ mod tests {
             snoozed_until: None,
             reminder_msg: None,
             picked: None,
+            draft: None,
         }
     }
 

@@ -99,6 +99,34 @@ function base64(bytes: Uint8Array): string {
   return btoa(s)
 }
 
+/// Uploads a file to the task at `path` (`/api/tasks/<id>/attachments`) through the same
+/// begin/chunk/finish the agents use, saying how far it got (`Hashing…`, `Uploading 2/5…`,
+/// `Checking…`), and answers the attachment it became. The form below and the refinement board's
+/// drop both go through here, so the limits and the secret check stay the server's alone.
+export async function uploadFile(
+  path: string,
+  file: File,
+  title: string,
+  progress: (said: string) => void = () => {},
+): Promise<Attachment> {
+  progress('Hashing…')
+  const begin = await api.act<{ upload: number; chunk_size: number }>(path, 'begin', {
+    title: title || file.name,
+    file_name: file.name,
+    size: file.size,
+    sha256: await sha256(file),
+  })
+  const n = Math.ceil(file.size / begin.chunk_size)
+  for (let i = 0; i < n; i++) {
+    progress(`Uploading ${i + 1}/${n}…`)
+    const piece = new Uint8Array(await file.slice(i * begin.chunk_size, (i + 1) * begin.chunk_size).arrayBuffer())
+    await api.act(path, 'chunk', { upload: begin.upload, index: i, data: base64(piece) })
+  }
+  progress('Checking…')
+  const done = await api.act<{ attachment: Attachment }>(path, 'finish', { upload: begin.upload })
+  return done.attachment
+}
+
 /// Adds a link or a file to the task at `path` (`/api/tasks/<id>/attachments`).
 export function AttachForm({ path, onDone }: { path: string; onDone: () => void }) {
   const [title, setTitle] = useState('')
@@ -119,23 +147,7 @@ export function AttachForm({ path, onDone }: { path: string; onDone: () => void 
     setError(null)
     try {
       if (file) {
-        setBusy('Hashing…')
-        const begin = await api.act<{ upload: number; chunk_size: number }>(path, 'begin', {
-          title: title || file.name,
-          file_name: file.name,
-          size: file.size,
-          sha256: await sha256(file),
-        })
-        const n = Math.ceil(file.size / begin.chunk_size)
-        for (let i = 0; i < n; i++) {
-          setBusy(`Uploading ${i + 1}/${n}…`)
-          const piece = new Uint8Array(
-            await file.slice(i * begin.chunk_size, (i + 1) * begin.chunk_size).arrayBuffer(),
-          )
-          await api.act(path, 'chunk', { upload: begin.upload, index: i, data: base64(piece) })
-        }
-        setBusy('Checking…')
-        await api.act(path, 'finish', { upload: begin.upload })
+        await uploadFile(path, file, title, setBusy)
       } else {
         setBusy('Attaching…')
         await api.act(path, 'url', { url, title })

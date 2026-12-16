@@ -277,6 +277,14 @@ pub(crate) fn item_summary(i: &HumanItemRow) -> String {
             None => "A plan to review".into(),
         },
         "permission" => format!("Wants to use {tool}"),
+        crate::questionnaire::KIND => {
+            let n = crate::questionnaire::questions(p).len();
+            format!(
+                "{} ({n} question{})",
+                p["title"].as_str().unwrap_or("Questions"),
+                if n == 1 { "" } else { "s" }
+            )
+        }
         crate::policy::PROPOSAL => format!(
             "Standing order for {}: {}",
             match p["scope"].as_str() {
@@ -322,6 +330,7 @@ mod tests {
             snoozed_until: None,
             reminder_msg: None,
             picked: None,
+            draft: None,
         }
     }
 

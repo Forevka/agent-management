@@ -283,6 +283,10 @@ pub struct HumanItemRow {
     /// owner presses Submit (`human::pick_button`).
     #[sqlx(default)]
     pub picked: Option<Vec<i32>>,
+    /// A questionnaire's answers in progress, saved from the web as the owner goes
+    /// (`questionnaire::save_draft`). Null for every other item.
+    #[sqlx(default)]
+    pub draft: Option<sqlx::types::Json<serde_json::Value>>,
 }
 
 /// Task states. Kept as text in the database so they read well in SQL.

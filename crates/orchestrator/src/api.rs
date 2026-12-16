@@ -72,6 +72,7 @@ pub fn router() -> Router<O> {
         .route("/api/roadmap", get(roadmap).post(roadmap_act))
         .route("/api/features", get(features_list))
         .route("/api/features/{id}", get(feature_detail).post(feature_act))
+        .route("/api/refine/{id}", get(refine_get).post(refine_act))
         .route("/api/roadmap/ticket", get(roadmap_ticket))
         .route("/api/jira", get(jira_issues).post(jira_act))
         .route("/api/jira/issue", get(jira_issue))
@@ -701,6 +702,8 @@ async fn task(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
     let mut v = task_json(&t);
     let turns = open_turns(&o, std::slice::from_ref(&t)).await?;
     v["working"] = json!(working(&t, &turns));
+    // Its refinement board, if it has one (see `refine`).
+    v["refine"] = crate::refine::summary(&o, &t.id).await?;
     v["brief"] = json!(t.brief);
     v["model"] = json!(t.model);
     v["effort"] = json!(t.effort);
@@ -1408,6 +1411,11 @@ async fn item(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
         // question, plan or summary where the page looks for it.
         v["payload"] = human::owner_payload(i);
         v["state"] = json!(i.state);
+        // A questionnaire's answers in progress, and how it was answered.
+        if i.kind == crate::questionnaire::KIND {
+            v["draft"] = json!(i.draft.as_ref().map(|d| &d.0));
+            v["answer"] = json!(i.answer.as_ref().map(|a| &a.0));
+        }
         v
     };
     let mut v = shape(&it);
@@ -1478,6 +1486,13 @@ async fn item_answer(
             let said = crate::snooze::not_needed(&o, id).await?;
             return Ok(Json(json!({"done": said})));
         }
+        // A questionnaire's answers in progress, kept as the owner goes.
+        "draft" => {
+            let said = crate::questionnaire::save_draft(&o, id, &a.body["answers"])
+                .await
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            return Ok(Json(json!({"done": said})));
+        }
         _ => {}
     }
     let mut done: Vec<String> = Vec::new();
@@ -1496,6 +1511,11 @@ async fn item_answer(
         (_, "approve") => Some(Answer::Approve),
         (_, "revise") => Some(Answer::Revise(
             s(&a.body, "feedback").context("write feedback to request changes")?,
+        )),
+        // Every question of a questionnaire, one answer each (see `questionnaire`).
+        (crate::questionnaire::KIND, "answer") => Some(Answer::Form(
+            crate::questionnaire::parse_form(&a.body["form"])
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?,
         )),
         // A pick-several question (`ask --multi`): the options ticked, by their place.
         ("ask", "answer") if a.body["choices"].is_array() => {
@@ -1558,7 +1578,9 @@ async fn item_answer(
             | "sprint_plan"
             | crate::deliverables::DELIVERABLE
             | crate::policy::PROPOSAL
-            | crate::features::FEATURE_PROPOSAL,
+            | crate::features::FEATURE_PROPOSAL
+            | crate::refine::PROPOSAL
+            | crate::features::FEATURE_REPLAN,
             "accept",
         ) => Some(Answer::Accept),
         (
@@ -1569,7 +1591,9 @@ async fn item_answer(
             | "sprint_plan"
             | crate::deliverables::DELIVERABLE
             | crate::policy::PROPOSAL
-            | crate::features::FEATURE_PROPOSAL,
+            | crate::features::FEATURE_PROPOSAL
+            | crate::refine::PROPOSAL
+            | crate::features::FEATURE_REPLAN,
             "dismiss",
         ) => Some(Answer::Dismiss),
         // Only the questions above were asked for.
@@ -2619,6 +2643,7 @@ async fn features_list(State(o): State<O>, h: HeaderMap, Query(q): Query<Feature
     .await?;
     for f in v["features"].as_array_mut().into_iter().flatten() {
         let task = f["task"].as_str().unwrap_or_default().to_owned();
+        f["refine"] = crate::refine::summary(&o, &task).await?;
         f["open_items"] = open
             .iter()
             .filter(|i| i.task_id.as_deref() == Some(task.as_str()))
@@ -2626,6 +2651,29 @@ async fn features_list(State(o): State<O>, h: HeaderMap, Query(q): Query<Feature
             .collect();
     }
     Ok(Json(v))
+}
+
+/// A task's refinement board (see `refine`): its cards, chat, rounds, decisions and questionnaire.
+async fn refine_get(State(o): State<O>, h: HeaderMap, Path(id): Path<String>) -> Api {
+    guard!(o, h);
+    let task = crate::tasks::owner_task(&o, &id).await?;
+    Ok(Json(crate::refine::json(&o, &task).await?))
+}
+
+/// The owner's changes to a board: `open`, `move`, `note`, `area`, `remove`, `place`, `say`,
+/// `start`, `finish` and `decision`.
+async fn refine_act(
+    State(o): State<O>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(a): Json<Act>,
+) -> Api {
+    guard!(o, h, write);
+    let task = crate::tasks::owner_task(&o, &id).await?;
+    crate::refine::owner_act(&o, &task, &a.op, &a.body)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))
 }
 
 /// One feature's page: its plan, its tickets and where each stands.
@@ -2640,6 +2688,8 @@ async fn feature_detail(State(o): State<O>, h: HeaderMap, Path(id): Path<String>
             .fetch_all(&o.db)
             .await?;
     v["items"] = items.iter().map(item_json).collect();
+    // Its refinement board, for the page's Refine button.
+    v["refine"] = crate::refine::summary(&o, v["task"].as_str().unwrap_or_default()).await?;
     Ok(Json(v))
 }
 

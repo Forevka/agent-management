@@ -14,7 +14,8 @@ import { VIEW_PARAM } from './attachment-viewer'
  *
  * F-1064 is a task, Q-87 something the fleet asked the owner, W-38 a check an agent set, A-12 an
  * attachment, H-3 a habit, P-5 a retrospective's proposal, T-40 a todo, R-7 a secretary's rule,
- * S-2 a sprint; and a Jira ticket's key (BIOINS-5702, DAP-12) is one too, of the fleet's copy of
+ * S-2 a sprint, D-3 a decision (one answer of the owner's, kept as data, which opens on its task's
+ * refinement board); and a Jira ticket's key (BIOINS-5702, DAP-12) is one too, of the fleet's copy of
  * every connected Jira. To the owner each is only a code, so wherever one is written (`RefText` finds them
  * in any text) it becomes a link: resting the pointer on it shows what it is and where it stands,
  * a click opens it — a task, and what belongs to one, beside the page; anything else on its own
@@ -53,7 +54,7 @@ export type RefCard = {
  * matched as group 1 rather than looked behind for: a browser without lookbehind (Safari before
  * 16.4) would fail on the pattern, and with it the whole app, which imports this file.
  */
-const CODE = /(^|[^/=?&#.\w-])([FQWAHPTRS]-[1-9]\d{0,9}|[A-Z][A-Z0-9]{1,9}-[1-9]\d{0,9})(?![\w/-])/g
+const CODE = /(^|[^/=?&#.\w-])([FQWAHPTRSD]-[1-9]\d{0,9}|[A-Z][A-Z0-9]{1,9}-[1-9]\d{0,9})(?![\w/-])/g
 
 const KINDS: Record<string, string> = {
   task: 'Task',
@@ -67,6 +68,7 @@ const KINDS: Record<string, string> = {
   rule: 'Secretary rule',
   sprint: 'Sprint',
   ticket: 'Jira ticket',
+  decision: 'Decision',
 }
 
 /** How long a card is kept: a question gets answered, a check fires. */

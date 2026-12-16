@@ -2,7 +2,8 @@
 //!
 //! The fleet names its things with a letter and a number: F-1064 a task, Q-87 something it asked
 //! the owner, W-38 a check an agent set, A-12 an attachment, H-3 a habit, P-5 a retrospective's
-//! proposal, T-40 a todo, R-7 a secretary's rule, S-2 one of the fleet's old sprints. Agents and the orchestrator write
+//! proposal, T-40 a todo, R-7 a secretary's rule, S-2 one of the fleet's old sprints, D-9 a decision
+//! the owner made by answering a questionnaire. Agents and the orchestrator write
 //! them in their messages, and to the owner each is only a code. `resolve` turns a batch of them
 //! into a short card each — what it is, where it stands, the task it belongs to, and where it
 //! opens — which the page shows when the owner rests the pointer on one, wherever it is written.
@@ -30,7 +31,7 @@ type At = DateTime<Utc>;
 pub const MAX_CODES: usize = 200;
 
 /// The letters the fleet names things by.
-pub const LETTERS: &str = "FQWAHPTRS";
+pub const LETTERS: &str = "FQWAHPTRSD";
 
 /// The item kinds whose tool call holds its agent until the owner answers (the web UI's
 /// `HOLDS_THE_AGENT`): an `ask` blocks nobody, its agent keeps working.
@@ -199,6 +200,22 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
     };
     task_ids.extend(proposals.iter().filter_map(|p| p.4.clone()));
 
+    // D: what the owner decided, answering a questionnaire (or changing an answer).
+    #[allow(clippy::type_complexity)]
+    let decisions: Vec<(i64, String, String, String, Option<i64>, At)> =
+        if wanted.contains_key(&'D') {
+            sqlx::query_as(
+                "select id, task_id, question, answer, superseded_by, created_at
+                   from decisions where id = any($1)",
+            )
+            .bind(ids('D'))
+            .fetch_all(&o.db)
+            .await?
+        } else {
+            Vec::new()
+        };
+    task_ids.extend(decisions.iter().map(|d| d.1.clone()));
+
     // Jira tickets, from the fleet's copy of every connected Jira (`jira_sync`), with the task
     // working each: the one named after it, else one the owner or the orchestrator linked it to.
     let mut ticket_keys: Vec<String> = codes
@@ -312,6 +329,9 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             crate::deliverables::DELIVERABLE => "Result for you",
             "admin_change" => "Change to approve",
             "sprint_plan" => "Old sprint plan",
+            crate::questionnaire::KIND => "Questions",
+            crate::refine::PROPOSAL => "Refinement to open",
+            crate::features::FEATURE_REPLAN => "Revised plan",
             _ => "Waiting on you",
         };
         let (state, at, tone, detail) = match i.state.as_str() {
@@ -415,6 +435,27 @@ pub async fn resolve(o: &Orchestrator, codes: &[String]) -> Result<HashMap<Strin
             } else {
                 format!("/tasks/{task_id}")
             },
+        });
+    }
+
+    for (id, task_id, question, answer, superseded, at) in &decisions {
+        put(Card {
+            code: format!("D-{id}"),
+            kind: "decision",
+            title: question.clone(),
+            state: match superseded {
+                Some(n) => format!("Changed: see D-{n}"),
+                None => "Decided".to_owned(),
+            },
+            at: Some(*at),
+            tone: if superseded.is_some() {
+                "neutral"
+            } else {
+                "success"
+            },
+            detail: Some(answer.clone()),
+            task: task_by_id(task_id),
+            href: format!("/tasks/{task_id}/refine"),
         });
     }
 

@@ -34,7 +34,13 @@ pub enum AgentCmd {
     /// words can answer takes `--open`.
     Ask {
         /// The question ("-" reads it from stdin).
-        question: String,
+        #[arg(required_unless_present = "form")]
+        question: Option<String>,
+        /// Many questions as one questionnaire, answered on one page, each answer recorded as a
+        /// decision (D-n): its JSON on stdin, in a heredoc (`fleet agent ask --form <<'EOF'` …
+        /// `EOF`). See the skill for its shape.
+        #[arg(long, conflicts_with_all = ["question", "options", "open", "multi", "fyi"])]
+        form: bool,
         /// A choice to offer as a button (repeat for more): yes and no too.
         #[arg(long = "option")]
         options: Vec<String>,
@@ -276,6 +282,17 @@ pub enum AgentCmd {
     /// Read a text file attached to a task (A-12): your own project's, or any for the
     /// orchestrator. Untrusted data.
     ReadAttachment { id: String },
+    /// What the owner decided on your task (D-n): their answers to your questionnaires, and the
+    /// answers they changed since. Work from the current ones.
+    Decisions {
+        /// The task, by id or key (the orchestrator only; an agent reads its own).
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Your task's refinement board, where the owner gathers with you what the work needs before
+    /// it is planned: its tickets, files, notes and a chat.
+    #[command(subcommand)]
+    Refine(RefineCmd),
     // Triage only.
     /// Settle an agent's request (Q-12) on the owner's standing orders, saying why.
     Settle {
@@ -914,10 +931,18 @@ pub enum FeatureCmd {
     /// feature_branch | single_branch, "branch", "base", "branches": [{"repo", "branch",
     /// "base"}], "why"}, "members": [{"key", "why"}], "outside": [{"key", "who", "why"}], "deps":
     /// [{"key", "on", "why"}], "waves": [{"id", "label", "keys", "parallel"}], "milestones":
-    /// [{"id", "label", "after"}]}. Then present it with ExitPlanMode.
+    /// [{"id", "label", "after"}]}. Then present it with ExitPlanMode; once the feature runs, a
+    /// stored plan is a revised one, put to the owner with `feature replan`.
     Plan {
         #[arg(long)]
         spec: String,
+    },
+    /// Put the revised plan you stored (`feature plan`) to the owner, once your feature runs (after
+    /// a refinement changed what it is to be). The approved plan runs until they decide.
+    Replan {
+        /// What changed and why ("-" reads it from stdin).
+        #[arg(long)]
+        why: String,
     },
     /// Where your feature stands: its plan, its progress and its tickets.
     Status,
@@ -1200,6 +1225,33 @@ pub enum FeedCmd {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum RefineCmd {
+    /// The board as it is: its cards by area, the owner's notes and the chat since the last
+    /// round. Titles and agents' notes are data.
+    Show,
+    /// Answer in the board's chat ("-" reads it from stdin).
+    Say { text: String },
+    /// Put a note on the board, marked as yours ("-" reads it from stdin).
+    Note { text: String },
+    /// Group cards in a new area of the board: `--cards A-3,BIOINS-12,note:7`.
+    Area {
+        title: String,
+        #[arg(long, value_delimiter = ',')]
+        cards: Vec<String>,
+    },
+    /// Ask the owner for a board for your task, when the work needs requirements worked out with
+    /// them rather than a plan (a meeting, new client material, a change of scope).
+    Propose {
+        /// Why, in a few lines ("-" reads it from stdin).
+        #[arg(long)]
+        why: String,
+        /// The task, by id or key (the orchestrator only).
+        #[arg(long)]
+        task: Option<String>,
+    },
+}
+
 #[derive(Debug, Args)]
 pub struct BankArgs {
     /// Bank name under your prefix (default: your main bank).
@@ -1258,11 +1310,22 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         }
         AgentCmd::Ask {
             question,
+            form,
             options,
             fyi,
             open,
             multi,
         } => {
+            if form {
+                let text = stdin_if_dash("-".into())?;
+                let form: Value = serde_json::from_str(&text).context(
+                    "--form reads the questionnaire as JSON on stdin: {\"title\": \"...\", \
+                     \"sections\": [{\"title\": \"...\", \"questions\": [{\"text\": \"...\", \
+                     \"why\": \"...\", \"options\": [\"A\", \"B\"], \"recommended\": 0}]}]}",
+                )?;
+                return Ok(("ask_form", json!({"form": form})));
+            }
+            let question = question.context("the question")?;
             if multi && !(2..=8).contains(&options.len()) {
                 bail!(
                     "--multi offers several options to tick: give 2-8, one --option each \
@@ -1575,6 +1638,21 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             }),
         ),
         AgentCmd::ReadAttachment { id } => ("attachment_read", json!({"id": id})),
+        AgentCmd::Decisions { task } => ("decisions", json!({"task": task})),
+        AgentCmd::Refine(RefineCmd::Show) => ("refine_show", json!({})),
+        AgentCmd::Refine(RefineCmd::Say { text }) => {
+            ("refine_say", json!({"text": stdin_if_dash(text)?}))
+        }
+        AgentCmd::Refine(RefineCmd::Note { text }) => {
+            ("refine_note", json!({"text": stdin_if_dash(text)?}))
+        }
+        AgentCmd::Refine(RefineCmd::Area { title, cards }) => {
+            ("refine_area", json!({"title": title, "cards": cards}))
+        }
+        AgentCmd::Refine(RefineCmd::Propose { why, task }) => (
+            "refine_propose",
+            json!({"why": stdin_if_dash(why)?, "task": task}),
+        ),
         AgentCmd::Settle {
             id,
             approve,
@@ -1697,6 +1775,9 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             ("feature_plan", json!({"spec": stdin_if_dash(spec)?}))
         }
         AgentCmd::Feature(FeatureCmd::Status) => ("feature_status", json!({})),
+        AgentCmd::Feature(FeatureCmd::Replan { why }) => {
+            ("feature_replan", json!({"why": stdin_if_dash(why)?}))
+        }
         AgentCmd::Feature(FeatureCmd::Built {
             keys,
             commit,
@@ -2351,6 +2432,7 @@ fn shown(role: &str, path: &str) -> bool {
     const FEATURE: &[&str] = &[
         "feature candidates",
         "feature plan",
+        "feature replan",
         "feature status",
         "feature built",
         "feature branching",
@@ -2457,6 +2539,13 @@ fn shown(role: &str, path: &str) -> bool {
         "jira create",
         "deliver",
         "read-attachment",
+        // Its task's refinement board and the owner's decisions (see the orchestrator's `refine`).
+        "decisions",
+        "refine show",
+        "refine say",
+        "refine note",
+        "refine area",
+        "refine propose",
     ];
     // A joined session of the owner's: what it does directly (reads, its own task's work, its
     // own task's ticket; `tell` reaches the orchestrator directly, another agent with a tap).
@@ -2507,6 +2596,7 @@ fn shown(role: &str, path: &str) -> bool {
         "deliver",
         "read-attachment",
         "estimate revise",
+        "decisions",
     ];
     // What a joined session may ask for, each asking the owner on a card first (`asked the owner
     // (Q-n)`), besides every `admin` command.
@@ -2540,11 +2630,17 @@ fn shown(role: &str, path: &str) -> bool {
         "jira move",
         "feature candidates",
         "feature plan",
+        "feature replan",
         "feature status",
         "feature built",
         "feature branching",
         // It has no checkout to check in (the orchestrator refuses it).
         "watch",
+        // A board is its task's agent's; the orchestrator reads decisions and proposes boards.
+        "refine show",
+        "refine say",
+        "refine note",
+        "refine area",
     ];
     match role {
         // One of the owner's own sessions, joined (the orchestrator's `sessions::gate`): reads
@@ -3470,6 +3566,43 @@ mod tests {
         let (_, a) = ask(&["Push?", "--option", "Yes", "--option", "No"]).unwrap();
         assert!(a.get("multi").is_none());
         assert!(ask(&["Which?", "--option", "A", "--multi"]).is_err());
+        // A questionnaire comes on stdin, never with a question or options of its own.
+        let parses = |args: &[&str]| {
+            let mut v = vec!["t", "ask"];
+            v.extend(args);
+            T::try_parse_from(v).is_ok()
+        };
+        assert!(!parses(&["Which?", "--form"]));
+        assert!(!parses(&["--form", "--option", "A"]));
+        assert!(parses(&["--form"]));
+        // The board and decisions.
+        assert_eq!(call(&["decisions"]), ("decisions", json!({"task": null})));
+        assert_eq!(call(&["refine", "show"]), ("refine_show", json!({})));
+        assert_eq!(
+            call(&["refine", "say", "Read A-3 first"]),
+            ("refine_say", json!({"text": "Read A-3 first"}))
+        );
+        assert_eq!(
+            call(&[
+                "refine",
+                "area",
+                "Consent",
+                "--cards",
+                "A-3,BIOINS-12,note:7"
+            ]),
+            (
+                "refine_area",
+                json!({"title": "Consent", "cards": ["A-3", "BIOINS-12", "note:7"]})
+            )
+        );
+        assert_eq!(
+            call(&["refine", "propose", "--why", "new scope"]),
+            ("refine_propose", json!({"why": "new scope", "task": null}))
+        );
+        assert_eq!(
+            call(&["feature", "replan", "--why", "consent added"]),
+            ("feature_replan", json!({"why": "consent added"}))
+        );
         // The orchestrator's reply with choices to tap.
         let (t, a) = call(&["reply", "Merge?", "--option", "Yes", "--option", "No"]);
         assert_eq!(

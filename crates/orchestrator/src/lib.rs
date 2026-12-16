@@ -47,6 +47,8 @@ pub mod planner;
 pub mod policy;
 pub mod preflight;
 pub mod prompts;
+pub mod questionnaire;
+pub mod refine;
 pub mod refs;
 pub mod releases;
 pub mod retro;

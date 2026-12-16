@@ -67,7 +67,7 @@ const MAIN: Page[] = [
   { label: 'Triage', path: '/triage', icon: FilterIcon },
   { label: 'Roadmap', path: '/roadmap', icon: Calendar03Icon },
   { label: 'Jira', path: '/jira', icon: Ticket01Icon },
-  { label: 'Tasks', path: '/tasks', icon: CheckListIcon, match: ['/tasks/:id', '/tasks/:id/session'] },
+  { label: 'Tasks', path: '/tasks', icon: CheckListIcon, match: ['/tasks/:id', '/tasks/:id/session', '/tasks/:id/refine'] },
   { label: 'Sessions', path: '/sessions', icon: PlayCircleIcon },
   { label: 'People', path: '/people', icon: UserGroupIcon, match: ['/people/:id'] },
   { label: 'Retro', path: '/retro', icon: AiBrain01Icon },

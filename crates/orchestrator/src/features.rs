@@ -39,9 +39,10 @@ use crate::{
 
 /// The feature owner's own tools: what it reads its feature from, its plan, how its work lands,
 /// and the tickets it built itself.
-pub const TOOLS: [&str; 5] = [
+pub const TOOLS: [&str; 6] = [
     "feature_candidates",
     "feature_plan",
+    "feature_replan",
     "feature_status",
     "feature_built",
     "feature_branching",
@@ -1011,7 +1012,9 @@ pub async fn apply_plan(o: &Arc<Orchestrator>, item: &crate::model::HumanItemRow
     let mut tx = o.db.begin().await?;
     let version: i32 = sqlx::query_scalar(
         "update features set plan = $2, plan_version = plan_version + 1, draft = null, draft_at = null,
-                state = case when state = 'planning' then 'active' else state end,
+                -- A revised plan wakes a feature asleep (its tickets were done) to run what it
+                -- adds; one whose tickets are all done goes back to sleep at the next release.
+                state = case when state in ('planning', 'dormant') then 'active' else state end,
                 area = $3, code_paths = $4, labels = $5, branching = $6,
                 approved_item = $7, approved_at = now(), updated_at = now()
           where task_id = $1 returning plan_version",
@@ -2125,9 +2128,10 @@ pub async fn tool(
         "feature_candidates" => candidates(o, &f).await,
         "feature_plan" => {
             ensure!(
-                f.state == "planning",
-                "{}'s plan is approved; changing it comes in a later release of the fleet",
-                f.root_key
+                matches!(f.state.as_str(), "planning" | "active" | "dormant"),
+                "{} is {}: its plan no longer changes",
+                f.root_key,
+                f.state
             );
             let raw: Value = match &args["spec"] {
                 Value::String(s) => serde_json::from_str(s).context("the plan is not JSON")?,
@@ -2140,11 +2144,22 @@ pub async fn tool(
                 .bind(sqlx::types::Json(json!(spec)))
                 .execute(&o.db)
                 .await?;
-            Ok(format!(
-                "Plan stored: {}\nNow present it with ExitPlanMode, in words the owner can approve: \
-                 they see this stored plan beside your text, and approve the two together.",
-                summary(&spec)
-            ))
+            Ok(if f.state == "planning" {
+                format!(
+                    "Plan stored: {}\nNow present it with ExitPlanMode, in words the owner can approve: \
+                     they see this stored plan beside your text, and approve the two together.",
+                    summary(&spec)
+                )
+            } else {
+                format!(
+                    "Revised plan stored: {}\nNow put it to the owner: `fleet agent feature replan \
+                     --why \"what changed and why\"`. Until they approve it, the approved plan runs.",
+                    summary(&spec)
+                )
+            })
+        }
+        "feature_replan" => {
+            replan(o, task, agent, &f, args["why"].as_str().unwrap_or_default()).await
         }
         "feature_status" => {
             let mut out = status(o, &f).await?;
@@ -2161,6 +2176,194 @@ pub async fn tool(
         "feature_branching" => set_branching(o, &f, &agent.name, args).await,
         other => bail!("{other} is not a feature owner's tool"),
     }
+}
+
+/// A running feature's owner puts its stored revised plan to the owner (after a refinement, say):
+/// an owner-only card, approved as a first plan is (`apply_plan`), refused while one waits.
+async fn replan(
+    o: &Arc<Orchestrator>,
+    task: &TaskRow,
+    agent: &AgentRow,
+    f: &FeatureRow,
+    why: &str,
+) -> Result<String> {
+    let why = clip(why.trim(), 3000);
+    ensure!(!why.is_empty(), "say what changed and why (--why)");
+    ensure!(
+        f.state != "planning",
+        "{} is still planning: present its plan with ExitPlanMode",
+        f.root_key
+    );
+    ensure!(
+        f.draft.is_some(),
+        "store the revised plan first: `fleet agent feature plan --spec -`"
+    );
+    let waiting: Option<i64> = sqlx::query_scalar(
+        "select id from human_items where task_id = $1 and kind = $2 and state = 'open' limit 1",
+    )
+    .bind(&task.id)
+    .bind(FEATURE_REPLAN)
+    .fetch_optional(&o.db)
+    .await?;
+    if let Some(id) = waiting {
+        bail!("Q-{id}, your earlier revised plan, still waits for the owner");
+    }
+    let snap = plan_snapshot(o, task)
+        .await?
+        .context("no stored plan to put to the owner")?;
+    let spec: Spec = serde_json::from_value(snap["spec"].clone()).context("the stored plan")?;
+    let row = crate::human::create(
+        o,
+        crate::human::NewItem {
+            task: Some(task),
+            project: None,
+            agent_id: Some(agent.id.clone()),
+            kind: FEATURE_REPLAN,
+            blocking: false,
+            payload: json!({
+                "title": format!("Revised plan for {}", f.root_key),
+                "summary": summary(&spec),
+                "why": why,
+                "feature_plan": snap,
+            }),
+            node_id: None,
+            call_id: None,
+        },
+    )
+    .await?;
+    Ok(format!(
+        "Put to the owner as Q-{}. The approved plan runs until they decide; their answer arrives \
+         as a message starting with [Revised plan Q-{}.",
+        row.id, row.id
+    ))
+}
+
+/// The tasks of a feature's tickets at work land their work the new way from now on: each is
+/// told. Returns the tickets whose tasks were told.
+async fn tell_at_work(
+    o: &Arc<Orchestrator>,
+    f: &FeatureRow,
+    new: &Branching,
+) -> Result<Vec<String>> {
+    let at_work: Vec<(String, String)> = sqlx::query_as(
+        "select m.jira_key, m.task_id from feature_members m
+          where m.feature_task = $1 and m.state in ('started', 'built') and m.task_id is not null",
+    )
+    .bind(&f.task_id)
+    .fetch_all(&o.db)
+    .await?;
+    let mut told = Vec::new();
+    for (key, id) in at_work {
+        let Some(t) = o.task(&id).await? else {
+            continue;
+        };
+        if tasks::is_finished(&t) {
+            continue;
+        }
+        let msg = format!(
+            "[Follow-up from the orchestrator] How the feature {} lands changed: {} {} Why: {}",
+            f.root_key,
+            new.landing(),
+            lands_text(new),
+            tasks::untrusted(&new.why, 500)
+        );
+        match tasks::deliver(o, &t, msg).await {
+            Ok(_) => told.push(key),
+            Err(e) => tracing::warn!("telling {id} of {}'s branching failed: {e:#}", f.root_key),
+        }
+    }
+    Ok(told)
+}
+
+/// The owner's answer to a revised plan (`human::apply`).
+pub(crate) async fn answer_replan(
+    o: &Arc<Orchestrator>,
+    row: &crate::model::HumanItemRow,
+    approve: bool,
+) -> Result<(String, Value)> {
+    let task = o
+        .task(row.task_id.as_deref().context("the plan has no task")?)
+        .await?
+        .context("task gone")?;
+    if approve {
+        let before = get(o, &task.id).await?.context("the feature is gone")?;
+        let old_branching = before
+            .plan
+            .as_ref()
+            .and_then(|p| serde_json::from_value::<Spec>(p.0.clone()).ok())
+            .map(|s| s.branching);
+        let new_keys: Vec<String> = row.payload.0["feature_plan"]["spec"]["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["key"].as_str().map(str::to_uppercase))
+            .collect();
+        {
+            // Under the roadmap's lock, as the owner's own moves are: the tickets the revision
+            // leaves out, not started yet, come off the plan and the roadmap (one at work keeps
+            // its task), then the revision becomes the plan.
+            let lock = o.task_lock("~roadmap");
+            let _held = lock.lock().await;
+            let omitted: Vec<String> = sqlx::query_scalar(
+                "select jira_key from feature_members
+                  where feature_task = $1 and state in ('planned', 'held', 'released')
+                    and jira_key <> all($2)",
+            )
+            .bind(&task.id)
+            .bind(&new_keys)
+            .fetch_all(&o.db)
+            .await?;
+            if !omitted.is_empty() && before.state == "active" {
+                move_locked(o, &before, &omitted, Move::Drop, "owner").await?;
+            }
+            apply_plan(o, row).await?;
+        }
+        // How it lands changed with it: the tasks at work are told, as on `feature branching`.
+        if let Some(after) = get(o, &task.id).await?
+            && let Some(new) = after
+                .plan
+                .as_ref()
+                .and_then(|p| serde_json::from_value::<Spec>(p.0.clone()).ok())
+                .map(|s| s.branching)
+            && old_branching.as_ref().is_some_and(|old| {
+                Branching {
+                    why: String::new(),
+                    ..old.clone()
+                } != Branching {
+                    why: String::new(),
+                    ..new.clone()
+                }
+            })
+        {
+            tell_at_work(o, &after, &new).await?;
+        }
+        let _ = crate::tasks::deliver(
+            o,
+            &task,
+            format!(
+                "[Revised plan Q-{} approved by the human] It is the \
+                 feature's plan now.",
+                row.id
+            ),
+        )
+        .await;
+        return Ok(("revised plan approved".into(), json!({"approved": true})));
+    }
+    sqlx::query("update features set draft = null, draft_at = null where task_id = $1")
+        .bind(&task.id)
+        .execute(&o.db)
+        .await?;
+    let _ = crate::tasks::deliver(
+        o,
+        &task,
+        format!(
+            "[Revised plan Q-{} not approved by the human] The approved plan \
+             stays. Ask them what they want changed if it is not clear.",
+            row.id
+        ),
+    )
+    .await;
+    Ok(("revised plan rejected".into(), json!({"approved": false})))
 }
 
 /// Whether the feature's approved plan has its owner build the tickets itself (`single_branch`).
@@ -2595,34 +2798,7 @@ async fn set_branching(
         )),
     )
     .await;
-    // The tasks of its tickets at work land their work the new way from now on.
-    let at_work: Vec<(String, String)> = sqlx::query_as(
-        "select m.jira_key, m.task_id from feature_members m
-          where m.feature_task = $1 and m.state in ('started', 'built') and m.task_id is not null",
-    )
-    .bind(&f.task_id)
-    .fetch_all(&o.db)
-    .await?;
-    let mut told = Vec::new();
-    for (key, id) in at_work {
-        let Some(t) = o.task(&id).await? else {
-            continue;
-        };
-        if tasks::is_finished(&t) {
-            continue;
-        }
-        let msg = format!(
-            "[Follow-up from the orchestrator] How the feature {} lands changed: {} {} Why: {}",
-            f.root_key,
-            new.landing(),
-            lands_text(&new),
-            tasks::untrusted(&new.why, 500)
-        );
-        match tasks::deliver(o, &t, msg).await {
-            Ok(_) => told.push(key),
-            Err(e) => tracing::warn!("telling {id} of {}'s branching failed: {e:#}", f.root_key),
-        }
-    }
+    let told = tell_at_work(o, f, &new).await?;
     crate::roadmap::tick_soon(o);
     Ok(format!(
         "It lands {} now (was: {before}).{}{}",
@@ -2804,6 +2980,10 @@ pub async fn brain_tool(o: &Arc<Orchestrator>, name: &str, args: &Value) -> Resu
 
 /// The item that proposes a feature owner to the owner (from the orchestrator).
 pub const FEATURE_PROPOSAL: &str = "feature_proposal";
+
+/// A running feature's revised plan, put to the owner without a Claude call (its session is past
+/// planning): approved, it becomes the feature's as a first plan does (`apply_plan`).
+pub const FEATURE_REPLAN: &str = "feature_replan";
 
 #[cfg(test)]
 mod tests {

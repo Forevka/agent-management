@@ -1091,8 +1091,9 @@ function TicketHistory({ project, jiraKey }: { project: string; jiraKey: string 
 }
 
 /** A ticket's description and due date, read from Jira. Asked only once the owner stays on a
- *  ticket for a moment: moving through the list with the keys reads Jira once, not per row. */
-function Description({ project, jiraKey, issueUrl }: { project: string; jiraKey: string; issueUrl: string }) {
+ *  ticket for a moment: moving through the list with the keys reads Jira once, not per row. Also the
+ *  refinement board's ticket sheet. */
+export function Description({ project, jiraKey, issueUrl }: { project: string; jiraKey: string; issueUrl: string }) {
   const [path, setPath] = useState<string | null>(null)
   useEffect(() => {
     const t = window.setTimeout(

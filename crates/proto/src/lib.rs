@@ -463,6 +463,8 @@ pub const ALLOWED_AS_THEY_ARE: &[&str] = &[
     "roadmap",
     "estimate",
     "feature",
+    "decisions",
+    "refine",
     "todo",
     "escalate",
     "digest",
