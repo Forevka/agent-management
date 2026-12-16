@@ -78,8 +78,10 @@ function RefinePage({ id }: { id: string }) {
   const last = d?.rounds[d.rounds.length - 1]
   // A round is under way while its agent works on it: one that ended its turn without a
   // questionnaire (nothing to ask, or it failed) leaves Start to the owner again.
+  // The first two minutes count too: the agent's turn may not show yet (its text still on the way).
+  const fresh = !!last && Date.now() - new Date(last.started_at).getTime() < 120_000
   const refining =
-    !!d && d.board?.state === 'open' && d.task.working && !!last && last.item === null && last.finished_at === null
+    !!d && d.board?.state === 'open' && (d.task.working || fresh) && !!last && last.item === null && last.finished_at === null
   useEffect(() => {
     setFast(!!d && (d.task.working || refining))
   }, [d, refining])

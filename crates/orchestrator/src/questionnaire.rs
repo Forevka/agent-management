@@ -471,7 +471,11 @@ pub async fn button(o: &Arc<Orchestrator>, data: &str, msg: Option<i64>) -> Resu
         }
         "ok" => {
             let said = match all_recommended(&row.payload.0) {
-                Ok(form) => human::answer(o, id, Answer::Form(form), By::Owner).await?,
+                // Whatever came of it (answered elsewhere meanwhile, too), the confirmation says
+                // so and loses its buttons.
+                Ok(form) => human::answer(o, id, Answer::Form(form), By::Owner)
+                    .await
+                    .unwrap_or_else(|e| format!("{e:#}")),
                 Err(e) => format!("{e:#}"),
             };
             if let Some(msg) = msg {
