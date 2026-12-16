@@ -713,9 +713,11 @@ export function FeatureCards({ project }: { project?: string }) {
         const status = f.needs_you > 0 ? 'needs_you' : f.state === 'dormant' && done ? 'done' : f.state
         const names = [...new Set([f.owner, ...f.members.map((m) => m.by)].filter((n): n is string => !!n))]
         // The card's own tray shows only while it is open, so the way to its refinement board sits
-        // under it, always in view.
+        // under it, always in view. The wrapper takes the card's width: the card is a size
+        // container (`container-type: inline-size`), which gives it no width of its own, so a
+        // wrapper that shrinks to its content would squeeze it to nothing.
         return (
-          <Stack key={f.task} gap="1">
+          <Stack key={f.task} gap="1" style={{ width: 320, maxWidth: '100%' }}>
           <ProjectCard
             title={`${f.root} · ${f.title}`}
             // The ring counts what has landed: done, or built in the feature branch.
