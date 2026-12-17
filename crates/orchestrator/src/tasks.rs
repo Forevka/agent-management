@@ -919,9 +919,19 @@ async fn dispatch_locked(
         .execute(&o.db)
         .await?;
     }
-    // A resumed session grown past `FLEET_COMPACT_AT_TOKENS` is compacted first: the run starts
-    // with `/compact`, and what it was given follows as its next message (see `compact`). A
-    // failure to tell only leaves it as large as it was.
+    // What the brain is given, text by text: the owner's are among them even when several go as
+    // one turn (see `secretary::Turn::first`).
+    let given: Vec<String> = if task.id == crate::model::BRAIN_TASK {
+        sqlx::query_scalar("select text from messages where run_id = $1 order by id")
+            .bind(&run_id)
+            .fetch_all(&o.db)
+            .await?
+    } else {
+        Vec::new()
+    };
+    // A resumed session grown past its threshold (`FLEET_COMPACT_AT_TOKENS`) is compacted first:
+    // the run starts with `/compact`, and what it was given follows as its next message (see
+    // `compact`). A failure to tell only leaves it as large as it was.
     let compact = match resume.as_deref() {
         Some(session) => crate::compact::due(o, task, session)
             .await
@@ -970,9 +980,25 @@ async fn dispatch_locked(
     let then = compact.map(|tokens| {
         (
             tokens,
-            std::mem::replace(&mut spawn.prompt, crate::compact::COMMAND.to_owned()),
+            std::mem::replace(&mut spawn.prompt, crate::compact::command(task).to_owned()),
         )
     });
+    // The run's turns, before it can start one: the compaction's, when it starts with one, then
+    // that of all its texts.
+    let first = if prompt.is_some() && waited == 0 {
+        origin.clone()
+    } else {
+        Origin::Other
+    };
+    let mut turns = Vec::new();
+    if then.is_some() {
+        turns.push(crate::secretary::Turn::of(
+            Origin::Other,
+            crate::compact::command(task),
+        ));
+    }
+    turns.push(crate::secretary::Turn::first(first, &given));
+    crate::secretary::run_started(o, &task.id, &run_id, turns);
     let first_text = spawn.prompt.clone();
     o.server
         .send(node.id.parse()?, Body::SpawnAgent(Box::new(spawn)));
@@ -998,15 +1024,9 @@ async fn dispatch_locked(
         );
         o.record_in(&task.id, &text).await;
         o.working.message_sent(&task.id, &run_id);
-        o.note(task, "note", &esc(&crate::compact::page_note(tokens)))
+        o.note(task, "note", &esc(&crate::compact::page_note(task, tokens)))
             .await;
     }
-    let first = if prompt.is_some() && waited == 0 {
-        origin.clone()
-    } else {
-        Origin::Other
-    };
-    crate::secretary::run_started(o, &task.id, &run_id, first);
     if crate::model::is_builtin_task(&task.id) {
         // Who must hear if this run fails on its node: the owner, when their own text is in it,
         // even with other texts that waited before it (the secretary's turn bookkeeping above
@@ -2057,15 +2077,19 @@ async fn deliver_locked(
         let (true, Some(node), Some(run_id)) = (task.running, &task.node_id, &task.run_id) else {
             return Ok(false);
         };
+        let turn = crate::secretary::Turn::of(origin.clone(), &text);
         let text = if to_session {
             crate::sessions::frame(&text, from_owner)
         } else {
             text
         };
+        let to = node.parse()?;
+        // Before it goes, so the turn it starts finds it (see `secretary::Turns`).
+        crate::secretary::turn_sent(o, &task.id, run_id, turn);
         // Addressed to this run: if it is gone by the time this arrives, the node hands the
         // text back (`Undelivered` with this run id) and it is redelivered by resuming.
         o.server.send(
-            node.parse()?,
+            to,
             Body::SendToRun {
                 agent_id: agent_id.clone(),
                 task_id: task.id.clone(),
@@ -2076,7 +2100,6 @@ async fn deliver_locked(
         // One more message the run will answer with a turn of its own (see working); recorded
         // under the task's lock, so in the order the run receives them.
         o.working.message_sent(&task.id, run_id);
-        crate::secretary::turn_sent(o, &task.id, run_id, origin.clone());
         // The owner's text sent into a run of the fleet's own sessions that has not started yet
         // (a retry in flight): if that run fails on its node, the owner must hear why.
         if crate::model::is_builtin_task(&task.id)
@@ -2102,15 +2125,19 @@ async fn deliver_locked(
             })
     };
     if let Some(tokens) = compact
-        && send(&task, crate::compact::COMMAND.to_owned())?
+        && send(&task, crate::compact::command(&task).to_owned())?
     {
-        o.record_in(&task.id, crate::compact::COMMAND).await;
+        o.record_in(&task.id, crate::compact::command(&task)).await;
         let text = crate::compact::after(o, &task, tokens, &text).await;
         // The same run, which `send` just reached: it cannot be refused now.
         send(&task, text.clone())?;
         o.record_in(&task.id, &text).await;
-        o.note(&task, "note", &esc(&crate::compact::page_note(tokens)))
-            .await;
+        o.note(
+            &task,
+            "note",
+            &esc(&crate::compact::page_note(&task, tokens)),
+        )
+        .await;
         return Ok(Delivered::ToRun);
     }
     if send(&task, text.clone())? {

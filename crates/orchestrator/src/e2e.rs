@@ -3700,18 +3700,16 @@ async fn triage_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     })
     .await;
     assert!(row(door).await.carded_at.is_some() && row(fence).await.carded_at.is_some());
-    let buttons = chat
-        .ops
-        .lock()
-        .unwrap()
-        .iter()
-        .find_map(|op| match op {
+    // Its row is kept first, and the card goes out after it.
+    let buttons = wait_for("the card in front of the owner", || async {
+        chat.ops.lock().unwrap().iter().find_map(|op| match op {
             Op::Send { html, keyboard, .. } if html.contains(&format!("C-{card}</b>")) => {
                 Some(keyboard.len())
             }
             _ => None,
         })
-        .expect("the card in front of the owner");
+    })
+    .await;
     assert_eq!(buttons, 2, "its two options");
     // Under triage's words, what each button does to each request, in the orchestrator's words.
     let shown_card = chat
@@ -14788,6 +14786,151 @@ async fn idle_slots_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         .unwrap();
 }
 
+/// What the brain writes on the owner's message without `fleet agent reply` is posted where they
+/// wrote, once, and nothing more is when it did reply (see `secretary::Turns`). And its session,
+/// grown past `FLEET_BRAIN_COMPACT_AT_TOKENS`, is compacted before its next turn, which takes
+/// nothing from whose turn is whose.
+async fn brain_answers_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &Arc<FakeChat>) {
+    let posted = |text: &str| -> Vec<Option<i64>> {
+        chat.sent()
+            .iter()
+            .filter(|(_, _, html, _)| html == text)
+            .map(|(_, topic, _, _)| *topic)
+            .collect()
+    };
+    let write = |id: i64, topic: Option<i64>, text: &str| -> fleet_telegram::Message {
+        serde_json::from_value(json!({
+            "message_id": id,
+            "date": 1_700_000_000,
+            "chat": { "id": -100, "type": "supergroup", "is_forum": true },
+            "from": { "id": 42, "is_bot": false, "first_name": "Owner" },
+            "is_topic_message": topic.is_some(),
+            "message_thread_id": topic,
+            "text": text,
+        }))
+        .unwrap()
+    };
+    let from: i64 = sqlx::query_scalar("select coalesce(max(id), 0) from task_events")
+        .fetch_one(db)
+        .await
+        .unwrap();
+
+    // Written on the web: the answer goes to General, where the question is shown.
+    api_post(
+        o,
+        "/api/tasks/brain",
+        json!({"op": "send", "body": {"text": "unsent-probe first compact-grow"}}),
+    )
+    .await;
+    wait_for("the unsent answer is posted", || async {
+        (!posted("Only in my session: first").is_empty()).then_some(())
+    })
+    .await;
+
+    // Its session is at 750k now: compacted before the next turn, the owner's next message still
+    // gets its own answer, in the project's "needs you" it was written in.
+    let topic = tasks::needs_you(o, "demo").await.unwrap();
+    crate::tg::owner_message(o, &write(9101, Some(topic), "unsent-probe second"))
+        .await
+        .unwrap();
+    wait_for("the answer after the compaction is posted", || async {
+        (!posted("Only in my session: second").is_empty()).then_some(())
+    })
+    .await;
+    let ins: Vec<String> = sqlx::query_scalar(
+        "select data from task_events where task_id = 'brain' and kind = 'in' and id > $1 order by id",
+    )
+    .bind(from)
+    .fetch_all(db)
+    .await
+    .unwrap();
+    let at = ins
+        .iter()
+        .position(|t| t == crate::compact::BRAIN_COMMAND)
+        .unwrap_or_else(|| panic!("the brain was not compacted: {ins:#?}"));
+    assert!(
+        ins[at + 1].starts_with("[The orchestrator compacted your session")
+            && ins[at + 1].contains("fleet agent reply"),
+        "{}",
+        ins[at + 1]
+    );
+
+    // It replied: what it also wrote in its session stays there.
+    crate::tg::owner_message(o, &write(9102, None, "unsent-probe third with-reply"))
+        .await
+        .unwrap();
+    wait_for("the brain replies", || async {
+        (!posted("Replied: third").is_empty()).then_some(())
+    })
+    .await;
+    // The next turn ends after that one, so anything posted for it would be there by now.
+    crate::tg::owner_message(o, &write(9103, None, "unsent-probe fourth"))
+        .await
+        .unwrap();
+    wait_for("the last answer is posted", || async {
+        (!posted("Only in my session: fourth").is_empty()).then_some(())
+    })
+    .await;
+    // Two messages taken into one turn, the second after the reply to the first: it started no
+    // turn of its own, so what that turn said last is its answer.
+    crate::tg::owner_message(
+        o,
+        &write(9104, None, "unsent-probe fifth with-reply takes-next"),
+    )
+    .await
+    .unwrap();
+    wait_for("the brain replies to the first of two", || async {
+        (!posted("Replied: fifth").is_empty()).then_some(())
+    })
+    .await;
+    crate::tg::owner_message(o, &write(9105, None, "and one more thing"))
+        .await
+        .unwrap();
+    wait_for("the second of two is answered", || async {
+        (!posted("Only in my session: fifth").is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(posted("Only in my session: fifth"), [None]);
+
+    // Grown again and closed while idle: the run that resumes it starts with the compaction, and
+    // the message it was started for is still the owner's.
+    crate::tg::owner_message(o, &write(9106, None, "unsent-probe sixth compact-grow"))
+        .await
+        .unwrap();
+    wait_for("the grown session answers", || async {
+        (!posted("Only in my session: sixth").is_empty()).then_some(())
+    })
+    .await;
+    let brain = o.task("brain").await.unwrap().unwrap();
+    tasks::stop(o, &brain, true).await.unwrap();
+    wait_for("the idle brain closes", || async {
+        o.task("brain").await.unwrap().filter(|t| !t.running)
+    })
+    .await;
+    crate::tg::owner_message(o, &write(9107, Some(topic), "unsent-probe seventh"))
+        .await
+        .unwrap();
+    wait_for("the resumed brain's answer is posted", || async {
+        (!posted("Only in my session: seventh").is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(posted("Only in my session: seventh"), [Some(topic)]);
+    let compactions: i64 = sqlx::query_scalar(
+        "select count(*) from task_events where task_id = 'brain' and kind = 'in' and data = $1 and id > $2",
+    )
+    .bind(crate::compact::BRAIN_COMMAND)
+    .bind(from)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(compactions, 2);
+    assert_eq!(posted("Only in my session: first"), [None]);
+    assert_eq!(posted("Only in my session: second"), [Some(topic)]);
+    assert_eq!(posted("Only in my session: third"), []);
+    assert_eq!(posted("Replied: third"), [None]);
+    assert_eq!(posted("Only in my session: fourth"), [None]);
+}
+
 /// A session whose context has grown past `FLEET_COMPACT_AT_TOKENS` is compacted before its next
 /// turn (see `compact`): live and idle, with `/compact` sent ahead of the owner's message; resumed,
 /// with `/compact` as the new process's first message and the text right after it. Either way the
@@ -21936,11 +22079,12 @@ async fn lifecycle() {
 
     // 11. Two messages for the idle brain at once (two task reports, say) start one run, and
     //     both reach it.
+    // A process starts with a `skill` line of the fake's own (an `init` starts every turn).
     let inits = || async {
         events(&db, "brain")
             .await
             .iter()
-            .filter(|e| e["type"] == "system" && e["subtype"] == "init")
+            .filter(|e| e["type"] == "skill")
             .count()
     };
     let runs_before = inits().await;
@@ -22385,6 +22529,7 @@ async fn lifecycle() {
     Box::pin(growth_flow(&o, &db)).await;
     Box::pin(idle_slots_flow(&o, &db)).await;
     Box::pin(compact_flow(&o, &db)).await;
+    Box::pin(brain_answers_flow(&o, &db, &chat)).await;
     // Node 3 runs demo by now (the first node was revoked in step 12), so a session joins there.
     Box::pin(session_flow(&o, &db, &data_dir3, &node3)).await;
 

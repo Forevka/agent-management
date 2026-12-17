@@ -7,6 +7,17 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **An answer the orchestrator's brain forgets to send reaches you anyway.** When its turn on your
+  message ends without `fleet agent reply`, what it wrote last is posted where you wrote: General,
+  or the project's "needs you". Nothing extra is posted when it did reply.
+- **The brain's session is compacted** before its next turn once its context reaches
+  `FLEET_BRAIN_COMPACT_AT_TOKENS` (new, 300000 by default; at least 100000, `0` turns it off). Its
+  summary keeps your open requests and decisions, and what it follows. It was one session growing
+  for weeks; past 500k tokens it began to leave its answers unsent. The first turn after this
+  release compacts it, so that answer takes a little longer.
+
+## v0.2.61 — 2026-12-16
+
 - The feature cards on the board and the roadmap have their width again: since v0.2.60 a card
   with Refine under it was squeezed to a narrow strip.
 

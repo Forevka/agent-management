@@ -623,6 +623,14 @@ the threshold (at least 100000), or turn it off (`0`), in `.env`:
 FLEET_COMPACT_AT_TOKENS=700000
 ```
 
+The orchestrator's brain is one conversation that goes on for months, so its
+session is compacted too, the same way but sooner, at 300k tokens. The summary
+keeps what you asked for and decided, and what the brain follows:
+
+```sh
+FLEET_BRAIN_COMPACT_AT_TOKENS=300000
+```
+
 An agent waiting on something a command can check, such as a pipeline or a
 merge request, arms a watch (`fleet agent watch`) instead of a timer. Its node
 runs the check where the agent works, every few minutes, and wakes the agent

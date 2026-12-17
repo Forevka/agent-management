@@ -224,12 +224,18 @@ def jira_token():
 
 
 cut_off = False
-for line in sys.stdin:
+turns = 0
+for line in iter(sys.stdin.readline, ""):
     msg = json.loads(line)
     if msg.get("type") == "control_request":
         out({"type": "control_seen", "request": msg["request"]})
         continue
     text = msg["message"]["content"]
+    # The real CLI starts every turn with an `init`, not only the process; here only the sessions
+    # whose turns the orchestrator keeps do (other tests count a process by its `init`).
+    turns += 1
+    if turns > 1 and os.environ.get("FLEET_ROLE") in ("orchestrator", "secretary"):
+        out({"type": "system", "subtype": "init", "session_id": session})
     # The machine's own login running out mid-session (the accounts flow), as 2.1.331 reports it:
     # a `rate_limit_event` saying `rejected`, and a turn that ends in an error saying so. The real
     # CLI keeps such a session open, signed in with the login that ran out; this one exits with an
@@ -413,6 +419,25 @@ for line in sys.stdin:
              "compact_metadata": {"trigger": "manual", "pre_tokens": 750000, "post_tokens": 20000,
                                   "instructions": text[len("/compact "):]}})
         out({"type": "result", "subtype": "success", "num_turns": 0, "result": "",
+             "total_cost_usd": 0.0})
+        continue
+    # The brain on the owner's message: its answer sent with `reply_owner` ("with-reply"), or only
+    # written in its session, as the real CLI ends a turn (its last words in `result`).
+    if "unsent-probe" in text:
+        word = text.split("unsent-probe ", 1)[1].split()[0]
+        if "with-reply" in text:
+            tool("reply_owner", {"text": "Replied: " + word})
+        # A text sent while this turn runs, taken into it: it gets no turn of its own, as Claude
+        # does between two tool calls.
+        if "takes-next" in text:
+            sys.stdin.readline()
+        ctx = 740000 if "compact-grow" in text else 30000
+        said = "Only in my session: " + word
+        out({"type": "assistant", "parent_tool_use_id": None, "session_id": session,
+             "message": {"content": [{"type": "text", "text": said}],
+                         "usage": {"input_tokens": 5, "cache_read_input_tokens": ctx,
+                                   "cache_creation_input_tokens": 10000, "output_tokens": 7}}})
+        out({"type": "result", "subtype": "success", "num_turns": 1, "result": said,
              "total_cost_usd": 0.0})
         continue
     # A session whose context grows past the threshold (its brief, or a message saying so), and

@@ -610,17 +610,21 @@ impl Orchestrator {
                     }
                 }
                 // The end of a turn ends "typing…".
-                if current && meta.as_ref().is_some_and(|v| v["type"] == "result") {
+                let ended = meta.as_ref().filter(|v| current && v["type"] == "result");
+                if ended.is_some() {
                     // What the agent said stays in its transcript, which the task's page shows:
                     // the owner writes to a task only there, so nothing needs posting.
                     let _ = self.working.turn_ended(&task_id, &run_id);
-                    if task_id == crate::model::SECRETARY_TASK
-                        || task_id == crate::model::BRAIN_TASK
-                    {
-                        crate::secretary::turn_ended(self, &run_id);
-                    }
                 }
-                self.record(&task_id, "out", &json).await?
+                // The start of one, for the sessions whose turns are kept (see
+                // `secretary::Turns`).
+                if current && is_turn_start(&json) {
+                    crate::secretary::turn_started(self, &task_id, &run_id);
+                }
+                self.record(&task_id, "out", &json).await?;
+                if let Some(v) = ended {
+                    crate::secretary::turn_ended(self, &task_id, &run_id, v);
+                }
             }
             AgentEventKind::Stderr { line } => self.record(&task_id, "err", &line).await?,
             AgentEventKind::Exited { code } => {
@@ -889,12 +893,19 @@ impl Orchestrator {
                 // marked gone; if the task has moved on to a newer run, the text simply goes
                 // there.
                 self.record(&task_id, "undelivered", &text).await?;
-                let origin = self
-                    .builtin_runs
-                    .lock()
-                    .unwrap()
-                    .remove(&run_id)
-                    .unwrap_or(crate::tasks::Origin::Other);
+                // A run of the owner's was given others' texts too (and `/compact`): only one that
+                // is theirs goes back as theirs.
+                let origin = {
+                    let mut runs = self.builtin_runs.lock().unwrap();
+                    match runs.get(&run_id) {
+                        Some(crate::tasks::Origin::Owner(_))
+                            if !crate::secretary::from_owner(&text) =>
+                        {
+                            crate::tasks::Origin::Other
+                        }
+                        _ => runs.remove(&run_id).unwrap_or(crate::tasks::Origin::Other),
+                    }
+                };
                 crate::tasks::release_run_messages(self, &run_id).await?;
                 if let Some(task) = task {
                     {
@@ -1378,6 +1389,13 @@ impl Orchestrator {
             .await?;
         Ok(())
     }
+}
+
+/// Whether a line is the `init` Claude starts each turn with, not only each process.
+fn is_turn_start(line: &str) -> bool {
+    line.contains("\"init\"")
+        && serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|v| v["type"] == "system" && v["subtype"] == "init")
 }
 
 /// What an assistant line says in words, if it says anything: a stream-json `assistant` message

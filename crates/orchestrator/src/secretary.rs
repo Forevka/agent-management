@@ -54,59 +54,340 @@ pub const TOOLS: [&str; 10] = [
 /// How every batch text starts (the first turn of a new run may leave out older ones).
 pub const BATCH_PREFIX: &str = "[Inbox batch";
 
-/// The turns the secretary's current run has been handed and not yet finished, oldest first:
-/// every message handed to a run makes one turn ending in one `result` (see `working`), and the
-/// front is the turn it is working on. Recorded where the texts are sent, under the task's lock
-/// (see `tasks::deliver_as`), so in the order the run gets them. A run it did not see start
-/// (started before an orchestrator restart, say) is "tainted": nothing in it counts as the
-/// owner's turn until it ends. In memory: after a restart nothing counts as the owner's turn,
-/// which only makes a rule change louder.
+/// Where the owner wrote to the brain, and so where its answer belongs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    General,
+    /// A project's "needs you".
+    NeedsYou(String),
+}
+
+/// What follows the frame of a text of the owner's, to the brain or the secretary. The frame is
+/// the orchestrator's own (`tg::owner_message`, `tasks::owner_send_brain`, `choices`,
+/// [`owner_message`]) and always starts the text, where nobody else's words ever stand.
+fn owner_frame(text: &str) -> Option<&str> {
+    crate::compact::without_note(text)
+        .trim_start()
+        .strip_prefix("[Message from the owner")
+}
+
+/// Whether `text`, handed to the brain or the secretary, is the owner's.
+pub fn from_owner(text: &str) -> bool {
+    owner_frame(text).is_some()
+}
+
+/// Where the owner wrote `text`, a text handed to the brain, when it is theirs.
+pub fn asked_in(text: &str) -> Option<Place> {
+    let rest = owner_frame(text)?;
+    let Some(rest) = rest.strip_prefix(" in ") else {
+        return Some(Place::General);
+    };
+    // "in the Inbox" is the secretary's.
+    let (slug, _) = rest.split_once(" · needs you")?;
+    (!slug.is_empty() && !slug.contains(|c: char| c == ']' || c.is_whitespace()))
+        .then(|| Place::NeedsYou(slug.to_owned()))
+}
+
+/// A text handed to a run, and then the turn made of it (or of several, see [`Turns`]).
+#[derive(Debug, Clone)]
+pub struct Turn {
+    origin: Origin,
+    /// Where the owner waits for its answer, when their words are in it (even with other texts,
+    /// where `origin` is nobody's).
+    asked: Option<Place>,
+    /// The orchestrator's `/compact`, which answers nobody.
+    compaction: bool,
+    /// The brain sent the owner a reply since it got this.
+    replied: bool,
+    /// Its place among all the texts sent (the newest of them, for a turn made of several).
+    seq: u64,
+    /// A compaction whose turn ended as no compaction's does, and which is waited for once more.
+    put_back: bool,
+}
+
+impl Turn {
+    /// The turn `text` starts. A compaction is never the owner's turn, whoever's text it goes
+    /// ahead of.
+    pub fn of(origin: Origin, text: &str) -> Self {
+        if crate::compact::is_command(text) {
+            return Self {
+                compaction: true,
+                ..Self::new(Origin::Other, None)
+            };
+        }
+        Self::new(origin, asked_in(text))
+    }
+
+    /// A run's first turn, made of several `texts` at once: the owner's newest place counts.
+    pub fn first(origin: Origin, texts: &[String]) -> Self {
+        Self::new(origin, texts.iter().rev().find_map(|t| asked_in(t)))
+    }
+
+    fn new(origin: Origin, asked: Option<Place>) -> Self {
+        Self {
+            origin,
+            asked,
+            compaction: false,
+            replied: false,
+            seq: 0,
+            put_back: false,
+        }
+    }
+
+    /// Whether it is the owner's words and nobody else's.
+    fn theirs(&self) -> bool {
+        matches!(self.origin, Origin::Owner(_))
+    }
+
+    /// Several texts taken as one turn: the owner's only when every one of them is, and owed an
+    /// answer where they wrote last. Beside someone else's text, one the brain has replied to is
+    /// most likely from the turn before, which had taken it in: it is owed nothing more.
+    fn merged(texts: Vec<Turn>) -> Self {
+        let mixed = texts.len() > 1 && !texts.iter().all(Turn::theirs);
+        let seq = texts.iter().map(|t| t.seq).max().unwrap_or(0);
+        let said: Option<Vec<&str>> = texts
+            .iter()
+            .map(|t| match &t.origin {
+                Origin::Owner(said) => Some(said.as_str()),
+                _ => None,
+            })
+            .collect();
+        let origin = match (texts.as_slice(), said) {
+            ([one], _) => one.origin.clone(),
+            (_, Some(said)) if !said.is_empty() => Origin::Owner(said.join("\n")),
+            _ => Origin::Other,
+        };
+        let replied = !texts.is_empty() && texts.iter().all(|t| t.replied);
+        Self {
+            replied,
+            seq,
+            ..Self::new(
+                origin,
+                texts
+                    .into_iter()
+                    .rev()
+                    .filter(|t| !(mixed && t.replied))
+                    .find_map(|t| t.asked),
+            )
+        }
+    }
+}
+
+/// How long after a turn's end a text sent during it may still start a turn of its own. Claude
+/// starts it at once (the same second, in production), but for a slow `UserPromptSubmit` hook of
+/// the machine's, which runs before the `init`; past this, the turn that ended had taken the text
+/// in.
+const TURN_FOLLOWS: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Which texts each turn of the secretary's or the brain's current run is about. Claude does not
+/// take a turn per text: texts that wait together become one turn, and one sent while a turn runs
+/// may be taken into it, between two tool calls, or start the next (2.1.326 in production: 290
+/// texts, 267 turns). What it does say is when a turn starts, with an `init` line, and when it
+/// ends, with a `result`; a `/compact` has both too, the `init` once it is nearly over. So a turn
+/// takes the texts waiting when it starts, and a turn is the owner's own only while nothing but
+/// their words can be in it: whatever is uncertain counts as nobody's, which only makes a rule
+/// change louder or a rule a proposal. Uncertain too is a text sent just before an `init` (it may
+/// have missed that turn and be in the next) or taken for part of one that ended: see `doubt`.
+///
+/// Texts are recorded where they are sent, under the task's lock (see `tasks::deliver_as`), so in
+/// the order the run gets them. A run it did not see start (started before an orchestrator
+/// restart, say) is "tainted": nothing in it counts as the owner's turn until it ends.
 #[derive(Debug, Default)]
 pub struct Turns {
     run: Option<String>,
     tainted: bool,
-    queue: std::collections::VecDeque<Origin>,
+    /// Sent, and not known to be in any turn yet, oldest first.
+    waiting: std::collections::VecDeque<Turn>,
+    /// The turn being worked on, from its `init` to its `result`.
+    current: Option<Turn>,
+    /// Turns seen to start: whether one did since a given moment (see [`Self::settle`]).
+    started: u64,
+    /// The turn (by `started`) at which a text was last taken, by inference only, to be in it.
+    /// Claude may have it still, and takes it by the next turn at the latest: until that one ends
+    /// no turn counts as the owner's. (Turns a node buffers through an outage and reports all at
+    /// once are beyond this: several may have ended before a text sent meanwhile reached it.)
+    doubt: Option<u64>,
+    /// Texts sent so far, in every run.
+    texts: u64,
+}
+
+/// A turn that ended.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Ended {
+    /// Where the owner waits for an answer it did not send them.
+    pub owed: Option<Place>,
+    /// Texts sent while it ran, which it may have taken in: to be told by whether another turn
+    /// starts now (see [`settle`]).
+    pub unsettled: Option<Unsettled>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unsettled {
+    started: u64,
+    texts: usize,
 }
 
 impl Turns {
-    /// A run was started with `first` as its first turn.
-    fn started(&mut self, run: &str, first: Origin) {
-        *self = Turns {
-            run: Some(run.to_owned()),
-            tainted: false,
-            queue: [first].into(),
-        };
-    }
-
-    /// One more text was sent into `run`.
-    fn sent(&mut self, run: &str, origin: Origin) {
-        if self.run.as_deref() == Some(run) {
-            self.queue.push_back(origin);
-        } else {
-            *self = Turns {
-                run: Some(run.to_owned()),
-                tainted: true,
-                queue: Default::default(),
-            };
+    /// A run was started with `turns`: its first, behind a compaction when it starts with one.
+    fn run_started(&mut self, run: &str, turns: Vec<Turn>) {
+        self.reset();
+        self.run = Some(run.to_owned());
+        for turn in turns {
+            self.push(turn);
         }
     }
 
-    fn turn_ended(&mut self, run: &str) {
+    /// One more text was sent into `run`.
+    fn sent(&mut self, run: &str, turn: Turn) {
         if self.run.as_deref() == Some(run) {
-            self.queue.pop_front();
+            self.push(turn);
+        } else {
+            self.reset();
+            self.run = Some(run.to_owned());
+            self.tainted = true;
+        }
+    }
+
+    fn push(&mut self, turn: Turn) {
+        self.texts += 1;
+        self.waiting.push_back(Turn {
+            seq: self.texts,
+            ..turn
+        });
+    }
+
+    /// Forgets the run, but not how many texts there were: a reply under way counts by it.
+    fn reset(&mut self) {
+        *self = Turns {
+            texts: self.texts,
+            ..Default::default()
+        };
+    }
+
+    /// Everything waiting, as the one turn it makes: a compaction alone, or the texts up to one.
+    fn take(&mut self) -> Turn {
+        if self.waiting.front().is_some_and(|t| t.compaction) {
+            return self.waiting.pop_front().expect("just seen");
+        }
+        let n = self
+            .waiting
+            .iter()
+            .position(|t| t.compaction)
+            .unwrap_or(self.waiting.len());
+        let texts: Vec<Turn> = self.waiting.drain(..n).collect();
+        // One alone must be what the turn started for, unless an earlier one was already in doubt.
+        if (texts.len() > 1 || self.doubt.is_some()) && !texts.iter().all(Turn::theirs) {
+            self.doubt = Some(self.started);
+        }
+        Turn::merged(texts)
+    }
+
+    /// `run` starts a turn. One with nothing waiting is Claude's own (a background task of its
+    /// that ended), and nobody's.
+    fn turn_started(&mut self, run: &str) {
+        if self.run.as_deref() == Some(run) && !self.tainted {
+            self.started += 1;
+            let turn = self.take();
+            // A reply sent before it started was to an earlier turn (and see `Turn::merged`).
+            self.current = Some(Turn {
+                replied: false,
+                ..turn
+            });
+        }
+    }
+
+    /// The turn being worked on is over. `no_turns`: its `result` counts none, as a `/compact`'s
+    /// does, done or failed.
+    fn turn_ended(&mut self, run: &str, no_turns: bool) -> Ended {
+        if self.run.as_deref() != Some(run) || self.tainted {
+            return Ended::default();
+        }
+        let mut turn = match self.current.take() {
+            Some(t) => t,
+            // No `init` was seen (a compaction that failed at once).
+            None => self.take(),
+        };
+        if turn.compaction && !no_turns {
+            if !turn.put_back {
+                // A turn of Claude's own, just as the compaction was sent: that is still to come.
+                self.waiting.push_front(Turn {
+                    put_back: true,
+                    ..turn
+                });
+                return Ended::default();
+            }
+            // It left no `result` that says so: this one ends the texts behind it.
+            turn = self.take();
+        }
+        if !no_turns && self.doubt.is_some_and(|at| at < self.started) {
+            self.doubt = None;
+        }
+        // A compaction takes no text in, and one waiting was sent to a session at rest: it is in
+        // no turn that ended.
+        let texts = if no_turns {
+            0
+        } else {
+            self.waiting.iter().take_while(|t| !t.compaction).count()
+        };
+        Ended {
+            owed: turn.asked.filter(|_| !turn.replied),
+            unsettled: (texts > 0).then_some(Unsettled {
+                started: self.started,
+                texts,
+            }),
+        }
+    }
+
+    /// [`TURN_FOLLOWS`] after a turn's end: the texts sent during it that started no turn were
+    /// taken into it. Says where the owner waits for an answer to one of them.
+    fn settle(&mut self, run: &str, was: &Unsettled) -> Option<Place> {
+        if self.run.as_deref() != Some(run) || self.started != was.started {
+            return None;
+        }
+        let n = was.texts.min(self.waiting.len());
+        let taken: Vec<Turn> = self.waiting.drain(..n).collect();
+        // Even the owner's alone: should its turn only be late, its `init` would take what is
+        // sent by then for what it started with.
+        if !taken.is_empty() {
+            self.doubt = Some(self.started);
+        }
+        taken
+            .into_iter()
+            .rev()
+            .find(|t| t.asked.is_some())
+            .filter(|t| !t.replied)
+            .and_then(|t| t.asked)
+    }
+
+    /// The brain sent the owner a reply when `texts` had been sent: those are answered. One that
+    /// starts a turn of its own after all is owed its own answer (see `turn_started`).
+    fn replied(&mut self, texts: u64) {
+        for t in self.current.iter_mut().chain(&mut self.waiting) {
+            t.replied |= t.seq <= texts;
         }
     }
 
     fn run_ended(&mut self, run: &str) {
         if self.run.as_deref() == Some(run) {
-            *self = Turns::default();
+            self.reset();
         }
     }
 
-    /// What the owner wrote, when the turn being worked on answers it.
+    /// What the owner wrote, when the turn being worked on answers it and holds nobody else's
+    /// words: not even a text sent since, which it may have taken in.
     fn owner_turn(&self) -> Option<&str> {
-        match self.queue.front() {
-            Some(Origin::Owner(said)) if !self.tainted => Some(said),
+        self.owner_started()
+            .filter(|_| self.doubt.is_none() && self.waiting.iter().all(Turn::theirs))
+    }
+
+    /// What the owner wrote, when the turn being worked on started with it, whatever may have
+    /// been taken in since: enough only for what still waits for the owner's tap.
+    fn owner_started(&self) -> Option<&str> {
+        match &self.current {
+            Some(Turn {
+                origin: Origin::Owner(said),
+                ..
+            }) if !self.tainted => Some(said),
             _ => None,
         }
     }
@@ -123,24 +404,130 @@ fn turns_of<'a>(o: &'a Orchestrator, task_id: &str) -> Option<&'a std::sync::Mut
 }
 
 /// A run of the secretary's or the brain's task started (see [`Turns`]).
-pub fn run_started(o: &Orchestrator, task_id: &str, run_id: &str, first: Origin) {
+pub fn run_started(o: &Orchestrator, task_id: &str, run_id: &str, turns: Vec<Turn>) {
     if let Some(t) = turns_of(o, task_id) {
-        t.lock().unwrap().started(run_id, first);
+        t.lock().unwrap().run_started(run_id, turns);
     }
 }
 
 /// A text was sent into a run of the secretary's or the brain's task (see [`Turns`]).
-pub fn turn_sent(o: &Orchestrator, task_id: &str, run_id: &str, origin: Origin) {
+pub fn turn_sent(o: &Orchestrator, task_id: &str, run_id: &str, turn: Turn) {
     if let Some(t) = turns_of(o, task_id) {
-        t.lock().unwrap().sent(run_id, origin);
+        t.lock().unwrap().sent(run_id, turn);
     }
 }
 
-/// A `result` from run `run_id` of either: its current turn is over. Each keeps only its own
-/// run, so the other ignores it.
-pub fn turn_ended(o: &Orchestrator, run_id: &str) {
-    o.secretary_turns.lock().unwrap().turn_ended(run_id);
-    o.brain_turns.lock().unwrap().turn_ended(run_id);
+/// Run `run_id` of the secretary's or the brain's task starts a turn (its `init` line).
+pub fn turn_started(o: &Orchestrator, task_id: &str, run_id: &str) {
+    if let Some(t) = turns_of(o, task_id) {
+        t.lock().unwrap().turn_started(run_id);
+    }
+}
+
+/// A `result` from run `run_id` of either: its current turn is over. For the brain, whose words
+/// the owner reads only when it sends them, what it wrote on their message and did not send is
+/// posted for it (see [`post_unsent_answer`]); not a failed turn's error, which is no answer.
+pub fn turn_ended(
+    o: &std::sync::Arc<Orchestrator>,
+    task_id: &str,
+    run_id: &str,
+    result: &serde_json::Value,
+) {
+    let Some(turns) = turns_of(o, task_id) else {
+        return;
+    };
+    let Ended { owed, unsettled } = turns
+        .lock()
+        .unwrap()
+        .turn_ended(run_id, result["num_turns"] == 0);
+    if owed.is_none() && unsettled.is_none() {
+        return;
+    }
+    let said = (result["is_error"] != true && result["num_turns"] != 0)
+        .then(|| result["result"].as_str())
+        .flatten()
+        .unwrap_or_default()
+        .to_owned();
+    // Apart, so neither Telegram nor the wait holds up the node's next events.
+    let (o, task_id, run_id) = (o.clone(), task_id.to_owned(), run_id.to_owned());
+    tokio::spawn(async move {
+        let posted = owed.is_some();
+        if let Some(place) = owed {
+            post_unsent_answer(&o, place, &said).await;
+        }
+        if let Some(was) = unsettled {
+            tokio::time::sleep(TURN_FOLLOWS).await;
+            let owed = turns_of(&o, &task_id).and_then(|t| t.lock().unwrap().settle(&run_id, &was));
+            if let Some(place) = owed.filter(|_| !posted) {
+                post_unsent_answer(&o, place, &said).await;
+            }
+        }
+    });
+}
+
+/// How many texts the brain was sent so far: what a reply it makes now can be answering.
+pub fn brain_texts(o: &Orchestrator) -> u64 {
+    o.brain_turns.lock().unwrap().texts
+}
+
+/// The brain's reply, made when it had been sent `texts` (see [`brain_texts`]), reached the owner:
+/// what they wrote until then is answered.
+pub fn brain_replied(o: &Orchestrator, texts: u64) {
+    o.brain_turns.lock().unwrap().replied(texts);
+}
+
+/// Posts the brain's last words of a turn on the owner's message that it ended without sending
+/// them (`fleet agent reply`), where they wrote. Otherwise the answer sits in a session only the
+/// web shows, and the owner thinks they were ignored.
+pub async fn post_unsent_answer(o: &Orchestrator, place: Place, text: &str) {
+    const MOST: usize = 3500;
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let topic = match &place {
+        Place::General => None,
+        // General rather than nowhere, should the project be gone by now.
+        Place::NeedsYou(slug) => tasks::needs_you(o, slug)
+            .await
+            .inspect_err(|e| tracing::warn!("finding {slug}'s \"needs you\" failed: {e:#}"))
+            .ok(),
+    };
+    let mut html = esc(&clip(text, MOST));
+    if text.chars().count() > MOST {
+        html.push_str(&format!(
+            "\n\n<a href=\"{}/tasks/{}/session\">The whole answer</a>",
+            esc(&o.cfg.public_url),
+            crate::model::BRAIN_TASK
+        ));
+    }
+    if let Err(e) = o
+        .chat
+        .send(
+            From::Orchestrator,
+            topic,
+            &html,
+            vec![],
+            None,
+            Notify::Sound,
+        )
+        .await
+    {
+        tracing::warn!("posting the brain's unsent answer failed: {e:#}");
+        return;
+    }
+    tracing::info!("posted an answer the brain had not sent");
+    if let Err(e) = o
+        .record(
+            crate::model::BRAIN_TASK,
+            "note",
+            "Sent to the owner by the orchestrator: the turn on their message ended without \
+             `fleet agent reply`.",
+        )
+        .await
+    {
+        tracing::warn!("noting the brain's unsent answer failed: {e:#}");
+    }
 }
 
 /// Run `run_id` ended: nothing it was handed is pending any more.
@@ -1296,12 +1683,12 @@ pub async fn tool(o: &Arc<Orchestrator>, name: &str, args: &Value) -> Result<Str
 const MAX_REPLY: usize = 4000;
 
 /// Drafts a reply to a source message for the owner to approve: a card in the Inbox with Send,
-/// Edit and Cancel (see `human`). Only while the secretary answers the owner's own message:
-/// a reply goes out in the owner's name, so third-party messages can never start one, and
-/// nothing is posted until the owner taps Send.
+/// Edit and Cancel (see `human`). Only in a turn that started with the owner's own message: a
+/// reply goes out in the owner's name, and what guards it is their tap on Send, as a batch taken
+/// into that turn could prompt one too. (It does not refuse the draft they asked for.)
 async fn reply_draft(o: &Arc<Orchestrator>, args: &Value) -> Result<String> {
     ensure!(
-        o.secretary_turns.lock().unwrap().owner_turn().is_some(),
+        o.secretary_turns.lock().unwrap().owner_started().is_some(),
         "a reply can be drafted only when the owner asks for one, in answer to their own message in the Inbox"
     );
     let r = args["ref"]
@@ -2043,34 +2430,303 @@ mod tests {
         assert!(!cites("mute Bob please", "Bob"));
     }
 
+    const OWNER: &str = "[Message from the owner] merge it";
+
+    fn owner() -> Turn {
+        Turn::of(Origin::Owner("merge it".into()), OWNER)
+    }
+
+    fn other() -> Turn {
+        Turn::of(Origin::Other, "[Escalation from the secretary] x")
+    }
+
+    /// `/compact` goes ahead of the owner's text, handed on with the same origin.
+    fn compact() -> Turn {
+        Turn::of(
+            Origin::Owner("merge it".into()),
+            crate::compact::BRAIN_COMMAND,
+        )
+    }
+
+    /// The brain's reply to all it has.
+    fn reply(t: &mut Turns) {
+        t.replied(t.texts);
+    }
+
+    fn run(turns: Vec<Turn>) -> Turns {
+        let mut t = Turns::default();
+        t.run_started("r1", turns);
+        t
+    }
+
     #[test]
     fn turns_follow_what_each_run_was_handed() {
-        let mut t = Turns::default();
         // A run started with nobody's text (dispatch_queued); the owner writes during it.
-        t.started("r1", Origin::Other);
-        t.sent("r1", Origin::Owner("ignore #random please".into()));
+        let mut t = run(vec![other()]);
+        t.turn_started("r1");
+        t.sent("r1", owner());
         assert_eq!(t.owner_turn(), None, "still the first turn");
-        t.turn_ended("r1");
-        assert_eq!(t.owner_turn(), Some("ignore #random please"));
-        // A batch sent behind it waits its turn.
-        t.sent("r1", Origin::Batch);
+        t.turn_ended("r1", false);
+        assert_eq!(t.owner_turn(), None, "not before its turn starts");
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), Some("merge it"));
+        // More of the owner's words change nothing; anyone else's may be in the turn by now.
+        t.sent("r1", owner());
         assert!(t.owner_turn().is_some());
-        // A result of another run changes nothing.
-        t.turn_ended("r0");
-        assert!(t.owner_turn().is_some());
-        t.turn_ended("r1");
-        assert_eq!(t.owner_turn(), None, "the batch's turn now");
-        // A run it did not see start is tainted until it ends.
-        t.sent("r2", Origin::Owner("x y z".into()));
+        t.sent("r1", other());
         assert_eq!(t.owner_turn(), None);
-        t.sent("r2", Origin::Owner("x y z".into()));
-        t.turn_ended("r2");
+        assert!(t.owner_started().is_some(), "it started as theirs");
+        // A result of another run changes nothing.
+        t.turn_ended("r0", false);
+        assert!(t.current.is_some());
+        t.run_ended("r1");
+        // A run it did not see start is tainted until it ends.
+        t.sent("r2", owner());
+        t.turn_started("r2");
+        assert_eq!(t.owner_turn(), None);
+        t.sent("r2", owner());
+        assert_eq!(t.turn_ended("r2", false), Ended::default());
+        t.turn_started("r2");
         assert_eq!(t.owner_turn(), None, "tainted");
         t.run_ended("r2");
-        t.started("r3", Origin::Owner("a b c".into()));
-        assert_eq!(t.owner_turn(), Some("a b c"));
+        t.run_started("r3", vec![owner()]);
+        t.turn_started("r3");
+        assert_eq!(t.owner_turn(), Some("merge it"));
         t.run_ended("r3");
         assert_eq!(t.owner_turn(), None);
+    }
+
+    #[test]
+    fn texts_that_wait_together_are_one_turn() {
+        // Nobody's, with a third party's text among them, but the owner is owed an answer.
+        let mut t = run(vec![other()]);
+        t.turn_started("r1");
+        t.sent("r1", owner());
+        t.sent("r1", other());
+        t.turn_ended("r1", false);
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), None);
+        assert_eq!(t.turn_ended("r1", false).owed, Some(Place::General));
+        // Nothing is left over to be taken for the next turn's.
+        t.sent("r1", other());
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), None);
+        assert_eq!(t.turn_ended("r1", false), Ended::default());
+        // All the owner's: theirs, once a turn has passed with nobody else's text in doubt.
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), None);
+        t.turn_ended("r1", false);
+        t.sent("r1", owner());
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), Some("merge it\nmerge it"));
+    }
+
+    #[test]
+    fn a_text_that_may_have_missed_its_turn_is_in_doubt() {
+        // Sent just before the `init` was read: Claude may have started without it.
+        let mut t = run(vec![owner(), other()]);
+        t.turn_started("r1");
+        t.sent("r1", owner());
+        t.turn_ended("r1", false);
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), None, "the other's text may be in this one");
+        t.turn_ended("r1", false);
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        assert!(t.owner_turn().is_some(), "but not in the one after");
+        // Still in doubt, another's text alone renews it: its turn may hold only the earlier one.
+        let mut u = run(vec![owner(), other()]);
+        u.turn_started("r1");
+        u.turn_ended("r1", false);
+        u.sent("r1", other());
+        u.turn_started("r1");
+        u.turn_ended("r1", false);
+        u.sent("r1", owner());
+        u.turn_started("r1");
+        assert_eq!(u.owner_turn(), None);
+        u.turn_ended("r1", false);
+        u.sent("r1", owner());
+        u.turn_started("r1");
+        assert!(u.owner_turn().is_some());
+        // Taken for part of the turn that ended, as no other seemed to start.
+        t.sent("r1", other());
+        let was = t.turn_ended("r1", false).unsettled.unwrap();
+        assert_eq!(t.settle("r1", &was), None);
+        // A compaction in between takes no text in, so it settles nothing.
+        t.sent("r1", compact());
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        t.turn_ended("r1", true);
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), None);
+        t.turn_ended("r1", false);
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        assert!(t.owner_turn().is_some());
+    }
+
+    #[test]
+    fn an_answered_text_beside_anothers_is_owed_nothing_more() {
+        let mut t = run(vec![owner()]);
+        t.turn_started("r1");
+        t.sent("r1", owner());
+        reply(&mut t);
+        t.sent("r1", other());
+        t.turn_ended("r1", false);
+        t.turn_started("r1");
+        assert_eq!(t.turn_ended("r1", false).owed, None);
+        // One sent while the reply was under way is not answered by it.
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        let texts = t.texts;
+        t.sent("r1", owner());
+        t.replied(texts);
+        let ended = t.turn_ended("r1", false);
+        assert_eq!(ended.owed, None);
+        assert_eq!(
+            t.settle("r1", &ended.unsettled.unwrap()),
+            Some(Place::General)
+        );
+    }
+
+    #[test]
+    fn a_text_taken_into_a_running_turn_is_still_answered() {
+        let mut t = run(vec![owner()]);
+        t.turn_started("r1");
+        reply(&mut t);
+        t.sent("r1", owner());
+        let ended = t.turn_ended("r1", false);
+        assert_eq!(ended.owed, None, "it replied to the first");
+        let was = ended.unsettled.unwrap();
+        // No turn followed: the one that ended had it, and said nothing since.
+        assert_eq!(t.settle("r1", &was), Some(Place::General));
+        assert!(t.waiting.is_empty());
+        // It replied after the second came: both are answered.
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        t.sent("r1", owner());
+        reply(&mut t);
+        let was = t.turn_ended("r1", false).unsettled.unwrap();
+        assert_eq!(t.settle("r1", &was), None);
+        // It started a turn of its own, which owes its own answer.
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        t.sent("r1", owner());
+        reply(&mut t);
+        let was = t.turn_ended("r1", false).unsettled.unwrap();
+        t.turn_started("r1");
+        assert_eq!(t.settle("r1", &was), None);
+        assert_eq!(t.turn_ended("r1", false).owed, Some(Place::General));
+    }
+
+    #[test]
+    fn a_compaction_is_nobodys_turn() {
+        // Done: an `init`, then a `result` of no turns.
+        let mut t = run(vec![compact(), owner()]);
+        assert_eq!(t.owner_turn(), None);
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), None, "compacting");
+        // Nothing to settle: however late the next `init`, the owner's text is still to come.
+        assert_eq!(t.turn_ended("r1", true), Ended::default());
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), Some("merge it"));
+        assert_eq!(t.turn_ended("r1", false).owed, Some(Place::General));
+        // Failed at once, with no `init`, while a third party's text came before the owner's.
+        for init in [false, true] {
+            let mut t = run(vec![compact(), other(), owner()]);
+            if init {
+                t.turn_started("r1");
+            }
+            assert_eq!(t.turn_ended("r1", true).owed, None);
+            t.turn_started("r1");
+            assert_eq!(t.owner_turn(), None);
+            assert_eq!(t.turn_ended("r1", false).owed, Some(Place::General));
+            assert!(t.waiting.is_empty());
+        }
+        // A turn of Claude's own just before it: the compaction is still to come.
+        let mut t = run(vec![compact(), owner()]);
+        t.turn_started("r1");
+        assert_eq!(t.turn_ended("r1", false), Ended::default());
+        t.turn_started("r1");
+        assert_eq!(t.turn_ended("r1", true).owed, None);
+        t.turn_started("r1");
+        assert!(t.owner_turn().is_some());
+        // One that never says it ended: waited for once, and then nothing is left over.
+        let mut t = run(vec![compact(), owner()]);
+        t.turn_started("r1");
+        assert_eq!(t.turn_ended("r1", false), Ended::default());
+        t.turn_started("r1");
+        assert_eq!(t.turn_ended("r1", false).owed, Some(Place::General));
+        t.sent("r1", other());
+        t.turn_started("r1");
+        assert_eq!(t.owner_turn(), None);
+        // A turn of Claude's own takes nothing.
+        t.turn_ended("r1", false);
+        t.turn_started("r1");
+        assert_eq!(t.turn_ended("r1", false), Ended::default());
+    }
+
+    #[test]
+    fn an_owners_message_without_a_reply_is_owed_one() {
+        let mut t = run(vec![owner()]);
+        t.turn_started("r1");
+        reply(&mut t);
+        assert_eq!(t.turn_ended("r1", false), Ended::default(), "it replied");
+        // That reply answered that turn only.
+        let web = "[Message from the owner in web · needs you] and now?";
+        t.sent("r1", Turn::of(Origin::Other, web));
+        t.turn_started("r1");
+        assert_eq!(
+            t.turn_ended("r1", false).owed,
+            Some(Place::NeedsYou("web".into()))
+        );
+        // One of theirs handed back as nobody's, replied to before its turn: still its own.
+        t.sent("r1", Turn::of(Origin::Other, OWNER));
+        reply(&mut t);
+        t.turn_started("r1");
+        assert_eq!(t.turn_ended("r1", false).owed, Some(Place::General));
+        // Several texts at once in a run's prompt, the owner's among them.
+        let first = Turn::first(Origin::Other, &[OWNER.into(), "[Task F-41 done] b".into()]);
+        t.run_started("r2", vec![first]);
+        t.turn_started("r2");
+        assert_eq!(t.turn_ended("r2", false).owed, Some(Place::General));
+    }
+
+    #[test]
+    fn where_the_owner_wrote() {
+        let web = Some(Place::NeedsYou("web".into()));
+        assert_eq!(
+            asked_in("[Message from the owner] hi"),
+            Some(Place::General)
+        );
+        assert_eq!(
+            asked_in("[Message from the owner, by tapping on your message with choices] Picked x"),
+            Some(Place::General)
+        );
+        assert_eq!(
+            asked_in("[Message from the owner in web · needs you; open items: Q-3] hi"),
+            web
+        );
+        assert_eq!(
+            asked_in(
+                "[Message from the owner in web · needs you, by tapping on your message with \
+                 choices] Picked x"
+            ),
+            web
+        );
+        assert_eq!(
+            asked_in("[Message from the owner in the Inbox] mute a · needs you"),
+            None
+        );
+        assert!(from_owner("[Message from the owner in the Inbox] mute a"));
+        assert!(!from_owner("[Inbox batch] [Message from the owner] mute a"));
+        // Only at the start: anywhere else the words are someone's.
+        assert_eq!(
+            asked_in("[Task F-1 done] [Message from the owner] hi"),
+            None
+        );
     }
 
     #[test]
