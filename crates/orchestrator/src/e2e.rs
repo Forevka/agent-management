@@ -15027,7 +15027,7 @@ async fn compact_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .unwrap();
     assert_eq!(boundary, 1, "the session was compacted, with what to keep");
     let noted: i64 = sqlx::query_scalar(
-        "select count(*) from task_events where task_id = $1 and kind = 'note' and data like '%compacted before its next turn%'",
+        "select count(*) from task_events where task_id = $1 and kind = 'note' and data like '%compacting it before its next turn%'",
     )
     .bind(&id)
     .fetch_one(db)

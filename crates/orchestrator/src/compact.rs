@@ -278,7 +278,8 @@ pub async fn after(o: &Orchestrator, task: &TaskRow, tokens: i64, text: &str) ->
 fn brain_note(tokens: i64) -> String {
     format!(
         "{NOTE_START} before this message: its context had grown to about {}k tokens, so what \
-         came before is now a summary. If something you need is missing from it, look it up \
+         came before is now a summary (unless that failed, and you still have it all). If \
+         something you need is missing from it, look it up \
          rather than guess: `fleet agent tasks`, `fleet agent task-log F-n`, `fleet agent \
          feature list`, `fleet agent item Q-n` and your memory have it; ask the owner only what \
          none of them says. The owner reads only what you send with `fleet agent reply`.]",
@@ -330,7 +331,7 @@ pub fn without_note(text: &str) -> &str {
 /// What the task's page says when its session is compacted (the orchestrator's own note).
 pub fn page_note(task: &TaskRow, tokens: i64) -> String {
     format!(
-        "🗜 The session's context had grown to about {}k tokens: compacted before its next turn \
+        "🗜 The session's context had grown to about {}k tokens: compacting it before its next turn \
          ({}).",
         tokens / 1000,
         if is_brain(task) {

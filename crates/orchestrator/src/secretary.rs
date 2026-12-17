@@ -264,17 +264,16 @@ impl Turns {
         };
     }
 
-    /// Everything waiting, as the one turn it makes: a compaction alone, or the texts up to one.
+    /// Everything waiting, as the one turn it makes; or a compaction alone. That is sent only to a
+    /// session at rest, so a text still ahead of it was taken into a turn that ended: it stays,
+    /// for [`Self::settle`].
     fn take(&mut self) -> Turn {
-        if self.waiting.front().is_some_and(|t| t.compaction) {
-            return self.waiting.pop_front().expect("just seen");
+        if let Some(i) = self.waiting.iter().position(|t| t.compaction)
+            && let Some(compaction) = self.waiting.remove(i)
+        {
+            return compaction;
         }
-        let n = self
-            .waiting
-            .iter()
-            .position(|t| t.compaction)
-            .unwrap_or(self.waiting.len());
-        let texts: Vec<Turn> = self.waiting.drain(..n).collect();
+        let texts: Vec<Turn> = self.waiting.drain(..).collect();
         // One alone must be what the turn started for, unless an earlier one was already in doubt.
         if (texts.len() > 1 || self.doubt.is_some()) && !texts.iter().all(Turn::theirs) {
             self.doubt = Some(self.started);
@@ -286,7 +285,10 @@ impl Turns {
     /// that ended), and nobody's.
     fn turn_started(&mut self, run: &str) {
         if self.run.as_deref() == Some(run) && !self.tainted {
-            self.started += 1;
+            // A compaction takes no text in, so it says nothing of those sent before it.
+            if !self.waiting.iter().any(|t| t.compaction) {
+                self.started += 1;
+            }
             let turn = self.take();
             // A reply sent before it started was to an earlier turn (and see `Turn::merged`).
             self.current = Some(Turn {
@@ -365,6 +367,11 @@ impl Turns {
         for t in self.current.iter_mut().chain(&mut self.waiting) {
             t.replied |= t.seq <= texts;
         }
+    }
+
+    /// Whether no turn is being worked on and none is to come.
+    fn at_rest(&self) -> bool {
+        self.current.is_none() && self.waiting.is_empty()
     }
 
     fn run_ended(&mut self, run: &str) {
@@ -451,9 +458,9 @@ pub fn turn_ended(
     // Apart, so neither Telegram nor the wait holds up the node's next events.
     let (o, task_id, run_id) = (o.clone(), task_id.to_owned(), run_id.to_owned());
     tokio::spawn(async move {
-        let posted = owed.is_some();
+        let mut posted = false;
         if let Some(place) = owed {
-            post_unsent_answer(&o, place, &said).await;
+            posted = post_unsent_answer(&o, place, &said).await;
         }
         if let Some(was) = unsettled {
             tokio::time::sleep(TURN_FOLLOWS).await;
@@ -479,11 +486,13 @@ pub fn brain_replied(o: &Orchestrator, texts: u64) {
 /// Posts the brain's last words of a turn on the owner's message that it ended without sending
 /// them (`fleet agent reply`), where they wrote. Otherwise the answer sits in a session only the
 /// web shows, and the owner thinks they were ignored.
-pub async fn post_unsent_answer(o: &Orchestrator, place: Place, text: &str) {
+///
+/// Says whether it reached them.
+pub async fn post_unsent_answer(o: &Orchestrator, place: Place, text: &str) -> bool {
     const MOST: usize = 3500;
     let text = text.trim();
     if text.is_empty() {
-        return;
+        return false;
     }
     let topic = match &place {
         Place::General => None,
@@ -514,7 +523,12 @@ pub async fn post_unsent_answer(o: &Orchestrator, place: Place, text: &str) {
         .await
     {
         tracing::warn!("posting the brain's unsent answer failed: {e:#}");
-        return;
+        return false;
+    }
+    // "typing…" counts a turn per message, and several may have shared this one (see `working`):
+    // with nothing more of theirs in hand, it ends here.
+    if o.brain_turns.lock().unwrap().at_rest() {
+        o.stop_working(crate::model::BRAIN_TASK);
     }
     tracing::info!("posted an answer the brain had not sent");
     if let Err(e) = o
@@ -528,6 +542,7 @@ pub async fn post_unsent_answer(o: &Orchestrator, place: Place, text: &str) {
     {
         tracing::warn!("noting the brain's unsent answer failed: {e:#}");
     }
+    true
 }
 
 /// Run `run_id` ended: nothing it was handed is pending any more.
@@ -2645,6 +2660,20 @@ mod tests {
             assert_eq!(t.turn_ended("r1", false).owed, Some(Place::General));
             assert!(t.waiting.is_empty());
         }
+        // A text taken into the turn that ended just before it is settled all the same, and the
+        // one behind it has its own turn.
+        let mut t = run(vec![other()]);
+        t.turn_started("r1");
+        t.sent("r1", owner());
+        let was = t.turn_ended("r1", false).unsettled.unwrap();
+        t.sent("r1", compact());
+        t.sent("r1", owner());
+        t.turn_started("r1");
+        assert_eq!(t.settle("r1", &was), Some(Place::General));
+        assert_eq!(t.turn_ended("r1", true), Ended::default());
+        t.turn_started("r1");
+        assert_eq!(t.turn_ended("r1", false).owed, Some(Place::General));
+        assert!(t.at_rest());
         // A turn of Claude's own just before it: the compaction is still to come.
         let mut t = run(vec![compact(), owner()]);
         t.turn_started("r1");

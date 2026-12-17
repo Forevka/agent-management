@@ -234,7 +234,8 @@ for line in iter(sys.stdin.readline, ""):
     # The real CLI starts every turn with an `init`, not only the process; here only the sessions
     # whose turns the orchestrator keeps do (other tests count a process by its `init`).
     turns += 1
-    if turns > 1 and os.environ.get("FLEET_ROLE") in ("orchestrator", "secretary"):
+    starts = turns > 1 and os.environ.get("FLEET_ROLE") in ("orchestrator", "secretary")
+    if starts and not text.startswith("/compact "):
         out({"type": "system", "subtype": "init", "session_id": session})
     # The machine's own login running out mid-session (the accounts flow), as 2.1.331 reports it:
     # a `rate_limit_event` saying `rejected`, and a turn that ends in an error saying so. The real
@@ -415,6 +416,9 @@ for line in iter(sys.stdin.readline, ""):
         out({"type": "system", "subtype": "status", "status": "compacting", "session_id": session})
         out({"type": "system", "subtype": "status", "status": None, "compact_result": "success",
              "session_id": session})
+        # Its `init` comes once it is nearly over.
+        if starts:
+            out({"type": "system", "subtype": "init", "session_id": session})
         out({"type": "system", "subtype": "compact_boundary", "session_id": session,
              "compact_metadata": {"trigger": "manual", "pre_tokens": 750000, "post_tokens": 20000,
                                   "instructions": text[len("/compact "):]}})
