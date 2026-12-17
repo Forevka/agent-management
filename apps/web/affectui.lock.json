@@ -12,7 +12,7 @@
     "app-shell": {
       "tier": "pro",
       "files": {
-        "app-shell.tsx": "31eee0389cfcfe060e777e3bd616eb179bef2a2c9387760a11e79b244f0fd198"
+        "app-shell.tsx": "94d078a5c4131c8913c871d156d7efd683f9bb52c43433f2277a3166d14b1f0e"
       },
       "dependencies": [
         "@hugeicons/react",
@@ -29,7 +29,13 @@
     "command-menu-clean": {
       "tier": "pro",
       "files": {
-        "command-menu-clean.tsx": "963ebdb405ca2659d6f8bb0f9c90d856bf663e48dedcb279054ffd8fab94d1fa"
+        "command-menu-clean.tsx": "1c8802c7c771d4d594942966b965147986613215ca0279827e4632b21e5bafbf"
+      }
+    },
+    "context-menu-clean": {
+      "tier": "free",
+      "files": {
+        "context-menu-clean.tsx": "9e266543fd06dfcda3c0f312f61c6146f13cf8b61dca4952c6e8a066e469b3c8"
       }
     },
     "data-table": {
@@ -41,7 +47,7 @@
     "dropdown-menu-clean": {
       "tier": "free",
       "files": {
-        "dropdown-menu-clean.tsx": "d6552544746bdde40febc8e0d461f6caf10f54d1661816afad4c09dd08398c04"
+        "dropdown-menu-clean.tsx": "275763b7527f9f77e72fc03e952c2aaeac4834830af30cd52880256dbbc8e7c9"
       }
     },
     "empty-state-clean": {
@@ -114,6 +120,12 @@
       "tier": "free",
       "files": {
         "text-field-clean.tsx": "87a72ec504b23ff046d2b45944415c41f72f8ce99bcf9741918d96f5868717c4"
+      }
+    },
+    "tooltip-clean": {
+      "tier": "free",
+      "files": {
+        "tooltip-clean.tsx": "248d67efb0b588fb949990c6427fc9d7aea734056eadddca564a3da7269a44f1"
       }
     }
   }

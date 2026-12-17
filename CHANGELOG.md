@@ -15,6 +15,7 @@ below is one release. How to add to this file is in `CLAUDE.md`
   summary keeps your open requests and decisions, and what it follows. It was one session growing
   for weeks; past 500k tokens it began to leave its answers unsent. The first turn after this
   release compacts it, so that answer takes a little longer.
+- The web UI's frame takes affectUI's newer App Shell: its icon buttons have tooltips.
 
 ## v0.2.61 — 2026-12-16
 
