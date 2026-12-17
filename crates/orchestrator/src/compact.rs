@@ -10,6 +10,13 @@
 //! brief again, and whom to ask when something the summary left out is needed (its feature owner,
 //! for a feature's ticket, and the orchestrator).
 //!
+//! The brain's session is compacted the same way, at a threshold of its own
+//! (`FLEET_BRAIN_COMPACT_AT_TOKENS`): it is one conversation for months, and from about 500k
+//! tokens on it began to write its answers to the owner in its session only, never sending them
+//! (4 of 8 messages, against 3 of the 80 before; 2026-12-17). What its summary must keep is its
+//! own ([`BRAIN_COMMAND`]), and the turn the compaction takes is counted apart from the owner's
+//! (see `secretary::Turns`).
+//!
 //! Checked with the real CLI (2.1.341, stream-json both ways): `/compact <instructions>` as a
 //! message runs Claude's compaction with those instructions (a `status` line `compacting`, then
 //! one with `compact_result` `success` or `failed`, a `compact_boundary` with `pre_tokens` and
@@ -44,6 +51,17 @@ pub const COMMAND: &str = "/compact Keep what this task needs to go on: its goal
      branch, commits and merge request with their state, armed wakeups, open questions, and \
      exactly what comes next.";
 
+/// [`COMMAND`] for the brain: it has no plan or branch, but what the owner asked and decided, what
+/// it follows, and how its answers reach them.
+pub const BRAIN_COMMAND: &str = "/compact Keep what you need to go on as the orchestrator: what \
+     the owner asked for and what of it is still open, with where they wrote (General, or a \
+     project's \"needs you\"); the decisions, preferences and rules they gave you; the tasks, \
+     features, merge requests and tickets you follow, by key, each with its state and whom it \
+     waits on; what you promised to do or check, armed wakeups, and proposals and questions not \
+     yet answered; and that the owner reads only what you send with `fleet agent reply` (with \
+     `--project <slug>` when they wrote in that project's \"needs you\"), never what you write \
+     in your own session.";
+
 /// Starts the note the text after a compaction carries, so a text handed back and delivered again
 /// is not given a second one.
 const NOTE_START: &str = "[The orchestrator compacted your session";
@@ -61,17 +79,37 @@ const BRIEF_CHARS: usize = 6000;
 /// is not sent another: a compaction that keeps failing must not cost a call before every turn.
 const RETRY_AFTER_HOURS: i32 = 6;
 
-/// The least `FLEET_COMPACT_AT_TOKENS` may be (when not 0): a compacted session still carries its
+/// The least `FLEET_COMPACT_AT_TOKENS` and `FLEET_BRAIN_COMPACT_AT_TOKENS` may be (when not 0): a compacted session still carries its
 /// system prompt, tools, the files Claude restores and the note, tens of thousands of tokens, and
 /// a threshold below that would compact it again before every turn.
 pub const MIN_TOKENS: i64 = 100_000;
 
-/// Whether the orchestrator compacts this task's sessions: a worker's and a feature owner's. Not
-/// the fleet's own (the brain's turns are counted per message, and its session and the
-/// secretary's are replaced, not compacted, when they go wrong), and not a planner's, which is
-/// short and sealed.
-pub fn applies(task: &TaskRow) -> bool {
-    !crate::model::is_builtin_task(&task.id) && !task.is_estimate()
+/// The context at which this task's session is compacted, if it ever is: a worker's and a
+/// feature owner's at `FLEET_COMPACT_AT_TOKENS`, the brain's at `FLEET_BRAIN_COMPACT_AT_TOKENS`
+/// (`0` turns either off). Not the fleet's other sessions (replaced, not compacted, when they go
+/// wrong), and not a planner's, which is short and sealed.
+fn threshold(o: &Orchestrator, task: &TaskRow) -> Option<i64> {
+    let at = if is_brain(task) {
+        o.cfg.brain_compact_at_tokens
+    } else if crate::model::is_builtin_task(&task.id) || task.is_estimate() {
+        return None;
+    } else {
+        o.cfg.compact_at_tokens
+    };
+    (at > 0).then_some(at)
+}
+
+fn is_brain(task: &TaskRow) -> bool {
+    task.id == crate::model::BRAIN_TASK
+}
+
+/// The command that compacts this task's session.
+pub fn command(task: &TaskRow) -> &'static str {
+    if is_brain(task) {
+        BRAIN_COMMAND
+    } else {
+        COMMAND
+    }
 }
 
 /// What a line out of a session says about its size.
@@ -103,10 +141,9 @@ fn seen(line: &str) -> Option<Seen> {
 /// threshold, not compacted since its newest call, and no `/compact` lately that came to
 /// nothing); `None` otherwise.
 pub async fn due(o: &Orchestrator, task: &TaskRow, session: &str) -> Result<Option<i64>> {
-    let at = o.cfg.compact_at_tokens;
-    if at <= 0 || !applies(task) || session.is_empty() {
+    let Some(at) = threshold(o, task).filter(|_| !session.is_empty()) else {
         return Ok(None);
-    }
+    };
     // Put into a pattern below: a session id is a UUID, and anything else is not looked for.
     if !session
         .chars()
@@ -152,7 +189,7 @@ pub async fn due(o: &Orchestrator, task: &TaskRow, session: &str) -> Result<Opti
                   order by id desc limit 1) c",
     )
     .bind(&task.id)
-    .bind(COMMAND)
+    .bind(command(task))
     .bind(RETRY_AFTER_HOURS)
     .fetch_optional(&o.db)
     .await?;
@@ -171,7 +208,7 @@ pub async fn due_live(o: &Orchestrator, task: &TaskRow) -> Result<Option<i64>> {
     let Some(session) = task.session_id.as_deref() else {
         return Ok(None);
     };
-    if !task.running || !applies(task) || o.cfg.compact_at_tokens <= 0 {
+    if !task.running || threshold(o, task).is_none() {
         return Ok(None);
     }
     let turns: HashMap<_, _> = crate::stuck::turns(o, std::slice::from_ref(&task.id)).await?;
@@ -190,6 +227,9 @@ pub async fn due_live(o: &Orchestrator, task: &TaskRow) -> Result<Option<i64>> {
 pub async fn after(o: &Orchestrator, task: &TaskRow, tokens: i64, text: &str) -> String {
     if carries_note(text) {
         return text.to_owned();
+    }
+    if is_brain(task) {
+        return format!("{}{NOTE_END}{text}", brain_note(tokens));
     }
     // A feature's ticket asks its feature owner first: it planned how the ticket fits.
     let owner = match feature_owner(o, &task.id).await {
@@ -230,6 +270,19 @@ pub async fn after(o: &Orchestrator, task: &TaskRow, tokens: i64, text: &str) ->
          arrives as a message; carry on meanwhile with what does not depend on it. Ask only what \
          you cannot find in your worktree, the ticket or the merge request, and the human \
          (`fleet agent ask`) only what is theirs to decide.]{brief}{NOTE_END}{text}",
+        tokens / 1000
+    )
+}
+
+/// The brain's note: it has no brief and nobody above it to ask, but it can look anything up.
+fn brain_note(tokens: i64) -> String {
+    format!(
+        "{NOTE_START} before this message: its context had grown to about {}k tokens, so what \
+         came before is now a summary (unless that failed, and you still have it all). If \
+         something you need is missing from it, look it up \
+         rather than guess: `fleet agent tasks`, `fleet agent task-log F-n`, `fleet agent \
+         feature list`, `fleet agent item Q-n` and your memory have it; ask the owner only what \
+         none of them says. The owner reads only what you send with `fleet agent reply`.]",
         tokens / 1000
     )
 }
@@ -276,11 +329,16 @@ pub fn without_note(text: &str) -> &str {
 }
 
 /// What the task's page says when its session is compacted (the orchestrator's own note).
-pub fn page_note(tokens: i64) -> String {
+pub fn page_note(task: &TaskRow, tokens: i64) -> String {
     format!(
-        "🗜 The session's context had grown to about {}k tokens: compacted before its next turn \
-         (FLEET_COMPACT_AT_TOKENS).",
-        tokens / 1000
+        "🗜 The session's context had grown to about {}k tokens: compacting it before its next turn \
+         ({}).",
+        tokens / 1000,
+        if is_brain(task) {
+            "FLEET_BRAIN_COMPACT_AT_TOKENS"
+        } else {
+            "FLEET_COMPACT_AT_TOKENS"
+        }
     )
 }
 
@@ -288,7 +346,7 @@ pub fn page_note(tokens: i64) -> String {
 /// is not delivered again as a message, since the session it was for is compacted (or not) when
 /// its next text goes.
 pub fn is_command(text: &str) -> bool {
-    text == COMMAND
+    text == COMMAND || text == BRAIN_COMMAND
 }
 
 /// Whether `text` is one that followed a compaction (it carries [`after`]'s note). Handed back by
@@ -349,7 +407,8 @@ mod tests {
     #[test]
     fn the_command_is_claudes() {
         assert!(COMMAND.starts_with("/compact "));
-        assert!(is_command(COMMAND));
+        assert!(BRAIN_COMMAND.starts_with("/compact "));
+        assert!(is_command(COMMAND) && is_command(BRAIN_COMMAND));
         assert!(!is_command("/compact"));
     }
 }

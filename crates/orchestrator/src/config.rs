@@ -57,6 +57,9 @@ pub struct Config {
     /// A worker's or feature owner's session whose context has grown to this many tokens is
     /// compacted before its next turn (see `compact`). `0` never compacts one.
     pub compact_at_tokens: i64,
+    /// The same for the brain's session, lower: it is one conversation for months, and it stops
+    /// following its instructions well before a window's end.
+    pub brain_compact_at_tokens: i64,
     /// The model a node asks whether a watch's condition in words holds (see `wakeups`): a small
     /// one, as it reads a status line and answers yes or no.
     pub watch_model: String,
@@ -623,6 +626,10 @@ impl Config {
                 n if n <= 0 => 0,
                 n => n.max(crate::compact::MIN_TOKENS),
             },
+            brain_compact_at_tokens: match env_num("FLEET_BRAIN_COMPACT_AT_TOKENS", 300_000) {
+                n if n <= 0 => 0,
+                n => n.max(crate::compact::MIN_TOKENS),
+            },
             watch_model: watch_model()?,
             roadmap: roadmap.clone(),
             jira: JiraConfig::from_env(roadmap.sync_minutes),
@@ -673,6 +680,7 @@ impl Config {
             run_silent_stop_minutes: 120,
             // The default: the end-to-end test's scripted session reports a context above it.
             compact_at_tokens: 700_000,
+            brain_compact_at_tokens: 300_000,
             watch_model: "claude-haiku-5-5".into(),
             roadmap: RoadmapConfig::test(),
             jira: JiraConfig::test(),

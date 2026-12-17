@@ -1,13 +1,12 @@
 //! Showing the owner that an agent is working on what they wrote: a 👀 reaction on their
 //! message at once, then "typing…" in the topic until the agent has answered.
 //!
-//! "Answered" is counted, not guessed. Every user message handed to a run (its first prompt,
-//! then each message sent into it) makes Claude take one turn ending in one `result` line:
-//! a message that arrives mid-turn is queued and gets its own turn and `result`, verified
-//! against the real CLI (2.1.268, stream-json both ways). So "typing…" stops when the run has
-//! a `result` for every message it was given, not at the first `result`, which may belong to
-//! an earlier message. It also stops when the agent replies to the owner, waits on the owner
-//! (a plan, a question, a permission), or its run ends.
+//! "Answered" is counted: "typing…" stops when the run has a `result` for every message it was
+//! given, not at the first `result`, which may belong to an earlier message. The count can only
+//! run long: messages that wait together, or arrive while a turn runs, may share one turn and
+//! one `result` (see `secretary::Turns`, which needs to know exactly and follows `init` lines),
+//! and "typing…" then goes on until [`TYPING_CAP`] at most. It also stops when the agent replies
+//! to the owner, waits on the owner (a plan, a question, a permission), or its run ends.
 //!
 //! All of it is best effort: it never delays delivering anything, and a failure is logged.
 
@@ -162,8 +161,8 @@ impl Working {
     /// "typing…" stops.
     ///
     /// Returns what the agent last said *if* the owner's message was never answered through the
-    /// fleet: an agent that writes its answer only in its own session leaves the owner looking
-    /// at a silent topic, and the caller posts this instead of nothing.
+    /// fleet. Nobody posts it since tasks lost their topics; what the brain leaves unsent is
+    /// `secretary::turn_ended`'s.
     pub fn turn_ended(&self, task_id: &str, run_id: &str) -> Option<String> {
         let mut st = self.state.lock().unwrap();
         let done = match st.in_flight.get_mut(task_id) {

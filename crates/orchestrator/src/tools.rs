@@ -1811,6 +1811,8 @@ pub(crate) async fn act(
             ok("Passed to the secretary.".into())
         }
         "reply_owner" => {
+            // What it can be answering: not what the owner writes while this is being sent.
+            let texts = secretary::brain_texts(o);
             let text = args["text"].as_str().context("text required")?;
             // In General, or in a project's "needs you" when the owner wrote there about it.
             let topic = match args["project"]
@@ -1840,6 +1842,7 @@ pub(crate) async fn act(
                     .map(str::trim)
                     .filter(|p| !p.is_empty());
                 let id = crate::choices::send(o, topic, project, text, options, multi).await?;
+                secretary::brain_replied(o, texts);
                 return ok(format!(
                     "sent with buttons; the owner's pick reaches you as their message (choice {id})"
                 ));
@@ -1854,6 +1857,8 @@ pub(crate) async fn act(
                     Notify::Sound,
                 )
                 .await?;
+            // Once it went out: one that failed leaves the owner waiting (see `secretary::Turns`).
+            secretary::brain_replied(o, texts);
             ok("sent".into())
         }
         other => bail!("unknown tool {other}"),
