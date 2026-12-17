@@ -8961,6 +8961,10 @@ async fn snooze_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
 /// the same way, the web's ticks, and the orchestrator's own message with choices (`reply
 /// --option`, one tap and `--multi`), whose pick reaches the brain as the owner's message.
 async fn pick_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    let began: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()")
+        .fetch_one(db)
+        .await
+        .unwrap();
     // A session that waits to be written to, with its plan approved. The fake completes its task
     // on the first answer it hears, which closes what else it asked, so each question that is
     // answered gets a task of its own.
@@ -9374,10 +9378,13 @@ async fn pick_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     assert!(said.contains("in demo · needs you"), "{said}");
     assert!(o.task(&id).await.unwrap().is_some());
     ended().await;
-    // No agent was grown for these questions: Alice took each in turn.
+    // No agent was grown for these questions: Alice took each in turn. (An earlier flow's task
+    // has such a title too, and may have gone to another agent.)
     let grown: i64 = sqlx::query_scalar(
-        "select count(distinct agent_id) from tasks where project = 'demo' and title like 'Ask%'",
+        "select count(distinct agent_id) from tasks
+          where project = 'demo' and title like 'Ask%' and created_at >= $1",
     )
+    .bind(began)
     .fetch_one(db)
     .await
     .unwrap();

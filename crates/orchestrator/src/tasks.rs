@@ -2113,8 +2113,9 @@ async fn deliver_locked(
     // A live session grown past `FLEET_COMPACT_AT_TOKENS`, idle between turns, is compacted
     // before the text goes: `/compact`, then the text with a note (see `compact`). Never under a
     // turn in progress, which the text joins as it is. Never a joined session's: the owner's own
-    // window is theirs to compact.
-    let compact = if to_session {
+    // window is theirs to compact. Nor the brain's while a text waits for a turn of its own: the
+    // transcript shows it idle until that turn says something.
+    let compact = if to_session || !crate::secretary::at_rest(o, &task.id) {
         None
     } else {
         crate::compact::due_live(o, &task)

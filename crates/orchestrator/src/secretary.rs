@@ -265,8 +265,8 @@ impl Turns {
     }
 
     /// Everything waiting, as the one turn it makes; or a compaction alone. That is sent only to a
-    /// session at rest, so a text still ahead of it was taken into a turn that ended: it stays,
-    /// for [`Self::settle`].
+    /// session at rest ([`at_rest`]), so no text stands ahead of it; should one, it is not the
+    /// compaction's, and stays for [`Self::settle`].
     fn take(&mut self) -> Turn {
         if let Some(i) = self.waiting.iter().position(|t| t.compaction)
             && let Some(compaction) = self.waiting.remove(i)
@@ -472,6 +472,12 @@ pub fn turn_ended(
     });
 }
 
+/// Whether a session whose turns are kept has none in hand and none to come; true of any other,
+/// which nobody asks this about.
+pub fn at_rest(o: &Orchestrator, task_id: &str) -> bool {
+    turns_of(o, task_id).is_none_or(|t| t.lock().unwrap().at_rest())
+}
+
 /// How many texts the brain was sent so far: what a reply it makes now can be answering.
 pub fn brain_texts(o: &Orchestrator) -> u64 {
     o.brain_turns.lock().unwrap().texts
@@ -527,7 +533,7 @@ pub async fn post_unsent_answer(o: &Orchestrator, place: Place, text: &str) -> b
     }
     // "typing…" counts a turn per message, and several may have shared this one (see `working`):
     // with nothing more of theirs in hand, it ends here.
-    if o.brain_turns.lock().unwrap().at_rest() {
+    if at_rest(o, crate::model::BRAIN_TASK) {
         o.stop_working(crate::model::BRAIN_TASK);
     }
     tracing::info!("posted an answer the brain had not sent");
@@ -2666,6 +2672,7 @@ mod tests {
         t.turn_started("r1");
         t.sent("r1", owner());
         let was = t.turn_ended("r1", false).unsettled.unwrap();
+        assert!(!t.at_rest(), "its turn may be about to start");
         t.sent("r1", compact());
         t.sent("r1", owner());
         t.turn_started("r1");
