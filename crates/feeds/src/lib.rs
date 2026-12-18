@@ -19,6 +19,7 @@
 //! nothing more; they never act on what a message says.
 
 mod gchat;
+pub mod google;
 mod slack;
 
 use std::fmt;
@@ -30,8 +31,9 @@ use serde::{Deserialize, Serialize};
 
 pub use gchat::{
     DEFAULT_BASE_URL as GCHAT_DEFAULT_BASE_URL, DEFAULT_TOKENINFO_URL as GOOGLE_TOKENINFO_URL,
-    GChatSource, GoogleCredentials,
+    GChatSource,
 };
+pub use google::GoogleCredentials;
 pub use slack::{DEFAULT_BASE_URL as SLACK_DEFAULT_BASE_URL, SlackSocket, SlackSource};
 
 /// What kind of conversation a message was posted in. Upper layers use it to weigh messages (a

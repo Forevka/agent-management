@@ -543,8 +543,8 @@ export type Inbox = {
 /// One third-party access (see `integrations.rs`). Keys say whether they are set, never a value.
 export type Integration = {
   id: string
-  kind: 'slack' | 'gchat' | 'jira' | 'telegram' | 'hindsight' | 'repo' | 'mcp' | string
-  category: 'messaging' | 'trackers' | 'code' | 'memory' | 'mcp' | string
+  kind: 'slack' | 'gchat' | 'gcal' | 'jira' | 'telegram' | 'hindsight' | 'repo' | 'mcp' | string
+  category: 'messaging' | 'trackers' | 'calendar' | 'code' | 'memory' | 'mcp' | string
   name: string
   description: string
   folder?: string
@@ -570,6 +570,69 @@ export type Integration = {
 }
 
 export type Integrations = { integrations: Integration[] }
+
+/// One of the owner's Google calendars (see `calendar.rs`).
+export type CalendarInfo = {
+  id: string
+  name: string
+  /** Google's colour for it, `#rrggbb`. */
+  color: string | null
+  role: 'owner' | 'writer' | 'reader' | 'freeBusyReader' | string
+  primary: boolean
+  /** Shown here and read from Google. */
+  chosen: boolean
+  writable: boolean
+  error: string | null
+}
+
+export type CalendarGuest = {
+  email: string
+  name: string | null
+  response: 'needsAction' | 'accepted' | 'tentative' | 'declined' | string
+  self: boolean
+  organizer: boolean
+}
+
+/// An event of the copy. Its words are whoever wrote the invitation's: shown as text. A timed
+/// event's `start`/`end` are wall times `YYYY-MM-DDTHH:MM` in `timezone`; an all-day one's are
+/// its first and last day, `YYYY-MM-DD`.
+export type CalendarEventInfo = {
+  calendar: string
+  id: string
+  etag: string | null
+  status: string
+  title: string
+  location: string | null
+  description: string | null
+  /** The notes shown are a text copy that lost Google's formatting or links: never sent back unchanged. */
+  description_lossy: boolean
+  all_day: boolean
+  start: string
+  end: string
+  /** The series an occurrence belongs to. */
+  series: string | null
+  attendees: CalendarGuest[]
+  organizer: string | null
+  organizer_self: boolean
+  my_response: string | null
+  html_link: string | null
+  meet_link: string | null
+}
+
+export type CalendarPage = {
+  configured: boolean
+  /** The address the credential signs in as (the primary calendar's id). Guests' `self` is this
+   *  address, and `my_response` is set only on this calendar. */
+  account: string | null
+  timezone: string
+  today: string
+  /** The hour now in `timezone`. */
+  hour: number
+  syncing: boolean
+  sync: { at: string | null; ok_at: string | null; error: string | null }
+  calendars: CalendarInfo[]
+  events: CalendarEventInfo[]
+}
 
 /// A sprint as Jira names it (not the fleet's own roadmap sprints).
 export type JiraSprint = {

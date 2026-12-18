@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import type { IconSvgElement } from '@hugeicons/react'
 import {
   BrainCircuitIcon,
+  Calendar01Icon,
   GitBranchIcon,
   GithubIcon,
   GitlabIcon,
@@ -42,6 +43,7 @@ const CATEGORIES: { tab: string; id: string; title: string }[] = [
   { tab: 'Claude', id: 'claude', title: 'Claude accounts' },
   { tab: 'Messaging', id: 'messaging', title: 'Messaging' },
   { tab: 'Trackers', id: 'trackers', title: 'Trackers' },
+  { tab: 'Calendar', id: 'calendar', title: 'Calendar' },
   { tab: 'Code', id: 'code', title: 'Code' },
   { tab: 'Memory', id: 'memory', title: 'Memory' },
   { tab: 'MCP', id: 'mcp', title: 'MCP servers' },
@@ -68,6 +70,8 @@ function iconOf(i: Integration): IconSvgElement {
       return SlackIcon
     case 'gchat':
       return GoogleIcon
+    case 'gcal':
+      return Calendar01Icon
     case 'telegram':
       return TelegramIcon
     case 'jira':

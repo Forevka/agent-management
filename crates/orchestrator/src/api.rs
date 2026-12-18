@@ -76,6 +76,7 @@ pub fn router() -> Router<O> {
         .route("/api/roadmap/ticket", get(roadmap_ticket))
         .route("/api/jira", get(jira_issues).post(jira_act))
         .route("/api/jira/issue", get(jira_issue))
+        .route("/api/calendar", get(calendar).post(calendar_act))
         .route(
             "/api/integrations",
             get(integrations).post(integrations_act),
@@ -2472,6 +2473,33 @@ async fn integrations_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) 
             format!("unknown operation {other:?}"),
         )),
     }
+}
+
+// ---------------------------------------------------------------- calendar
+
+#[derive(Deserialize)]
+struct CalendarQuery {
+    from: String,
+    to: String,
+}
+
+/// The owner's Google Calendar from the fleet's copy (`calendar`): the calendars and the events
+/// touching the days `from` to `to`.
+async fn calendar(State(o): State<O>, h: HeaderMap, Query(q): Query<CalendarQuery>) -> Api {
+    guard!(o, h);
+    let day = |s: &str| {
+        chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+            .with_context(|| format!("{s:?} is not a day (YYYY-MM-DD)"))
+    };
+    Ok(Json(
+        crate::calendar::page_json(&o, day(&q.from)?, day(&q.to)?).await?,
+    ))
+}
+
+/// The owner's changes to their calendar: written to Google first (see `calendar::act`).
+async fn calendar_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api {
+    guard!(o, h, write);
+    Ok(Json(crate::calendar::act(&o, &a.op, &a.body).await?))
 }
 
 // ---------------------------------------------------------------- jira

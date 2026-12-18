@@ -1,4 +1,4 @@
-//! Every third-party access the fleet has, in one place: Slack, Google Chat, each Jira account,
+//! Every third-party access the fleet has, in one place: Slack, Google Chat, Google Calendar, each Jira account,
 //! Telegram, Hindsight, the projects' repositories and the kit's MCP servers — what each is
 //! connected as, whether it works right now, and the credential it uses, which the owner sets
 //! here without ever seeing it again.
@@ -150,6 +150,11 @@ fn editable(id: &str) -> Option<Editable> {
             preset: "gchat",
             keys: preset_keys("gchat"),
         }),
+        "gcal" => Some(Editable {
+            folder: crate::gcal::FOLDER.into(),
+            preset: "gcal",
+            keys: preset_keys("gcal"),
+        }),
         _ => id.strip_prefix("jira:").map(|folder| Editable {
             folder: folder.to_owned(),
             preset: "jira",
@@ -208,6 +213,18 @@ pub async fn json(o: &Orchestrator) -> Result<Value> {
         "configured": gchat_configured,
         "status": if gchat_configured { status_json(status("gchat"), "starting") } else { json!({"state": "not_configured"}) },
         "meta": {"last_message": last_message(o, "gchat").await?},
+    }));
+
+    let (_, gcal_keys) = keys_set(o, crate::gcal::FOLDER).await?;
+    let gcal_configured = preset_keys("gcal").iter().all(|k| has(&gcal_keys, k));
+    out.push(json!({
+        "id": "gcal", "kind": "gcal", "category": "calendar", "name": "Google Calendar",
+        "description": "Your calendars on the Calendar page: see your events, add, change and delete them, answer invitations.",
+        "folder": crate::gcal::FOLDER, "editable": true,
+        "keys": keys_json(preset_keys("gcal"), preset_keys("gcal"), &gcal_keys),
+        "configured": gcal_configured,
+        "status": if gcal_configured { status_json(status("gcal"), "starting") } else { json!({"state": "not_configured"}) },
+        "meta": crate::calendar::integration_meta(o).await?,
     }));
 
     // Each Jira account: every folder a project reads, the shared one, and any folder made
@@ -355,6 +372,22 @@ async fn checked(o: &Orchestrator, id: &str) -> Result<Editable> {
 /// fine, writing a Jira token into it is not.
 async fn checked_for(o: &Orchestrator, id: &str, writing: bool) -> Result<Editable> {
     let e = editable(id).with_context(|| format!("{id} is not set from this page"))?;
+    // The owner's Google sign-in must never reach a session: a folder a project hands its agents
+    // takes none from here.
+    if writing && matches!(id, "gcal" | "gchat") {
+        let bound: bool = sqlx::query_scalar(
+            "select exists(select 1 from project_secrets s join secret_folders f on f.id = s.folder_id
+                            where lower(f.name) = lower($1))",
+        )
+        .bind(&e.folder)
+        .fetch_one(&o.db)
+        .await?;
+        ensure!(
+            !bound,
+            "{} is handed to a project's agents (Secrets page); the owner's Google credential must not be in it",
+            e.folder
+        );
+    }
     if id.starts_with("jira:") {
         let listed = jira_folders(o)
             .await?
@@ -531,6 +564,7 @@ pub async fn test(o: &Orchestrator, id: &str) -> Result<Value> {
             );
             Ok(json!({"ok": true, "detail": "The credential works and Google Chat answers"}))
         }
+        "gcal" => crate::calendar::test(o).await,
         _ => {
             let folder = id
                 .strip_prefix("jira:")

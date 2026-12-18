@@ -67,6 +67,8 @@ pub struct Config {
     pub roadmap: RoadmapConfig,
     /// The local copy of every connected Jira (see `jira_sync`).
     pub jira: JiraConfig,
+    /// The local copy of the owner's Google Calendar (see `calendar`).
+    pub calendar: CalendarConfig,
     /// Planner sessions: a read-only session per roadmap ticket that estimates it, and later
     /// reviews its own estimate (see `planner`).
     pub planner: PlannerConfig,
@@ -205,6 +207,43 @@ impl PlannerConfig {
             // None: the end-to-end test reviews work it has just finished.
             review_grace_minutes: 0,
             review_pin_hours: 24,
+        }
+    }
+}
+
+/// How the local copy of the owner's Google Calendar is kept (see `calendar`).
+#[derive(Debug, Clone)]
+pub struct CalendarConfig {
+    /// How often each shown calendar reads what changed.
+    pub sync_minutes: i64,
+    /// How often everything in the window is read again, which is the only read that may drop an
+    /// event the copy has and Google no longer lists.
+    pub full_sync_hours: i64,
+    /// The window kept: this many days back and ahead of today.
+    pub past_days: i64,
+    pub future_days: i64,
+    /// The most events one calendar keeps from one read.
+    pub max_events: usize,
+}
+
+impl CalendarConfig {
+    fn from_env() -> Self {
+        Self {
+            sync_minutes: env_num("FLEET_GCAL_SYNC_MINUTES", 5).max(1),
+            full_sync_hours: env_num("FLEET_GCAL_FULL_SYNC_HOURS", 24).max(1),
+            past_days: env_num("FLEET_GCAL_PAST_DAYS", 90).clamp(7, 730),
+            future_days: env_num("FLEET_GCAL_FUTURE_DAYS", 365).clamp(30, 1095),
+            max_events: env_num("FLEET_GCAL_MAX_EVENTS", 5000).clamp(100, 50_000) as usize,
+        }
+    }
+
+    pub fn test() -> Self {
+        Self {
+            sync_minutes: 5,
+            full_sync_hours: 24,
+            past_days: 90,
+            future_days: 365,
+            max_events: 5000,
         }
     }
 }
@@ -633,6 +672,7 @@ impl Config {
             watch_model: watch_model()?,
             roadmap: roadmap.clone(),
             jira: JiraConfig::from_env(roadmap.sync_minutes),
+            calendar: CalendarConfig::from_env(),
             planner,
             triage: TriageConfig::from_env()?,
             brain_db_read: !matches!(
@@ -684,6 +724,7 @@ impl Config {
             watch_model: "claude-haiku-5-5".into(),
             roadmap: RoadmapConfig::test(),
             jira: JiraConfig::test(),
+            calendar: CalendarConfig::test(),
             planner: PlannerConfig::test(),
             triage: TriageConfig::test(),
             brain_db_read: true,

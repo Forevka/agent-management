@@ -704,6 +704,39 @@ FLEET_JIRA_MAX_ISSUES=1000      # per project
 FLEET_JIRA_COMMENT_FETCHES=10   # changed tickets per account whose commenters are read
 ```
 
+### Google Calendar
+
+The web UI's Calendar page shows your Google calendars and lets you add, change
+and delete events and answer invitations. It needs an OAuth **"authorized
+user" credential** for your Google account with the `calendar` scope (or the
+narrower `calendar.events` plus `calendar.calendarlist.readonly`), obtained as
+for Google Chat above; one credential with the Chat scopes and `calendar`
+serves both. Enable the Google Calendar API in its Cloud project. An app in
+the "Testing" publishing state gets refresh tokens that expire after 7 days, so
+publish it (an Internal app of a Workspace domain is fine).
+
+Web UI → **Integrations** → Google Calendar → set `GOOGLE_CLIENT_ID`,
+`GOOGLE_CLIENT_SECRET` and `GOOGLE_REFRESH_TOKEN` (they go to a secret folder of
+their own, `gcal`, so the calendar may be another account than Chat), then
+**Test**: it says which account it signed in as.
+
+The orchestrator keeps a copy of the calendars you show (the Calendars filter
+on the page) and reads what changed every few minutes, everything again once a
+day, and when you press **Read now**. A change you make is written to Google
+first, with the version you saw: an event changed in the meantime is refused
+and shown as it is now. When an event has guests the page asks each time
+whether to email them. A whole series is changed here only in its title, place
+and notes; its times change one occurrence at a time (or in Google Calendar).
+No agent reads the calendar.
+
+```sh
+FLEET_GCAL_SYNC_MINUTES=5
+FLEET_GCAL_FULL_SYNC_HOURS=24
+FLEET_GCAL_PAST_DAYS=90         # the window kept: this many days back...
+FLEET_GCAL_FUTURE_DAYS=365      # ...and ahead
+FLEET_GCAL_MAX_EVENTS=5000      # per calendar per read
+```
+
 ### The roadmap
 
 A project needs a Jira key, and its **Planning** switched on on its page (Off,

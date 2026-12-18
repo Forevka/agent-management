@@ -64,6 +64,10 @@ pub const DENIED_TABLES: &[&str] = &[
     // Attached files' bytes: checked for the project's secrets, not for anyone else's
     // credentials, and bulk bytes answer no question the brain has.
     "task_attachment_chunks",
+    // The owner's Google Calendar (`calendar`): their meetings, guests and notes are theirs, and
+    // no agent reads them until the owner decides one should.
+    "gcal_calendars",
+    "gcal_events",
 ];
 
 /// Columns the reader may not select, in tables it otherwise reads.

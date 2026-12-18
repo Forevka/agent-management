@@ -1288,6 +1288,8 @@ impl Orchestrator {
             // The local copy of every connected Jira, which the roadmap reads: in the background,
             // so a slow Jira never holds up the rest of this loop.
             crate::jira_sync::tick(&self);
+            // The owner's Google Calendar, likewise in the background (see `calendar`).
+            crate::calendar::tick(&self);
             // The roadmap: the owner's Jira tickets read, and tickets whose window came.
             if let Err(e) = crate::roadmap::tick(&self).await {
                 tracing::warn!("the roadmap failed: {e:#}");

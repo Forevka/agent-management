@@ -30,17 +30,16 @@
 //! exposes them), so `conversation_attention` is always `None`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
-use reqwest::header::RETRY_AFTER;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::google::{AccessToken, GoogleAuth, retry_after};
 use crate::slack::pace::Gate;
 use crate::{
     Author, Capabilities, Conversation, ConversationKind, Directory, FeedError, FeedMessage,
@@ -51,75 +50,11 @@ use crate::{
 pub const DEFAULT_BASE_URL: &str = "https://chat.googleapis.com";
 /// Google's token-info endpoint, used once to learn the owner's account id.
 pub const DEFAULT_TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
-const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 
 const KIND: &str = "gchat";
-/// A token is renewed this long before it expires, so a request never goes out with one that
-/// lapses on the way.
-const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// When Google rate limits without saying for how long.
-const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(30);
-/// Token-endpoint errors that no retry fixes: the owner has to authorise again.
-const FATAL_AUTH: &[&str] = &["invalid_grant", "invalid_client", "unauthorized_client"];
 
-/// The owner's "authorized user" OAuth credential.
-#[derive(Clone, Deserialize)]
-pub struct GoogleCredentials {
-    pub client_id: String,
-    pub client_secret: String,
-    pub refresh_token: String,
-    #[serde(default = "default_token_uri")]
-    pub token_uri: String,
-}
-
-fn default_token_uri() -> String {
-    DEFAULT_TOKEN_URI.to_owned()
-}
-
-impl GoogleCredentials {
-    /// A credential for Google's standard token endpoint.
-    pub fn new(
-        client_id: impl Into<String>,
-        client_secret: impl Into<String>,
-        refresh_token: impl Into<String>,
-    ) -> Self {
-        Self {
-            client_id: client_id.into(),
-            client_secret: client_secret.into(),
-            refresh_token: refresh_token.into(),
-            token_uri: default_token_uri(),
-        }
-    }
-
-    /// Reads the JSON Google's tools write for an authorized user (`"type": "authorized_user"`,
-    /// `client_id`, `client_secret`, `refresh_token`, optionally `token_uri`).
-    pub fn from_json(json: &str) -> Result<Self, FeedError> {
-        serde_json::from_str(json)
-            .map_err(|e| FeedError::Decode(format!("google credentials: {e}")))
-    }
-}
-
-impl fmt::Debug for GoogleCredentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GoogleCredentials")
-            .field("client_id", &self.client_id)
-            .field("client_secret", &"<redacted>")
-            .field("refresh_token", &"<redacted>")
-            .field("token_uri", &self.token_uri)
-            .finish()
-    }
-}
-
-/// An access token. Its `Debug` is redacted.
-#[derive(Clone)]
-struct Secret(String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(<redacted>)")
-    }
-}
+use crate::google::GoogleCredentials;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Everything behind these locks stays consistent after a panic elsewhere.
@@ -133,18 +68,9 @@ struct Client {
     http: Result<reqwest::Client, String>,
     base: String,
     tokeninfo_url: String,
-    creds: GoogleCredentials,
-    /// The current access token and when it expires. A tokio mutex, held across the refresh,
-    /// so concurrent callers share one refresh.
-    token: tokio::sync::Mutex<Option<(Secret, Instant)>>,
+    /// The owner's sign-in (see `google`).
+    auth: GoogleAuth,
     gate: Gate,
-}
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    expires_in: Option<u64>,
 }
 
 impl Client {
@@ -152,50 +78,12 @@ impl Client {
         self.http.as_ref().map_err(|e| FeedError::Http(e.clone()))
     }
 
-    /// A valid access token, refreshed when it is missing or about to expire.
-    async fn access_token(&self) -> Result<Secret, FeedError> {
-        let mut slot = self.token.lock().await;
-        if let Some((t, expires)) = &*slot
-            && *expires > Instant::now() + TOKEN_MARGIN
-        {
-            return Ok(t.clone());
-        }
-        let form = [
-            ("grant_type", "refresh_token"),
-            ("client_id", self.creds.client_id.as_str()),
-            ("client_secret", self.creds.client_secret.as_str()),
-            ("refresh_token", self.creds.refresh_token.as_str()),
-        ];
-        let resp = self
-            .http()?
-            .post(&self.creds.token_uri)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| FeedError::Http(e.without_url().to_string()))?;
-        let status = resp.status();
-        let retry = retry_after(resp.headers());
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(FeedError::RateLimited(retry));
-        }
-        if !status.is_success() {
-            // OAuth errors are `{"error": "invalid_grant", "error_description": …}`.
-            return Err(match body.get("error").and_then(Value::as_str) {
-                Some(code) if status.is_client_error() => FeedError::Api(code.to_owned()),
-                _ => FeedError::Http(format!("token refresh: HTTP {status}")),
-            });
-        }
-        let token: TokenResponse = serde_json::from_value(body)
-            .map_err(|e| FeedError::Decode(format!("token refresh: {e}")))?;
-        let lifetime = Duration::from_secs(token.expires_in.unwrap_or(3600));
-        let secret = Secret(token.access_token);
-        *slot = Some((secret.clone(), Instant::now() + lifetime));
-        Ok(secret)
+    async fn access_token(&self) -> Result<AccessToken, FeedError> {
+        self.auth.access_token().await
     }
 
     async fn forget_token(&self) {
-        *self.token.lock().await = None;
+        self.auth.forget().await;
     }
 
     /// One Chat API call, paced. A 401 drops the token and tries once more with a fresh one.
@@ -213,7 +101,7 @@ impl Client {
                 .http()?
                 .request(method.clone(), format!("{}/v1/{path}", self.base))
                 .timeout(REQUEST_TIMEOUT)
-                .bearer_auth(&token.0)
+                .bearer_auth(token.secret())
                 .query(query);
             if let Some(b) = body {
                 req = req.json(b);
@@ -290,7 +178,7 @@ impl Client {
             .http()?
             .post(&self.tokeninfo_url)
             .timeout(REQUEST_TIMEOUT)
-            .form(&[("access_token", token.0.as_str())])
+            .form(&[("access_token", token.secret())])
             .send()
             .await
             .map_err(|e| FeedError::Http(e.without_url().to_string()))?;
@@ -309,15 +197,6 @@ impl Client {
             .filter(|s| !s.is_empty())
             .map(|s| format!("users/{s}")))
     }
-}
-
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_RETRY_AFTER)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -678,19 +557,11 @@ fn build_client(
     tokeninfo_url: &str,
     gap: Duration,
 ) -> Client {
-    // reqwest is built without a bundled crypto provider; ring is the one the rest of the
-    // process uses. Installing fails harmlessly if a provider is already set.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let http = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| format!("cannot build http client: {e}"));
     Client {
-        http,
+        http: crate::google::http_client(),
         base: base.trim_end_matches('/').to_owned(),
         tokeninfo_url: tokeninfo_url.to_owned(),
-        creds: creds.clone(),
-        token: tokio::sync::Mutex::new(None),
+        auth: GoogleAuth::new(creds.clone()),
         gate: Gate::new(gap),
     }
 }
@@ -1125,7 +996,7 @@ impl Source for GChatSource {
 
     /// A refused refresh token or client means the owner must authorise again.
     fn is_fatal(&self, err: &FeedError) -> bool {
-        matches!(err, FeedError::Api(code) if FATAL_AUTH.contains(&code.as_str()))
+        crate::google::is_fatal(err)
             || matches!(err, FeedError::Unsupported(_) | FeedError::Internal(_))
     }
 
@@ -1264,19 +1135,5 @@ mod tests {
         );
         let t = now_rfc3339();
         assert!(parse_rfc3339(&t).is_some(), "{t}");
-    }
-
-    #[test]
-    fn credentials_read_and_redact() {
-        let c = GoogleCredentials::from_json(
-            r#"{"type":"authorized_user","client_id":"id","client_secret":"s3cret","refresh_token":"r3fresh"}"#,
-        )
-        .unwrap();
-        assert_eq!(c.token_uri, DEFAULT_TOKEN_URI);
-        let shown = format!("{c:?}");
-        assert!(
-            !shown.contains("s3cret") && !shown.contains("r3fresh"),
-            "{shown}"
-        );
     }
 }

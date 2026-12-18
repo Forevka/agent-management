@@ -1,6 +1,7 @@
 {
   "roots": [
     "app-shell",
+    "calendar",
     "case-model",
     "data-table",
     "project-card",
@@ -19,6 +20,12 @@
         "@hugeicons/core-free-icons"
       ],
       "html": "renders a \"doc\" artifact of the work area as HTML it builds itself, escaping title, paragraphs and bullets; only doc.html goes in raw, and the fleet never passes doc.html"
+    },
+    "calendar": {
+      "tier": "pro",
+      "files": {
+        "calendar.tsx": "aec38b6f9eeb5670512f2ce65e61319e2f588f9d2cf56dd541433144eb9a0e0d"
+      }
     },
     "case-model": {
       "tier": "pro",
