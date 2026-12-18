@@ -63,6 +63,16 @@ pub const PRESETS: &[(&str, &[&str])] = &[
             "GOOGLE_REFRESH_TOKEN",
         ],
     ),
+    // Google Calendar: the owner's OAuth client and refresh token (see `calendar`), in a folder
+    // of its own so it may be another account than Google Chat's.
+    (
+        "gcal",
+        &[
+            "GOOGLE_CLIENT_ID",
+            "GOOGLE_CLIENT_SECRET",
+            "GOOGLE_REFRESH_TOKEN",
+        ],
+    ),
     ("ssh", &["SSH_HOST", "SSH_USER", "SSH_PRIVATE_KEY"]),
 ];
 

@@ -106,6 +106,7 @@ This is a new project, unrelated to `stoneshard-mod`. It goes in **`Forevka/agen
 | Updates | Signed releases. They are pushed to nodes after you approve in Telegram. Busy nodes update once their agents finish. |
 | Limits | No limits on turns, time or cost. |
 | Retention | Transcripts, feed messages of mapped channels, the secretary's triage log and audit logs are kept 90 days (`FLEET_RETENTION_DAYS`); messages of every other conversation the owner is in are kept `FLEET_FEED_RETENTION_DAYS` (default 90). Memories and task records are kept forever. Nightly Postgres backups. |
+| Google Calendar | **The owner's calendar on the web UI, theirs alone** (`calendar`, `gcal`; the Calendar page on affectUI's Calendar). A copy of the calendars they show, read on a timer like Jira (changes every few minutes, the whole window daily, the only read that may drop an event); the owner creates, edits, deletes and answers invitations there, written to Google first with the version they saw (`If-Match`), so a change made meanwhile is refused, never overwritten. Guests are emailed only when the owner says so, asked every time. A series changes here only in its words; its times one occurrence at a time. **No agent reads or writes it** (not the brain, not the secretary): the tables are denied to `db_read`, and the audit keeps which event, never its words. Letting the secretary read the schedule is a later, separate decision. |
 
 ## Architecture
 

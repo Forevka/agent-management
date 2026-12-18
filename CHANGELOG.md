@@ -7,6 +7,29 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Your Google Calendar in the web UI** (Calendar, in the sidebar): your calendars by day, week,
+  month or year, on affectUI's Calendar. Add an event, change or delete one (one occurrence or a
+  whole series' title, place and notes), and answer an invitation. Every change goes to Google
+  first; an event someone changed since you opened it is refused and shown as it is now; and when
+  an event has guests you are asked each time whether they are emailed. Choose which calendars are
+  shown with the Calendars filter. An edit sends only what you changed, so an invitation's
+  formatted notes and links stay as they are unless you rewrite them. Edit is offered on events
+  you organise, and invitations are answered on your own calendar.
+  - **Set up:** Integrations → Google Calendar: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and
+    `GOOGLE_REFRESH_TOKEN` of an OAuth credential with the `calendar` scope (or `calendar.events`
+    and `calendar.calendarlist.readonly`), in a secret folder of its own, `gcal`. Test names the
+    account.
+  - The fleet keeps a copy, read every `FLEET_GCAL_SYNC_MINUTES` (5) and in full every
+    `FLEET_GCAL_FULL_SYNC_HOURS` (24), from `FLEET_GCAL_PAST_DAYS` (90) back to
+    `FLEET_GCAL_FUTURE_DAYS` (365) ahead, at most `FLEET_GCAL_MAX_EVENTS` (5000) per calendar.
+  - No agent reads it: the brain's database reads are denied both new tables, and the audit records
+    which event changed, never its words.
+  - Migration `0055_calendar.sql`: two new tables, nothing existing touched.
+- Google Chat and the calendar share one piece of code for Google's sign-in; nothing changes for
+  Google Chat.
+
+## v0.2.62 — 2026-12-17
+
 - **An answer the orchestrator's brain forgets to send reaches you anyway.** When its turn on your
   message ends without `fleet agent reply`, what it wrote last is posted where you wrote: General,
   or the project's "needs you". Nothing extra is posted when it did reply.

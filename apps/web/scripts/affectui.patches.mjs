@@ -249,4 +249,18 @@ export const PATCHES = {
         '    states ? (["active", "approval", "done"].includes(states[id] ?? "") ? 0 : Infinity) : (plan.start.get(id) ?? Infinity);',
     ],
   ],
+  // Calendar draws meetings: every one has a time. A whole-day event (a trip, a holiday) shows in
+  // its month view as "All day" in place of a time of midnight. Nothing changes without the prop.
+  'calendar.tsx': [
+    [
+      '  link?: { label?: string; href: string; icon?: ReactNode };\n};',
+      '  link?: { label?: string; href: string; icon?: ReactNode };\n' +
+        '  /** (fleet patch) A whole-day event: "All day" in its month view, in place of a time */\n' +
+        '  allDay?: boolean;\n};',
+    ],
+    [
+      '<span className="ui-cal__row-time">{clock(a)}</span>',
+      '<span className="ui-cal__row-time">{e.allDay ? "All day" : clock(a)}</span>',
+    ],
+  ],
 }

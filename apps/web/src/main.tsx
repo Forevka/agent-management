@@ -31,6 +31,7 @@ import Triage from './pages/Triage'
 import Retro from './pages/Retro'
 import Roadmap from './pages/Roadmap'
 import Jira from './pages/Jira'
+import Calendar from './pages/Calendar'
 import Integrations from './pages/Integrations'
 import People from './pages/People'
 import Person from './pages/Person'
@@ -78,6 +79,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="/retro" element={<Retro />} />
             <Route path="/roadmap" element={<Roadmap />} />
             <Route path="/jira" element={<Jira />} />
+            <Route path="/calendar" element={<Calendar />} />
             <Route path="/integrations" element={<Integrations />} />
           <Route path="/people" element={<People />} />
           <Route path="/people/:id" element={<Person />} />
