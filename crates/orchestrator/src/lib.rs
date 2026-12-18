@@ -29,6 +29,7 @@ pub mod estimates;
 pub mod external;
 pub mod features;
 pub mod feeds;
+pub mod followups;
 pub mod habits;
 pub mod history;
 pub mod human;

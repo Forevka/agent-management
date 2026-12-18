@@ -220,7 +220,16 @@ export default function Inbox() {
                           <Stack gap="2">
                             <Row gap="2" justify="between">
                               <Row gap="2">
-                                <Badge tone={t.decision === 'escalate' ? 'warning' : 'neutral'} dot>
+                                <Badge
+                                  tone={
+                                    t.decision === 'escalate'
+                                      ? 'warning'
+                                      : t.decision === 'followup'
+                                        ? 'info'
+                                        : 'neutral'
+                                  }
+                                  dot
+                                >
                                   {t.decision}
                                 </Badge>
                                 <When at={t.at} />

@@ -19855,6 +19855,262 @@ fn last_sent(chat: &FakeChat, needle: &str) -> Option<(Option<i64>, String, Noti
         })
 }
 
+/// Follow-ups on review work already underway: "!n is updated" reaches the open task linked to
+/// it as a re-review the brain is told to send (once until it starts, away or not, silently), an
+/// open todo about it when no task is, and is refused when nothing open is about it.
+async fn followup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    sqlx::query("insert into projects (slug, name) values ('fuproj', 'Follow-ups')")
+        .execute(db)
+        .await
+        .unwrap();
+    // Not to the owner personally, so the capture checks of later flows never count them.
+    for (id, author, text) in [
+        ("fu1", "Oleksii", "resolved comments"),
+        ("fu2", "Oleksii", "pushed the fixes, please check again"),
+        ("fu3", "Ihor", "updated DAP MR !7188 and left comments"),
+        ("fu4", "Zed", "PRJ-404 is ready for review again"),
+        ("fu5", "Mia", "rebased !7191, take another look"),
+    ] {
+        sqlx::query(
+            "insert into feed_messages (source, channel_id, msg_id, author, text, ts, secretary)
+             values ('memchat', 'C-fu', $1, $2, $3, extract(epoch from now()), 'sent')",
+        )
+        .bind(id)
+        .bind(author)
+        .bind(text)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    let r = |id: &str| crate::feeds::msg_ref("memchat", "C-fu", id);
+    // A review topic kept open for its re-runs (a workflow, its last run done), linked to !7177
+    // as its page; and a done task linked to !7188, which is nobody's open review.
+    for (id, status) in [("fuproj-REV", "done"), ("fuproj-OLD", "done")] {
+        sqlx::query(
+            "insert into tasks (id, project, title, brief, status) values ($1, 'fuproj', 'Review the MR', '', $2)",
+        )
+        .bind(id)
+        .bind(status)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    let key = |id: &'static str| async move {
+        let k: String = sqlx::query_scalar("select 'F-' || key_no from tasks where id = $1")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        k
+    };
+    let rev = key("fuproj-REV").await;
+    sqlx::query("insert into workflows (task_id) values ('fuproj-REV')")
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into task_links (task_id, kind, ref, added_by) values
+           ('fuproj-REV', 'url', 'https://gitlab.example.com/g/fu/-/merge_requests/7177/diffs', 'orchestrator'),
+           ('fuproj-OLD', 'mr', '!7188', 'orchestrator')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let call = |args: Value| {
+        let o = o.clone();
+        async move { crate::secretary::tool(&o, "followup", &args).await }
+    };
+    let note_of = |id: &'static str| async move {
+        let n: String = sqlx::query_scalar(
+            "select note from secretary_triage where decision = 'followup' and $1 = any(refs)
+              order by id desc limit 1",
+        )
+        .bind(crate::feeds::msg_ref("memchat", "C-fu", id))
+        .fetch_one(db)
+        .await
+        .unwrap();
+        n
+    };
+
+    // 1. A thread reply about !7177: routed to its open review, recorded as where it went.
+    let heard = brain_heard(db, "[Re-review follow-up from the secretary]").await;
+    let said = call(json!({"about": "!7177", "refs": [r("fu1")], "summary": "Oleksii resolved the comments on !7177"}))
+        .await
+        .unwrap();
+    assert!(said.contains(&format!("Routed to {rev}")), "{said}");
+    let note = note_of("fu1").await;
+    assert!(
+        note.starts_with(&format!("routed to {rev} (!7177)")),
+        "{note}"
+    );
+    wait_for("the brain is told to send the re-review", || async {
+        (brain_heard(db, "[Re-review follow-up from the secretary]").await == heard + 1)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        chat.notify_of(&format!("Routed to {rev}")),
+        Some(Notify::Silent)
+    );
+    // Not an escalation: the escalation caps never see it.
+    let escalated: i64 = sqlx::query_scalar(
+        "select count(*) from secretary_triage where decision = 'escalate' and $1 = any(refs)",
+    )
+    .bind(r("fu1"))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(escalated, 0);
+
+    // 2. The same review again before the re-review started, by its page this time: recorded,
+    //    not sent twice.
+    let again = call(json!({
+        "about": "https://gitlab.example.com/g/fu/-/merge_requests/7177",
+        "refs": [r("fu2")],
+        "summary": "Oleksii pushed the fixes",
+    }))
+    .await
+    .unwrap();
+    assert!(again.contains("already sent a re-review"), "{again}");
+    let note = note_of("fu2").await;
+    assert!(
+        note.starts_with(&format!("already routed to {rev} at")),
+        "{note}"
+    );
+    // Once a run of it has started, a new push is a new re-review.
+    sqlx::query(
+        "update tasks set dispatched_at = now() + interval '1 second' where id = 'fuproj-REV'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let said = call(json!({
+        "about": "https://gitlab.example.com/g/fu/-/merge_requests/7177",
+        "refs": [r("fu2")],
+        "summary": "Oleksii pushed once more",
+    }))
+    .await
+    .unwrap();
+    assert!(said.contains(&format!("Routed to {rev}")), "{said}");
+    // Another repository's !7177 is not this review.
+    let other = call(json!({
+        "about": "https://gitlab.example.com/g/elsewhere/-/merge_requests/7177",
+        "refs": [r("fu2")],
+        "summary": "x",
+    }))
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{other:#}").contains("no open task or todo"),
+        "{other:#}"
+    );
+    // A workflow the owner paused is nobody's open review either.
+    sqlx::query("update workflows set enabled = false where task_id = 'fuproj-REV'")
+        .execute(db)
+        .await
+        .unwrap();
+    let paused = call(json!({"about": "!7177", "refs": [r("fu2")], "summary": "x"}))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{paused:#}").contains("no open task or todo"),
+        "{paused:#}"
+    );
+
+    // 3. No open task for !7188 (its task is done), but an open todo about it: brought up to
+    //    date.
+    let todo: i64 = sqlx::query_scalar(
+        "insert into todos (title, detail, refs, created_by) values ('Review DAP MR !7188 for Ihor', 'asked on Monday', '{}', 'secretary') returning id",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let said = call(json!({"about": "!7188", "refs": [r("fu3")], "summary": "Ihor updated !7188"}))
+        .await
+        .unwrap();
+    assert!(said.contains(&format!("T-{todo} is updated")), "{said}");
+    let (detail, refs, by): (String, Vec<String>, Option<String>) =
+        sqlx::query_as("select detail, refs, updated_by from todos where id = $1")
+            .bind(todo)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(
+        detail.starts_with("asked on Monday\n— !7188: updated by Ihor at "),
+        "{detail}"
+    );
+    assert!(detail.ends_with(", re-check"), "{detail}");
+    assert_eq!(refs, vec![r("fu3")]);
+    assert_eq!(by, None, "a follow-up does not change who settled it");
+    assert_eq!(
+        note_of("fu3").await,
+        format!("T-{todo} updated: !7188 follow-up from Ihor")
+    );
+    // Named outright, a todo that is not open is refused.
+    let e = call(json!({"about": "!7188", "refs": [r("fu3")], "summary": "x", "todo": "T-999999"}))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("not an open todo"), "{e:#}");
+
+    // 4. Nothing open about it: refused, so the secretary writes a todo instead.
+    let e = call(json!({"about": "PRJ-404", "refs": [r("fu4")], "summary": "ready again"}))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("add a todo"), "{e:#}");
+    // A task made from the ticket (named after it, at work) is found without a link.
+    sqlx::query(
+        "insert into tasks (id, project, title, brief, status) values ('fuproj-PRJ-404', 'fuproj', 'PRJ-404', '', 'waiting')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let prj = key("fuproj-PRJ-404").await;
+    let said = call(json!({"about": "prj-404", "refs": [r("fu4")], "summary": "ready again"}))
+        .await
+        .unwrap();
+    assert!(said.contains(&format!("Routed to {prj}")), "{said}");
+
+    // 5. While the owner is away it is still routed, and silently.
+    sqlx::query(
+        "insert into task_links (task_id, kind, ref, added_by) values ('fuproj-PRJ-404', 'mr', '!7191', 'orchestrator')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("delete from audit_log where action = 'secretary.followup'")
+        .execute(db)
+        .await
+        .unwrap();
+    owner_command(o, 9851, "/away 1d").await.unwrap();
+    let said = call(json!({"about": "!7191", "refs": [r("fu5")], "summary": "Mia rebased !7191"}))
+        .await
+        .unwrap();
+    assert!(said.contains(&format!("Routed to {prj}")), "{said}");
+    assert_eq!(chat.notify_of("re-review of !7191"), Some(Notify::Silent));
+    owner_command(o, 9852, "/back").await.unwrap();
+
+    // A follow-up is a handled message, as a todo or an escalation is.
+    let handled: i64 = sqlx::query_scalar(&format!(
+        "with {} select count(*) from handled where ref = $1",
+        crate::capture::handled_cte("now() - interval '1 day'")
+    ))
+    .bind(r("fu1"))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(handled, 1);
+
+    // Nothing of this is left for later flows: no open task, workflow or todo of its own.
+    for q in [
+        "delete from workflows where task_id like 'fuproj-%'",
+        "update tasks set status = 'done' where id like 'fuproj-%'",
+        "update todos set status = 'done' where title = 'Review DAP MR !7188 for Ihor'",
+        "delete from audit_log where action = 'secretary.followup'",
+    ] {
+        sqlx::query(q).execute(db).await.unwrap();
+    }
+}
+
 /// Away: a setting, never a note. While the owner is away pings are silent, new work waits
 /// (habits, workflow ticks), only urgent escalations reach them (and sound), and the secretary
 /// keeps writing todos; on return one catch-up lists those todos by project and sender.
@@ -22565,6 +22821,8 @@ async fn lifecycle() {
 
     // 27b. Away: pings silent, new work held, todos still captured, and a catch-up on return.
     Box::pin(away_flow(&o, &db, &chat)).await;
+    // 27b'. Follow-ups on review work already underway reach its open task or todo.
+    Box::pin(followup_flow(&o, &db, &chat)).await;
 
     // 27c. The capture check the same day: people left unanswered for two hours set off one
     //      alert that names them (never apps), /status lists them, and the retrospective reads why.

@@ -708,6 +708,13 @@ message). Copy them exactly from the batch or from `feed read`.
   asking for a new task.
 - `fleet agent escalate --summary "..." --source <ref>`: needs the orchestrator (work for an
   agent, a reply worth drafting). Rarely.
+- `fleet agent followup --about <!1223 | MR address | KEY-12> --summary "..." --source <ref> [--todo T-3]`:
+  a person says review work already underway moved on (the MR was updated, the comments
+  resolved, it is ready for review again), in a thread reply as much as a top-level post. The
+  orchestrator sends the open task reviewing it a re-review, or writes the follow-up onto the
+  open todo about it. Not a new review request, so no limit on those or on escalations applies.
+  Use it instead of a note or a second todo; when it is refused (nothing open is about it), add
+  a todo.
 - While the owner is away (`[The owner is away ...]`, and every batch says so): **keep writing
   todos for everything addressed to them, exactly as usual** — away never stops capture. Escalate
   only what is very urgent, with `--urgent` (it sounds on their phone; a few a day at most);

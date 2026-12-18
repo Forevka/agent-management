@@ -451,6 +451,24 @@ pub enum AgentCmd {
         #[arg(long)]
         urgent: bool,
     },
+    /// A person says review work already underway was updated, its comments resolved, or it is
+    /// ready again: routed to the open task linked to it (a re-review), else written onto the
+    /// open todo about it. Refused when neither exists: then add a todo.
+    Followup {
+        /// What it is about: the merge request (`!1223` or its address) or the Jira key.
+        #[arg(long)]
+        about: String,
+        /// A message ref from the batch (repeat for more).
+        #[arg(long = "source", required = true)]
+        sources: Vec<String>,
+        /// What the person said, in a line ("-" reads it from stdin).
+        #[arg(long)]
+        summary: String,
+        /// The open todo it follows up, when you know it (T-12); otherwise one that mentions
+        /// it is found.
+        #[arg(long)]
+        todo: Option<String>,
+    },
     /// Post to the owner's Inbox topic.
     #[command(subcommand)]
     Digest(DigestCmd),
@@ -1833,6 +1851,15 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             "escalate",
             json!({"summary": stdin_if_dash(summary)?, "refs": sources, "urgent": urgent}),
         ),
+        AgentCmd::Followup {
+            about,
+            sources,
+            summary,
+            todo,
+        } => (
+            "followup",
+            json!({"about": about, "refs": sources, "summary": stdin_if_dash(summary)?, "todo": todo}),
+        ),
         AgentCmd::Digest(DigestCmd::Post { text, sources }) => (
             "digest_post",
             json!({"text": stdin_if_dash(text)?, "refs": sources}),
@@ -2477,6 +2504,7 @@ fn shown(role: &str, path: &str) -> bool {
         "todo list",
         "todo update",
         "escalate",
+        "followup",
         "digest post",
         "rule add",
         "rule list",
@@ -2935,7 +2963,14 @@ mod tests {
         ] {
             assert!(lists(&brain, mine), "{mine}: {brain}");
         }
-        for not in ["todo", "retro", "milestones", "complete", "escalate"] {
+        for not in [
+            "todo",
+            "retro",
+            "milestones",
+            "complete",
+            "escalate",
+            "followup",
+        ] {
             assert!(!lists(&brain, not), "{not}: {brain}");
         }
         // A task's page is the orchestrator's and triage's to read, the database the
@@ -2953,7 +2988,7 @@ mod tests {
         ));
 
         let secretary = help(Some(crate::skill::SECRETARY_ROLE), &["agent"]);
-        for mine in ["todo", "escalate", "triage", "feed", "people"] {
+        for mine in ["todo", "escalate", "followup", "triage", "feed", "people"] {
             assert!(lists(&secretary, mine), "{mine}: {secretary}");
         }
         for not in ["ask", "milestones", "create-task", "jira"] {
@@ -3942,6 +3977,27 @@ mod tests {
             )
         );
         assert!(T::try_parse_from(["t", "escalate", "--summary", "x"]).is_err());
+        assert_eq!(
+            call(&[
+                "followup",
+                "--about",
+                "!1223",
+                "--source",
+                "s:c:3",
+                "--summary",
+                "Ihor resolved the comments",
+                "--todo",
+                "T-4"
+            ]),
+            (
+                "followup",
+                json!({"about": "!1223", "refs": ["s:c:3"], "summary": "Ihor resolved the comments", "todo": "T-4"})
+            )
+        );
+        assert!(
+            T::try_parse_from(["t", "followup", "--summary", "x", "--source", "s:c:1"]).is_err(),
+            "what it is about is required"
+        );
         assert_eq!(
             call(&[
                 "rule",

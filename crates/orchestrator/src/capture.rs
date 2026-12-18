@@ -79,12 +79,12 @@ const HEEDED_SQL: &str = "(v.attention is distinct from 'muted' or m.mentions_ow
 /// The refs something came of since `since` (an SQL expression): a todo, an escalation or a reply
 /// draft cites them. A window, so the check is one anti-join rather than a scan of every array
 /// for every message.
-fn handled_cte(since: &str) -> String {
+pub(crate) fn handled_cte(since: &str) -> String {
     format!(
         "handled as (
             select unnest(refs) as ref from todos where created_at >= {since}
             union select unnest(refs) from secretary_triage
-                   where decision in ('todo', 'escalate') and at >= {since}
+                   where decision in ('todo', 'escalate', 'followup') and at >= {since}
             union select payload->>'ref' from human_items
                    where kind = 'reply' and created_at >= {since} and payload->>'ref' is not null
         )"
@@ -646,6 +646,9 @@ struct ToOwner {
     at: String,
     todo: Option<String>,
     escalated: bool,
+    /// Where a follow-up on review work underway went (`followups`): "routed to F-12 (!88): …"
+    /// or "T-40 updated: …".
+    followed: Option<String>,
     reply: Option<String>,
     answered: bool,
     triage: Value,
@@ -661,6 +664,8 @@ impl ToOwner {
             Some(format!("todo {t}"))
         } else if self.escalated {
             Some("escalated".into())
+        } else if let Some(f) = &self.followed {
+            Some(format!("follow-up {f}"))
         } else if let Some(q) = &self.reply {
             Some(format!("reply draft {q}"))
         } else if self.answered {
@@ -699,6 +704,7 @@ async fn to_owner(
         Option<String>,
         bool,
         Option<String>,
+        Option<String>,
         bool,
         Value,
         bool,
@@ -712,6 +718,9 @@ async fn to_owner(
                   where t.created_at >= m.created_at and {REF_SQL} = any(t.refs) order by t.id limit 1),
                 exists (select 1 from secretary_triage t
                          where t.decision = 'escalate' and t.at >= m.created_at and {REF_SQL} = any(t.refs)),
+                (select t.note from secretary_triage t
+                  where t.decision = 'followup' and t.at >= m.created_at and {REF_SQL} = any(t.refs)
+                  order by t.id desc limit 1),
                 (select 'Q-' || h.id from human_items h
                   where h.kind = 'reply' and h.created_at >= m.created_at and h.payload->>'ref' = {REF_SQL}
                   order by h.id limit 1),
@@ -745,6 +754,7 @@ async fn to_owner(
                 at,
                 todo,
                 escalated,
+                followed,
                 reply,
                 answered,
                 triage,
@@ -759,6 +769,7 @@ async fn to_owner(
                 at,
                 todo,
                 escalated,
+                followed,
                 reply,
                 answered,
                 triage,

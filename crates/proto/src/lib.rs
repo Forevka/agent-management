@@ -467,6 +467,7 @@ pub const ALLOWED_AS_THEY_ARE: &[&str] = &[
     "refine",
     "todo",
     "escalate",
+    "followup",
     "digest",
     "reply-draft",
     "rule",

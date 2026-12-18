@@ -198,7 +198,7 @@ fn is_review(kind: &str, reference: &str) -> bool {
 /// `https://github.com/o/r/pull/482`), cut to the request itself (no `/diffs`, query or anchor),
 /// with the short form a person says (`!2953`, `#482`). `None` for anything else, and for an
 /// address with credentials in it, which is never repeated anywhere.
-fn review_page(raw: &str) -> Option<(String, String)> {
+pub(crate) fn review_page(raw: &str) -> Option<(String, String)> {
     let mut u = reqwest::Url::parse(raw).ok()?;
     if !matches!(u.scheme(), "https" | "http")
         || u.host_str().is_none()
@@ -237,7 +237,7 @@ fn review_page(raw: &str) -> Option<(String, String)> {
 
 /// The merge and pull request pages named in a text, each once, in the order they appear.
 /// Addresses only: a bare `!940` in a summary often names someone else's merge request.
-fn review_pages(text: &str) -> Vec<(String, String)> {
+pub(crate) fn review_pages(text: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
     let words = text.split(|c: char| {
         c.is_whitespace()

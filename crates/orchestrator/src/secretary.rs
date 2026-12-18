@@ -38,11 +38,12 @@ const DIGEST_DAY_KEY: &str = "secretary_digest_day";
 
 /// The tools only the secretary has (and the brain does not). `feed_*`, `memory_*` and
 /// `permission` are shared with other agents.
-pub const TOOLS: [&str; 10] = [
+pub const TOOLS: [&str; 11] = [
     "todo_add",
     "todo_list",
     "todo_update",
     "escalate",
+    "followup",
     "digest_post",
     "rule_add",
     "rule_list",
@@ -1577,6 +1578,7 @@ pub async fn tool(o: &Arc<Orchestrator>, name: &str, args: &Value) -> Result<Str
             .await?;
             Ok("Posted in the Inbox.".into())
         }
+        "followup" => crate::followups::followup(o, args).await,
         "reply_draft" => reply_draft(o, args).await,
         "rule_add" => {
             let text = one_line(args["text"].as_str().context("text required")?)?;
@@ -1887,7 +1889,7 @@ fn parse_due(s: &str) -> Result<DateTime<Utc>> {
 }
 
 /// The message refs a tool call names (`refs`), checked to be messages the fleet has.
-async fn refs_arg(o: &Orchestrator, args: &Value) -> Result<Vec<String>> {
+pub(crate) async fn refs_arg(o: &Orchestrator, args: &Value) -> Result<Vec<String>> {
     let mut refs: Vec<String> = Vec::new();
     for r in args["refs"].as_array().into_iter().flatten() {
         let r = r.as_str().context("refs are strings")?.trim().to_owned();
@@ -1922,7 +1924,12 @@ async fn refs_arg(o: &Orchestrator, args: &Value) -> Result<Vec<String>> {
     Ok(refs)
 }
 
-async fn log_triage(o: &Orchestrator, refs: &[String], decision: &str, note: &str) -> Result<()> {
+pub(crate) async fn log_triage(
+    o: &Orchestrator,
+    refs: &[String],
+    decision: &str,
+    note: &str,
+) -> Result<()> {
     if refs.is_empty() {
         return Ok(());
     }
