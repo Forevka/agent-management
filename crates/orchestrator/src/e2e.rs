@@ -786,12 +786,23 @@ async fn secretary_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeCha
         .fetch_one(db)
         .await
         .unwrap();
-    assert!(chat.ops.lock().unwrap().iter().any(|op| matches!(
-        op,
-        Op::Edit { id, html, keyboard, .. }
-            if Some(*id) == budget_msg && html.contains("dismissed by the secretary")
-                && keyboard[0][0].data.as_deref() == Some(format!("t|{budget}|o").as_str())
-    )));
+    // The card follows on its own time: the command does not wait for Telegram.
+    wait_for("the card says who dismissed it", || async {
+        chat.ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| {
+                matches!(
+                    op,
+                    Op::Edit { id, html, keyboard, .. }
+                        if Some(*id) == budget_msg && html.contains("dismissed by the secretary")
+                            && keyboard[0][0].data.as_deref() == Some(format!("t|{budget}|o").as_str())
+                )
+            })
+            .then_some(())
+    })
+    .await;
     assert!(
         secretary::button(o, &format!("t|{budget}|o"))
             .await
@@ -17584,6 +17595,436 @@ async fn secretary_liveness_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat:
     crate::secretary::liveness(o).await.unwrap();
     assert_eq!(restarts().await, 1);
 }
+/// The secretary sees what the owner did themselves (T-166: answered by the owner, and still at
+/// the top of every digest for four days): a message they answered hurries no batch and comes with
+/// their answer, what they write later has an open todo checked, once, and one that is settled is
+/// closed with the reason. And it waits for a conversation to go quiet, as long as the owner says.
+async fn secretary_context_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
+    use crate::{inbox_context, secretary};
+    use fleet_feeds::{ConversationKind as ConvKind, FeedEvent, FeedMessage};
+    let say = |id: &'static str, at: f64, owner: bool, text: &'static str| async move {
+        deliver_feed(
+            o,
+            vec![FeedEvent::Message(FeedMessage {
+                ts_unix: 1_763_100_000.0 + at,
+                from_owner: owner,
+                ..incoming(
+                    "D-han",
+                    "Hanna",
+                    ConvKind::Direct,
+                    id,
+                    if owner { "Owner" } else { "Hanna" },
+                    text,
+                )
+            })],
+        )
+        .await;
+    };
+    // As if it had come in this many seconds ago.
+    let age = |id: &'static str, secs: i32| async move {
+        sqlx::query("update feed_messages set created_at = now() - make_interval(secs => $2) where msg_id = $1")
+            .bind(id)
+            .bind(f64::from(secs))
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    let told = |like: &'static str| async move {
+        sqlx::query_scalar::<_, String>(
+            "select data from task_events where task_id = 'secretary' and kind = 'in' and data like $1 order by id",
+        )
+        .bind(like)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let todo = |id: i64| async move {
+        sqlx::query_as::<_, crate::model::TodoRow>("select * from todos where id = $1")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    let decided = |r: &'static str| async move {
+        wait_for("the message is decided", || async {
+            sqlx::query_scalar::<_, String>(
+                "select decision from secretary_triage where $1 = any(refs) order by id desc limit 1",
+            )
+            .bind(r)
+            .fetch_optional(db)
+            .await
+            .unwrap()
+        })
+        .await
+    };
+    let rested = || async {
+        wait_for("the secretary is done with what it has", || async {
+            secretary::at_rest(o, "secretary").then_some(())
+        })
+        .await;
+    };
+    // Todos of the flows before must not have a check of their own in between.
+    sqlx::query("update todos set status = 'done', updated_by = 'owner' where status = 'open'")
+        .execute(db)
+        .await
+        .unwrap();
+
+    // A direct message waits for its conversation to go quiet, and no longer than the longest wait.
+    say(
+        "h1",
+        0.0,
+        false,
+        "ctx-probe todo: can you send me the report?",
+    )
+    .await;
+    assert_eq!(secretary::flush(o, false).await.unwrap(), 0, "just written");
+    age("h1", 400).await;
+    say("h2", 5.0, false, "ctx-probe: the one from May").await;
+    assert_eq!(
+        secretary::flush(o, false).await.unwrap(),
+        0,
+        "she is still writing"
+    );
+    age("h1", 601).await;
+    assert_eq!(
+        secretary::flush(o, false).await.unwrap(),
+        2,
+        "ten minutes at most"
+    );
+    assert_eq!(decided("memchat:D-han:h1").await, "todo");
+    let report: i64 = wait_for("the todo is posted", || async {
+        sqlx::query_scalar(
+            "select id from todos where title = 'Send Hanna the report' and tg_msg is not null",
+        )
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    })
+    .await;
+    // One command recorded it all, and said what it refused.
+    assert_eq!(decided("memchat:D-han:h2").await, "note");
+    let (_, ok, said) = wait_for("the answer to the command", || async {
+        secretary_results(db)
+            .await
+            .into_iter()
+            .rfind(|(t, ..)| t == "decide")
+    })
+    .await;
+    assert!(
+        ok && said.contains("1. REFUSED") && said.contains("1 of 3 refused"),
+        "{said}"
+    );
+
+    // She asks something else and the owner answers it themselves: it hurries nothing.
+    say("h3", 60.0, false, "ctx-probe: and are you in today?").await;
+    age("h3", 700).await;
+    say(
+        "h4",
+        90.0,
+        true,
+        "yes, and I'll look at the report tomorrow",
+    )
+    .await;
+    assert_eq!(
+        secretary::flush(o, false).await.unwrap(),
+        0,
+        "the owner answered, and may still be writing"
+    );
+    age("h4", 301).await;
+    rested().await;
+    assert_eq!(secretary::flush(o, false).await.unwrap(), 1);
+    assert_eq!(decided("memchat:D-han:h3").await, "ignore");
+    let batch = told("[Inbox batch%are you in today%").await.pop().unwrap();
+    let line = |start: &str| -> Value {
+        let l = batch
+            .lines()
+            .find(|l| l.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start}: {batch}"));
+        serde_json::from_str(&l[l.find('{').unwrap()..]).unwrap()
+    };
+    assert_eq!(
+        line("{\"")["owner_replied"],
+        json!(["yes, and I'll look at the report tomorrow"])
+    );
+    assert_eq!(line("context ")["ref"], "memchat:D-han:h1", "{batch}");
+    let shown = line(&format!("T-{report} "));
+    assert_eq!(
+        shown["owner_wrote_since"][0]["text"], "yes, and I'll look at the report tomorrow",
+        "{shown}"
+    );
+    assert_eq!(todo(report).await.status, "open", "nothing is settled yet");
+    let checks = told("[Todo check]%").await.len();
+    assert_eq!(secretary::flush(o, true).await.unwrap(), 0);
+    assert_eq!(told("[Todo check]%").await.len(), checks, "shown once");
+
+    // The next day they send it: that alone has the todo checked, and it is closed with why.
+    say("h5", 86_400.0, true, "sent it, sorry for the wait").await;
+    assert_eq!(secretary::flush(o, false).await.unwrap(), 0);
+    assert_eq!(told("[Todo check]%").await.len(), checks, "not at once");
+    // Small talk after it does not bury the answer: what does not fit waits for the next check.
+    for (id, at) in [
+        ("s1", 1.0),
+        ("s2", 2.0),
+        ("s3", 3.0),
+        ("s4", 4.0),
+        ("s5", 5.0),
+        ("s6", 6.0),
+        ("s7", 7.0),
+        ("s8", 8.0),
+        ("s9", 9.0),
+        ("s10", 10.0),
+        ("s11", 11.0),
+    ] {
+        say(id, 86_400.0 + at, true, "and how was the trip?").await;
+        age(id, 301).await;
+    }
+    age("h5", 301).await;
+    rested().await;
+    assert_eq!(secretary::flush(o, false).await.unwrap(), 0, "no messages");
+    wait_for("the todo is closed", || async {
+        (todo(report).await.status == "done").then_some(())
+    })
+    .await;
+    let check = told("[Todo check]%").await.pop().unwrap();
+    assert!(
+        check.contains("sent it, sorry")
+            && check.contains("\"owner_wrote_more\":2")
+            && !check.contains("look at the report tomorrow"),
+        "only what is new, the oldest first: {check}"
+    );
+    let closed = todo(report).await;
+    assert_eq!(closed.updated_by.as_deref(), Some("secretary"));
+    assert_eq!(closed.settled_why.as_deref(), Some("you sent <it>"));
+    wait_for("the card says why, with Reopen", || async {
+        chat.ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| {
+                matches!(op, Op::Edit { id, html, keyboard, .. }
+                    if Some(*id) == closed.tg_msg
+                        && html.contains("you sent &lt;it&gt;")
+                        && keyboard[0][0].data.as_deref() == Some(format!("t|{report}|o").as_str()))
+            })
+            .then_some(())
+    })
+    .await;
+    let inbox = api_get(o, "/api/inbox").await;
+    assert!(
+        inbox["todos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == report
+                && t["settled_by"] == "secretary"
+                && t["settled_why"] == "you sent <it>"),
+        "{inbox}"
+    );
+
+    // The owner takes it back: the same messages do not close it again.
+    api_post(
+        o,
+        "/api/inbox",
+        json!({"op": "todo", "body": {"id": report, "action": "o"}}),
+    )
+    .await;
+    let reopened = todo(report).await;
+    assert!(reopened.reopened_at.is_some() && reopened.settled_why.is_none());
+    let checks = told("[Todo check]%").await.len();
+    rested().await;
+    assert_eq!(secretary::flush(o, true).await.unwrap(), 0);
+    let rest = told("[Todo check]%").await;
+    assert_eq!(rest.len(), checks + 1, "the two left out before");
+    let rest = rest.last().unwrap();
+    assert!(
+        rest.contains("how was the trip")
+            && rest.contains("reopened_by_owner")
+            && !rest.contains("sent it, sorry"),
+        "{rest}"
+    );
+    assert_eq!(secretary::flush(o, true).await.unwrap(), 0);
+    assert_eq!(told("[Todo check]%").await.len(), checks + 1, "all seen");
+
+    // Another conversation's batch does not take one that is still going on with it.
+    deliver_feed(
+        o,
+        vec![FeedEvent::Message(incoming(
+            "D-ivo",
+            "Ivo",
+            ConvKind::Direct,
+            "i1",
+            "Ivo",
+            "ctx-probe: lunch?",
+        ))],
+    )
+    .await;
+    say("h8", 89_000.0, false, "ctx-probe: one more thing").await;
+    age("i1", 301).await;
+    assert_eq!(secretary::flush(o, false).await.unwrap(), 1);
+    assert_eq!(decided("memchat:D-ivo:i1").await, "note");
+    let waits: bool =
+        sqlx::query_scalar("select secretary = 'pending' from feed_messages where msg_id = 'h8'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(waits);
+    age("h8", 301).await;
+    assert_eq!(secretary::flush(o, false).await.unwrap(), 1);
+    assert_eq!(decided("memchat:D-han:h8").await, "note");
+
+    // How long messages wait is the owner's to set, at once; nonsense is refused.
+    assert_eq!(
+        (&inbox["batching"], &inbox["batching_own"]),
+        (
+            &json!({"quiet_secs": 300, "max_wait_secs": 600, "channel_secs": 1800, "channel_size": 50}),
+            &json!(false)
+        )
+    );
+    let set = |b: Value| async move {
+        api_post_status(o, "/api/inbox", json!({"op": "batching", "body": b})).await
+    };
+    let (status, refused) = set(
+        json!({"quiet_secs": 600, "max_wait_secs": 60, "channel_secs": 1800, "channel_size": 50}),
+    )
+    .await;
+    assert!(!status.is_success(), "{refused}");
+    let (status, saved) =
+        set(json!({"quiet_secs": 0, "max_wait_secs": 0, "channel_secs": 1800, "channel_size": 50}))
+            .await;
+    assert!(status.is_success(), "{saved}");
+    assert_eq!(api_get(o, "/api/inbox").await["batching_own"], true);
+    // More about the same thing updates the todo instead of adding another.
+    say(
+        "h6",
+        90_000.0,
+        false,
+        "ctx-probe more: the June one too, please",
+    )
+    .await;
+    assert_eq!(secretary::flush(o, false).await.unwrap(), 1, "no wait now");
+    wait_for("the todo is updated", || async {
+        (todo(report).await.title == "Send Hanna both reports").then_some(())
+    })
+    .await;
+    let updated = todo(report).await;
+    assert_eq!(updated.refs, ["memchat:D-han:h1", "memchat:D-han:h6"]);
+    let hannas: i64 = sqlx::query_scalar("select count(*) from todos where title like '%Hanna%'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(hannas, 1);
+    let batch = told("[Inbox batch%the June one too%").await.pop().unwrap();
+    assert!(batch.contains("\"reopened_by_owner\":\"20"), "{batch}");
+    assert!(updated.edited_at.is_some());
+    let audited: Value = sqlx::query_scalar(
+        "select detail from audit_log where action = 'todo.update' order by id desc limit 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited["before"]["title"], "Send Hanna the report",
+        "{audited}"
+    );
+    let (status, _) = set(json!({"reset": true})).await;
+    assert!(status.is_success());
+    assert_eq!(
+        inbox_context::batching(o).await.unwrap().quiet_secs,
+        o.cfg.secretary.debounce_secs
+    );
+
+    // The digest: every open todo with all the owner did since, what was closed and why, and what
+    // the last one said.
+    call_as(
+        o,
+        crate::model::SECRETARY_AGENT,
+        crate::model::SECRETARY_TASK,
+        "todo_update",
+        json!({"id": report, "status": "dismissed", "because": "she found them herself"}),
+    )
+    .await
+    .unwrap();
+    let kept: i64 = sqlx::query_scalar(
+        "insert into todos (title, refs, created_by) values ('Call Hanna', '{memchat:D-han:h3}', 'secretary') returning id",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    secretary::request_digest(o, "2026-11-20").await.unwrap();
+    wait_for("the first digest's words are kept", || async {
+        o.kv_get("secretary_digest_text")
+            .await
+            .unwrap()
+            .filter(|v| v.as_str().unwrap().contains("2026-11-20"))
+    })
+    .await;
+    let digest = told("[Daily digest 2026-11-20]%").await.pop().unwrap();
+    assert!(
+        digest.contains("she found them herself")
+            && digest.contains(&format!("T-{kept} "))
+            && digest.contains("look at the report tomorrow")
+            && digest.contains("sent it, sorry"),
+        "{digest}"
+    );
+    secretary::request_digest(o, "2026-11-21").await.unwrap();
+    let digest = told("[Daily digest 2026-11-21]%").await.pop().unwrap();
+    assert!(
+        digest.contains("Daily digest: [Daily digest 2026-11-20")
+            && !digest.contains("she found them herself"),
+        "what was told before, and nothing closed since: {digest}"
+    );
+
+    // Its session is compacted before the turn after the one it outgrew.
+    say("h7", 90_100.0, false, "compact-probe compact-grow").await;
+    assert_eq!(secretary::flush(o, true).await.unwrap(), 1);
+    wait_for("the session has grown", || async {
+        sqlx::query_scalar::<_, i64>(
+            "select id from task_events where task_id = 'secretary' and kind = 'out' and data like '%740000%'",
+        )
+        .fetch_optional(db)
+        .await
+        .unwrap()
+    })
+    .await;
+    wait_for("its turn is over", || async {
+        crate::secretary::at_rest(o, "secretary").then_some(())
+    })
+    .await;
+    secretary::note_from_brain(o, "ctx: carry on")
+        .await
+        .unwrap();
+    let last: Vec<String> = sqlx::query_scalar(
+        "select data from task_events where task_id = 'secretary' and kind = 'in' order by id desc limit 2",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(last[1], crate::compact::SECRETARY_COMMAND);
+    assert!(
+        last[0].starts_with("[The orchestrator compacted your session")
+            && last[0].contains("fleet agent todo list")
+            && last[0].ends_with("ctx: carry on"),
+        "{}",
+        last[0]
+    );
+    // A fresh session from the web, as with /secretary_reset; its todos stay.
+    api_post(o, "/api/inbox", json!({"op": "reset"})).await;
+    let session: Option<String> =
+        sqlx::query_scalar("select session_id from tasks where id = 'secretary'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(session, None);
+    assert_eq!(todo(kept).await.status, "open");
+    for q in [
+        // The flows after this one start with no fresh start on record.
+        "delete from kv where key = 'secretary_restarted_at'",
+        "delete from todos where title like '%Hanna%'",
+        "delete from feed_messages where channel_id in ('D-han', 'D-ivo')",
+    ] {
+        sqlx::query(q).execute(db).await.unwrap();
+    }
+}
 async fn topic_cleanup_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     let agent: String = sqlx::query_scalar("select id from agents where name = 'Alice'")
         .fetch_one(db)
@@ -19967,10 +20408,11 @@ async fn away_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     )
     .await
     .expect("an urgent escalation goes through");
-    assert_eq!(
-        chat.notify_of("Urgent, while you are away"),
-        Some(Notify::Urgent)
-    );
+    wait_for("it sounds in the Inbox", || async {
+        chat.notify_of("Urgent, while you are away")
+            .map(|n| assert_eq!(n, Notify::Urgent))
+    })
+    .await;
 
     // 6. New work waits: a due standing request is not made, a due workflow does not tick.
     let habit: i64 = sqlx::query_scalar(
@@ -22450,6 +22892,7 @@ async fn lifecycle() {
     // time there were a dozen flows it overflowed the test thread's 2 MiB stack before the first
     // assertion ran. Boxing puts each flow's frame on the heap instead. Keep new flows boxed.
     Box::pin(secretary_flow(&o, &db, &chat)).await;
+    Box::pin(secretary_context_flow(&o, &db, &chat)).await;
 
     // 18. Model and effort: a task's own, an agent's defaults, and the owner's allow-list.
     Box::pin(model_effort_flow(&o, &db, &chat)).await;

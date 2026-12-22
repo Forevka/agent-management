@@ -10,7 +10,7 @@ import { Grid, Page, PageHeader, Row, Stack, Text } from '@/components/fx/layout
 import { Stat } from '@/components/fx/stat'
 import { RefText } from '@/components/fx/refs'
 import * as api from '../api'
-import type { Inbox as InboxT } from '../api'
+import type { Batching, Inbox as InboxT } from '../api'
 import { ActionButton, ErrorNote, Loaded, When, useApi } from '../ui'
 import { TaskLink } from '../peek'
 
@@ -22,7 +22,111 @@ const TODO_ACTIONS: [string, string, 'ghost' | 'secondary' | 'primary' | 'destru
   ['m', 'Make it a task', 'primary'],
 ]
 
-type Tab = 'todos' | 'rules' | 'triage'
+type Tab = 'todos' | 'rules' | 'triage' | 'settings'
+
+const minutes = (secs: number) => String(Math.round((secs / 60) * 10) / 10)
+
+/// How long messages wait before the secretary sees them: long enough that the owner has answered
+/// what they answer themselves, short enough that what is left reaches them in time.
+function Waits({ d, reload }: { d: InboxT; reload: () => Promise<unknown> }) {
+  // Only what was typed: a field left alone is sent as it is, not as rounded to minutes.
+  const [draft, setDraft] = useState<Partial<Record<keyof Batching, string>>>({})
+  const shown = {
+    quiet_secs: minutes(d.batching.quiet_secs),
+    max_wait_secs: minutes(d.batching.max_wait_secs),
+    channel_secs: minutes(d.batching.channel_secs),
+    channel_size: String(d.batching.channel_size),
+    ...draft,
+  }
+  const edited = Object.keys(draft).length > 0
+  const secs = (key: keyof Batching) =>
+    draft[key] === undefined ? d.batching[key] : Math.round(Number(draft[key]) * 60)
+  const next: Batching = {
+    quiet_secs: secs('quiet_secs'),
+    max_wait_secs: secs('max_wait_secs'),
+    channel_secs: secs('channel_secs'),
+    channel_size: Math.round(Number(shown.channel_size)),
+  }
+  const valid =
+    Object.values(shown).every((v) => v.trim() !== '' && Number.isFinite(Number(v))) &&
+    next.quiet_secs >= 0 &&
+    next.max_wait_secs >= next.quiet_secs &&
+    next.max_wait_secs <= 3600 &&
+    next.channel_secs >= 60 &&
+    next.channel_secs <= 6 * 3600 &&
+    next.channel_size >= 1 &&
+    next.channel_size <= 500
+  const field = (key: keyof Batching, label: string, min: number, max: number) => (
+    <TextField
+      type="number"
+      size="sm"
+      label={label}
+      min={min}
+      max={max}
+      step={key === 'channel_size' ? 1 : 'any'}
+      value={shown[key]}
+      onChange={(e) => setDraft({ ...draft, [key]: e.currentTarget.value })}
+    />
+  )
+  const def = d.batching_default
+  const saved = async () => {
+    await reload()
+    // What was typed since Save stays.
+    setDraft((now) => (now === draft ? {} : now))
+  }
+  return (
+    <Stack gap="4">
+      <Card>
+        <CardHeader
+          title="How long messages wait"
+          description="The secretary reads messages in batches. A message to you waits until its conversation goes quiet, so you have time to answer it yourself first. Channels wait longer, and go along with any earlier batch. A change applies at once."
+        />
+        <CardContent>
+          <Grid min={220} gap="3">
+            {field('quiet_secs', 'To you: quiet for (minutes)', 0, 60)}
+            {field('max_wait_secs', 'To you: at most (minutes)', 0, 60)}
+            {field('channel_secs', 'Channels: at most (minutes)', 1, 360)}
+            {field('channel_size', 'Or once this many wait', 1, 500)}
+          </Grid>
+        </CardContent>
+        <CardFooter>
+          <Row gap="2">
+            <ActionButton path="/api/inbox" op="batching" body={next} variant="primary" disabled={!edited || !valid} onDone={() => void saved()}>
+              Save
+            </ActionButton>
+            {d.batching_own && (
+              <ActionButton path="/api/inbox" op="batching" body={{ reset: true }} variant="ghost" onDone={() => void saved()}>
+                Use the defaults
+              </ActionButton>
+            )}
+            <Text size="1" tone="muted">
+              {edited && !valid
+                ? 'The longest wait is at most 60 minutes and no shorter than the quiet time; channels wait 1 to 360 minutes or 1 to 500 messages.'
+                : `Defaults: ${minutes(def.quiet_secs)}, ${minutes(def.max_wait_secs)} and ${minutes(def.channel_secs)} minutes, ${def.channel_size} messages.`}
+            </Text>
+          </Row>
+        </CardFooter>
+      </Card>
+      <Card>
+        <CardHeader
+          title="Its session"
+          description="The secretary is one long conversation. A fresh one forgets what it was told in passing; its todos, rules and notes on people stay."
+        />
+        <CardFooter>
+          <ActionButton
+            path="/api/inbox"
+            op="reset"
+            variant="secondary"
+            confirm="Start the secretary on a fresh session? Its todos and rules stay."
+            onDone={() => void reload()}
+          >
+            Fresh session
+          </ActionButton>
+        </CardFooter>
+      </Card>
+    </Stack>
+  )
+}
 
 export default function Inbox() {
   const state = useApi<InboxT>('/api/inbox', 20_000)
@@ -30,7 +134,7 @@ export default function Inbox() {
   // filter here: a link opens it, and back and reload keep it.
   const [params, setParams] = useSearchParams()
   const asked = params.get('tab')
-  const tab: Tab = asked === 'rules' || asked === 'triage' ? asked : 'todos'
+  const tab: Tab = asked === 'rules' || asked === 'triage' || asked === 'settings' ? asked : 'todos'
   const setTab = (t: Tab) => {
     const next = new URLSearchParams(params)
     if (t === 'todos') next.delete('tab')
@@ -83,6 +187,7 @@ export default function Inbox() {
                   { value: 'todos', label: 'Todos', count: d.todos.filter((t) => t.status === 'open').length },
                   { value: 'rules', label: 'Rules', count: d.rules.filter((r) => r.active).length },
                   { value: 'triage', label: 'Decisions' },
+                  { value: 'settings', label: 'Settings' },
                 ]}
               />
 
@@ -106,7 +211,26 @@ export default function Inbox() {
                             </Row>
                           }
                         />
-                        {t.workflow && (
+                        {t.settled_by === 'secretary' && t.settled_why && (
+                        <CardContent>
+                          <Text size="1" tone="muted">
+                            Closed by the secretary: <RefText text={t.settled_why} />
+                          </Text>
+                        </CardContent>
+                      )}
+                      {t.settled_by === 'secretary' && t.status !== 'tasked' && (
+                        <CardFooter>
+                          <ActionButton
+                            path="/api/inbox"
+                            op="todo"
+                            body={{ id: t.id, action: 'o' }}
+                            onDone={() => void state.reload()}
+                          >
+                            Reopen
+                          </ActionButton>
+                        </CardFooter>
+                      )}
+                      {t.workflow && (
                           <CardContent>
                             <Text size="1">
                               Linked to workflow{' '}
@@ -208,6 +332,8 @@ export default function Inbox() {
                   </Card>
                 </Stack>
               )}
+
+              {tab === 'settings' && <Waits d={d} reload={async () => state.reload()} />}
 
               {tab === 'triage' &&
                 (d.triage.length === 0 ? (

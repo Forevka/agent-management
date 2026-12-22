@@ -60,6 +60,9 @@ pub struct Config {
     /// The same for the brain's session, lower: it is one conversation for months, and it stops
     /// following its instructions well before a window's end.
     pub brain_compact_at_tokens: i64,
+    /// The same for the secretary's session, lower still: it goes on for months too, on a small
+    /// model, and all it needs of what came before is in the database.
+    pub secretary_compact_at_tokens: i64,
     /// The model a node asks whether a watch's condition in words holds (see `wakeups`): a small
     /// one, as it reads a status line and answers yes or no.
     pub watch_model: String,
@@ -479,9 +482,13 @@ fn env_list(name: &str, default: Vec<String>) -> Vec<String> {
 pub struct SecretaryConfig {
     /// Claude model of the secretary session: a cheap one, as it reads every message.
     pub model: String,
-    /// Messages to the owner personally (direct, group, a mention) wait this long for more to
-    /// arrive before the secretary sees them.
+    /// Messages to the owner personally (direct, group, a mention) wait until their conversation
+    /// has been quiet this long before the secretary sees them (the owner may be answering)...
+    /// This and the next three are defaults: the owner may set their own on the web (see
+    /// `inbox_context::Batching`).
     pub debounce_secs: i64,
+    /// ...but no longer than this.
+    pub max_wait_secs: i64,
     /// Other traffic waits at most this long...
     pub batch_secs: i64,
     /// ...or until this many messages are waiting.
@@ -510,8 +517,9 @@ impl SecretaryConfig {
         };
         Self {
             model: text("FLEET_SECRETARY_MODEL", "haiku"),
-            debounce_secs: env_num("FLEET_SECRETARY_DEBOUNCE_SECS", 30),
-            batch_secs: env_num("FLEET_SECRETARY_BATCH_SECS", 600),
+            debounce_secs: env_num("FLEET_SECRETARY_DEBOUNCE_SECS", 300).max(0),
+            max_wait_secs: env_num("FLEET_SECRETARY_MAX_WAIT_SECS", 600).max(0),
+            batch_secs: env_num("FLEET_SECRETARY_BATCH_SECS", 1800),
             batch_size: env_num("FLEET_SECRETARY_BATCH_SIZE", 50),
             max_batch: env_num("FLEET_SECRETARY_MAX_BATCH", 80),
             turns_per_hour: env_num("FLEET_SECRETARY_TURNS_PER_HOUR", 30),
@@ -525,8 +533,9 @@ impl SecretaryConfig {
     pub fn test() -> Self {
         Self {
             model: "haiku".into(),
-            debounce_secs: 30,
-            batch_secs: 600,
+            debounce_secs: 300,
+            max_wait_secs: 600,
+            batch_secs: 1800,
             batch_size: 50,
             max_batch: 80,
             turns_per_hour: 30,
@@ -597,7 +606,7 @@ impl Config {
         // node happens to have, so the same task could run on different models on two machines,
         // and the fleet would have no way to say which. Pinned here, overridable per agent and
         // per task as before.
-        let model = std::env::var("FLEET_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into());
+        let model = std::env::var("FLEET_MODEL").unwrap_or_else(|_| "claude-opus-5-6".into());
         crate::model::check_model_value("FLEET_MODEL", model.trim()).context(
             "FLEET_MODEL must be a Claude model name (an alias, an id, a Vertex or Bedrock id)",
         )?;
@@ -669,6 +678,11 @@ impl Config {
                 n if n <= 0 => 0,
                 n => n.max(crate::compact::MIN_TOKENS),
             },
+            secretary_compact_at_tokens: match env_num("FLEET_SECRETARY_COMPACT_AT_TOKENS", 150_000)
+            {
+                n if n <= 0 => 0,
+                n => n.max(crate::compact::MIN_TOKENS),
+            },
             watch_model: watch_model()?,
             roadmap: roadmap.clone(),
             jira: JiraConfig::from_env(roadmap.sync_minutes),
@@ -721,6 +735,7 @@ impl Config {
             // The default: the end-to-end test's scripted session reports a context above it.
             compact_at_tokens: 700_000,
             brain_compact_at_tokens: 300_000,
+            secretary_compact_at_tokens: 150_000,
             watch_model: "claude-haiku-5-5".into(),
             roadmap: RoadmapConfig::test(),
             jira: JiraConfig::test(),

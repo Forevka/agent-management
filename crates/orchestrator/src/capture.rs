@@ -43,9 +43,9 @@ pub const CAPTURE_MESSAGES: i64 = 100;
 
 /// The same-day alert needs at least this many messages from people left unanswered...
 pub const ALERT_MIN: usize = 3;
-/// ...each for at least this long. The secretary sees a personal message within a minute and
-/// acts in its next turn, so two hours is slack enough for a busy afternoon and still the same
-/// day.
+/// ...each for at least this long. The secretary sees a personal message within ten minutes (an
+/// hour at most, however the owner sets it: `inbox_context::Batching`) and acts in its next turn,
+/// so two hours is slack enough for a busy afternoon and still the same day.
 pub const ALERT_AFTER_SECS: i64 = 2 * 3600;
 
 /// The alert is not posted before this hour in the owner's zone (see [`alert_if_due`]).
@@ -64,13 +64,24 @@ pub(crate) const REF_SQL: &str = "(replace(replace(m.source, '%', '%25'), ':', '
      replace(replace(m.channel_id, '%', '%25'), ':', '%3A') || ':' || \
      replace(replace(m.msg_id, '%', '%25'), ':', '%3A'))";
 
-/// The owner answered a message themselves: they wrote later in the same direct or group
+/// `r` is the owner's own answer to a message: they wrote it later in the same direct or group
 /// conversation, or, elsewhere, in the same thread — a reply under the message itself counts,
-/// and a channel's top level counts as one thread. Over `m` and its conversation `v`.
-const ANSWERED_SQL: &str = "exists (select 1 from feed_messages r
-     where r.source = m.source and r.channel_id = m.channel_id and r.from_owner and r.ts > m.ts
-       and (coalesce(v.kind, 'channel') in ('direct', 'group')
-            or r.thread_id is not distinct from m.thread_id or r.thread_id = m.msg_id))";
+/// and a channel's top level counts as one thread. Over `r`, `m` and its conversation `v`.
+macro_rules! reply_sql {
+    () => {
+        "(r.source = m.source and r.channel_id = m.channel_id and r.from_owner and r.ts > m.ts
+          and (coalesce(v.kind, 'channel') in ('direct', 'group')
+               or r.thread_id is not distinct from m.thread_id or r.thread_id = m.msg_id))"
+    };
+}
+pub(crate) const REPLY_SQL: &str = reply_sql!();
+
+/// The owner answered a message themselves (see [`REPLY_SQL`]). Over `m` and its conversation `v`.
+pub(crate) const ANSWERED_SQL: &str = concat!(
+    "exists (select 1 from feed_messages r where ",
+    reply_sql!(),
+    ")"
+);
 
 /// A muted conversation counts only where it mentions the owner: the secretary is told to treat
 /// the rest as low priority, which is the owner's own setting at work, not capture failing.
@@ -112,10 +123,14 @@ pub struct CaptureDay {
     pub personal: i64,
     /// The same, from apps: notifications, counted apart.
     pub apps: i64,
+    /// Of `personal`, those the owner answered themselves: they need no todo.
+    pub answered: i64,
     /// Of `personal`, those nothing came of (see [`unhandled_sql`]) after [`ALERT_AFTER_SECS`].
     pub unanswered: i64,
     /// Todos the secretary wrote.
     pub todos: i64,
+    /// Todos it brought up to date or closed instead: work too.
+    pub updated: i64,
 }
 
 impl CaptureDay {
@@ -123,13 +138,14 @@ impl CaptureDay {
     /// do not count as plenty: a day of Jira notifications is not a day of people writing.
     pub fn stalled(&self) -> bool {
         self.todos == 0
-            && (self.personal >= CAPTURE_PERSONAL
-                || self.messages - self.app_messages >= CAPTURE_MESSAGES)
+            && self.updated == 0
+            && (self.personal - self.answered >= CAPTURE_PERSONAL
+                || self.messages - self.app_messages - self.answered >= CAPTURE_MESSAGES)
     }
 
     pub fn line(&self) -> String {
         format!(
-            "{}: {} message(s){}, {} to the owner personally{}, {} new todo(s){}{}",
+            "{}: {} message(s){}, {} to the owner personally{}, {} new todo(s){}{}{}",
             self.day,
             self.messages,
             if self.app_messages > 0 {
@@ -140,6 +156,11 @@ impl CaptureDay {
             self.personal,
             self.apps_part(),
             self.todos,
+            if self.updated > 0 {
+                format!(", {} updated or closed", self.updated)
+            } else {
+                String::new()
+            },
             if self.unanswered > 0 {
                 format!(", {} from people left unanswered", self.unanswered)
             } else {
@@ -180,7 +201,8 @@ pub async fn capture_days(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Vec<CaptureDay>> {
-    let rows: Vec<(String, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(&format!(
+    type Row = (String, i64, i64, i64, i64, i64, i64, i64, i64);
+    let rows: Vec<Row> = sqlx::query_as(&format!(
         "with {handled},
          d as (
             select generate_series(($1 at time zone $3)::date, (($2 - interval '1 microsecond') at time zone $3)::date, interval '1 day')::date as day
@@ -199,6 +221,7 @@ pub async fn capture_days(
             select (m.created_at at time zone $3)::date as day,
                    count(*) filter (where m.from_bot is not true) as people,
                    count(*) filter (where m.from_bot) as apps,
+                   count(*) filter (where m.from_bot is not true and {ANSWERED_SQL}) as answered,
                    count(*) filter (where m.from_bot is not true and {HEEDED_SQL} and m.text <> ''
                                       and m.created_at <= now() - make_interval(secs => $4)
                                       and {unhandled}) as unanswered
@@ -211,12 +234,18 @@ pub async fn capture_days(
          t as (
             select (created_at at time zone $3)::date as day, count(*) as n
               from todos where created_by = 'secretary' and created_at >= $1 and created_at < $2 group by 1
+         ),
+         u as (
+            select (at at time zone $3)::date as day, count(distinct detail->>'todo') as n
+              from audit_log
+             where actor = 'secretary' and action in ('todo.update', 'todo.status') and at >= $1 and at < $2
+             group by 1
          )
          select to_char(d.day, 'YYYY-MM-DD'), coalesce(b.n, 0)::int8, coalesce(a.n, 0)::int8,
                 coalesce(p.people, 0)::int8, coalesce(p.apps, 0)::int8, coalesce(p.unanswered, 0)::int8,
-                coalesce(t.n, 0)::int8
+                coalesce(t.n, 0)::int8, coalesce(p.answered, 0)::int8, coalesce(u.n, 0)::int8
            from d left join b using (day) left join a using (day) left join p using (day)
-                left join t using (day)
+                left join t using (day) left join u using (day)
           order by d.day",
         handled = handled_cte("$1"),
         unhandled = unhandled_sql(),
@@ -230,7 +259,7 @@ pub async fn capture_days(
     Ok(rows
         .into_iter()
         .map(
-            |(day, messages, app_messages, personal, apps, unanswered, todos)| CaptureDay {
+            |(
                 day,
                 messages,
                 app_messages,
@@ -238,6 +267,18 @@ pub async fn capture_days(
                 apps,
                 unanswered,
                 todos,
+                answered,
+                updated,
+            )| CaptureDay {
+                day,
+                messages,
+                app_messages,
+                personal,
+                apps,
+                answered,
+                unanswered,
+                todos,
+                updated,
             },
         )
         .collect())
@@ -1061,6 +1102,21 @@ mod tests {
         // A quiet day is a quiet day, and any todo at all means capture is working.
         assert!(!day(30, 2, 0).stalled());
         assert!(!day(240, 30, 1).stalled());
+        // Nor is it stopped when the owner answered the messages, or old todos took them in.
+        let worked = |answered, updated| CaptureDay {
+            answered,
+            updated,
+            ..day(40, 8, 0)
+        };
+        assert!(worked(3, 0).stalled());
+        assert!(!worked(4, 0).stalled() && !worked(0, 1).stalled());
+        assert!(
+            !CaptureDay {
+                answered: 100,
+                ..day(120, 100, 0)
+            }
+            .stalled()
+        );
         assert!(day(240, 30, 0).line().contains("capture may have stopped"));
         assert!(!day(3, 0, 0).line().contains("capture"));
     }
@@ -1075,7 +1131,7 @@ mod tests {
             personal: 2,
             apps: 25,
             unanswered: 1,
-            todos: 0,
+            ..Default::default()
         };
         assert!(
             !d.stalled(),

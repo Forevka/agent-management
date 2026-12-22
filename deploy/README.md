@@ -394,7 +394,12 @@ only `fleet agent` commands. The node it runs on must not add permission-widenin
 flags to Claude's command (`--dangerously-skip-permissions`, `--add-dir`,
 `--permission-mode`, `--allowedTools`, `--settings`, `--tools`,
 `--mcp-config`, `--plugin-dir`): the secretary is refused on such a node. Its settings
-(digest hour, time zone, batching, retention) are in `deploy/.env.example`.
+(digest hour, time zone, batching, retention) are in `deploy/.env.example`; how long
+messages wait for it can also be set on the Inbox page, under **Settings**, which wins
+and applies at once.
+
+It is shown what you wrote yourself in those conversations, so it closes the todos you
+have dealt with, says why, and leaves a **Reopen** button.
 
 Every message the secretary cites (in a todo, an escalation note, a digest or
 a reply draft) is labelled with where it came from, e.g. "Slack ·
@@ -629,6 +634,13 @@ keeps what you asked for and decided, and what the brain follows:
 
 ```sh
 FLEET_BRAIN_COMPACT_AT_TOKENS=300000
+```
+
+The secretary's session is compacted as well, at 150k tokens: its todos, rules and
+decisions are in the database, so little is lost.
+
+```sh
+FLEET_SECRETARY_COMPACT_AT_TOKENS=150000
 ```
 
 An agent waiting on something a command can check, such as a pipeline or a

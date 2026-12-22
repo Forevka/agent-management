@@ -435,6 +435,14 @@ pub enum AgentCmd {
     #[command(subcommand)]
     Feature(FeatureCmd),
     // Secretary only.
+    /// Record a whole batch's decisions at once: a JSON array, one object per decision, each with
+    /// "do": ignore or note (refs, why), todo (title, detail, refs, due, workflow), update (id,
+    /// status with because, title, detail, due, refs) or escalate (summary, refs, urgent).
+    Decide {
+        /// The array ("-" reads it from stdin).
+        #[arg(default_value = "-")]
+        decisions: String,
+    },
     /// The owner's todo list.
     #[command(subcommand)]
     Todo(TodoCmd),
@@ -690,13 +698,30 @@ pub enum TodoCmd {
         #[arg(long, default_value = "open")]
         status: String,
     },
-    /// Change a todo's status.
+    /// Change a todo: close it, reopen it, or bring it up to date.
+    #[command(group = clap::ArgGroup::new("change").required(true).multiple(true)
+        .args(["status", "title", "detail", "due", "sources"]))]
     Update {
         /// T-12 or 12.
         id: String,
         /// open, done or dismissed.
         #[arg(long, value_parser = ["open", "done", "dismissed"])]
-        status: String,
+        status: Option<String>,
+        /// What shows it is settled, in a few words: the owner reads it with the closed todo.
+        #[arg(long, required_if_eq_any([("status", "done"), ("status", "dismissed")]))]
+        because: Option<String>,
+        /// A new title.
+        #[arg(long)]
+        title: Option<String>,
+        /// A new detail, in place of the old one ("-" reads it from stdin).
+        #[arg(long)]
+        detail: Option<String>,
+        /// YYYY-MM-DD, or none.
+        #[arg(long)]
+        due: Option<String>,
+        /// One more message ref it is about (repeat for more).
+        #[arg(long = "source")]
+        sources: Vec<String>,
     },
 }
 
@@ -1822,8 +1847,43 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             json!({"title": title, "detail": detail.map(stdin_if_dash).transpose()?, "refs": sources, "due": due, "workflow": workflow}),
         ),
         AgentCmd::Todo(TodoCmd::List { status }) => ("todo_list", json!({"status": status})),
-        AgentCmd::Todo(TodoCmd::Update { id, status }) => {
-            ("todo_update", json!({"id": id, "status": status}))
+        AgentCmd::Todo(TodoCmd::Update {
+            id,
+            status,
+            because,
+            title,
+            detail,
+            due,
+            sources,
+        }) => {
+            // Only what is given: what is left out stays as it is.
+            let mut args = json!({"id": id});
+            let detail = detail.map(stdin_if_dash).transpose()?;
+            for (key, value) in [
+                ("status", status),
+                ("because", because),
+                ("title", title),
+                ("detail", detail),
+                ("due", due),
+            ] {
+                if let Some(v) = value {
+                    args[key] = json!(v);
+                }
+            }
+            if !sources.is_empty() {
+                args["refs"] = json!(sources);
+            }
+            ("todo_update", args)
+        }
+        AgentCmd::Decide { decisions } => {
+            let text = stdin_if_dash(decisions)?;
+            let list: Value = serde_json::from_str(text.trim()).context(
+                "not valid JSON: give one array, [{\"do\": \"ignore\", \"refs\": [\"...\"], \"why\": \"...\"}, ...]",
+            )?;
+            if !list.is_array() {
+                bail!("give one JSON array with an object per decision");
+            }
+            ("decide", json!({"decisions": list}))
         }
         AgentCmd::Escalate {
             summary,
@@ -2473,6 +2533,7 @@ fn shown(role: &str, path: &str) -> bool {
         "people",
     ];
     const SECRETARY: &[&str] = &[
+        "decide",
         "todo add",
         "todo list",
         "todo update",
@@ -2953,7 +3014,7 @@ mod tests {
         ));
 
         let secretary = help(Some(crate::skill::SECRETARY_ROLE), &["agent"]);
-        for mine in ["todo", "escalate", "triage", "feed", "people"] {
+        for mine in ["decide", "todo", "escalate", "triage", "feed", "people"] {
             assert!(lists(&secretary, mine), "{mine}: {secretary}");
         }
         for not in ["ask", "milestones", "create-task", "jira"] {
@@ -3902,9 +3963,59 @@ mod tests {
         let both = T::try_parse_from(["t", "watch", "--run", "-", "--note", "-"]).unwrap();
         assert!(to_call(both.cmd).is_err(), "one stdin");
         assert_eq!(
-            call(&["todo", "update", "T-3", "--status", "done"]),
-            ("todo_update", json!({"id": "T-3", "status": "done"}))
+            call(&[
+                "todo",
+                "update",
+                "T-3",
+                "--status",
+                "done",
+                "--because",
+                "you sent it"
+            ]),
+            (
+                "todo_update",
+                json!({"id": "T-3", "status": "done", "because": "you sent it"})
+            )
         );
+        assert_eq!(
+            call(&["todo", "update", "T-3", "--status", "open"]),
+            ("todo_update", json!({"id": "T-3", "status": "open"}))
+        );
+        assert_eq!(
+            call(&[
+                "todo",
+                "update",
+                "T-3",
+                "--title",
+                "Send it by Friday",
+                "--due",
+                "2026-12-25",
+                "--source",
+                "s:c:3"
+            ]),
+            (
+                "todo_update",
+                json!({"id": "T-3", "title": "Send it by Friday", "due": "2026-12-25", "refs": ["s:c:3"]})
+            )
+        );
+        // Closing one says why, and a change changes something.
+        assert!(T::try_parse_from(["t", "todo", "update", "3", "--status", "done"]).is_err());
+        assert!(T::try_parse_from(["t", "todo", "update", "3"]).is_err());
+        assert!(T::try_parse_from(["t", "todo", "update", "3", "--because", "x"]).is_err());
+        assert_eq!(
+            call(&[
+                "decide",
+                r#"[{"do": "ignore", "refs": ["s:c:1"], "why": "bots"}]"#
+            ]),
+            (
+                "decide",
+                json!({"decisions": [{"do": "ignore", "refs": ["s:c:1"], "why": "bots"}]})
+            )
+        );
+        for bad in ["not json", r#"{"do": "ignore"}"#] {
+            let c = T::try_parse_from(["t", "decide", bad]).unwrap();
+            assert!(to_call(c.cmd).is_err(), "{bad}");
+        }
         assert!(T::try_parse_from(["t", "todo", "update", "3", "--status", "gone"]).is_err());
         assert_eq!(
             call(&["escalate", "--summary", "Outage", "--source", "s:c:1"]),

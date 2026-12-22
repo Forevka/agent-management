@@ -34,6 +34,7 @@ pub mod gcal;
 pub mod habits;
 pub mod history;
 pub mod human;
+pub mod inbox_context;
 pub mod integrations;
 pub mod jira;
 pub mod jira_sync;

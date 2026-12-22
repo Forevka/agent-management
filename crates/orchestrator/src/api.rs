@@ -2151,7 +2151,13 @@ async fn inbox(State(o): State<O>, h: HeaderMap) -> Api {
     let mut refs: Vec<String> = todos.iter().flat_map(|t| t.refs.clone()).collect();
     refs.extend(triage.iter().flat_map(|t| t.1.clone()));
     let sources = secretary::messages_by_ref(&o, &refs).await?;
+    let own = crate::inbox_context::own_batching(&o).await?;
+    let configured = crate::inbox_context::Batching::configured(&o);
     Ok(Json(json!({
+        // How long messages wait for it: the owner's, else the configuration's.
+        "batching": own.unwrap_or(configured),
+        "batching_default": configured,
+        "batching_own": own.is_some(),
         "sources": sources.iter().map(|(r, m)| (r.clone(), json!({
             "label": m.label(),
             "link": m.web_link(),
@@ -2163,6 +2169,8 @@ async fn inbox(State(o): State<O>, h: HeaderMap) -> Api {
             "id": t.id, "title": t.title, "detail": t.detail, "refs": t.refs,
             "status": t.status, "created_by": t.created_by, "created_at": t.created_at,
             "updated_at": t.updated_at, "due": t.due, "workflow": t.workflow_task,
+            "settled_by": t.updated_by.as_ref().filter(|_| t.status != "open"),
+            "settled_why": t.settled_why,
         })).collect::<Vec<_>>(),
         "rules": rules.iter().map(|r| json!({
             "id": r.id, "text": r.text, "active": r.active,
@@ -2199,6 +2207,25 @@ async fn inbox_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api 
         "rule_add" => {
             secretary::owner_rule(&o, &need(&a.body, "text")?).await?;
             Ok(Json(json!({"done": "the rule is noted"})))
+        }
+        // How long messages wait for the secretary; with nothing given, back to the defaults.
+        "batching" => {
+            let to = match &a.body {
+                b if b["reset"].as_bool() == Some(true) => None,
+                b => Some(
+                    serde_json::from_value::<crate::inbox_context::Batching>(b.clone())
+                        .context("give the four waits as whole numbers")?,
+                ),
+            };
+            crate::inbox_context::set_batching(&o, to).await?;
+            Ok(Json(json!({"done": "saved"})))
+        }
+        // The same as /secretary_reset.
+        "reset" => {
+            secretary::reset(&o).await?;
+            Ok(Json(
+                json!({"done": "the secretary starts a fresh session with its next batch"}),
+            ))
         }
         other => Err(ApiError(
             StatusCode::BAD_REQUEST,

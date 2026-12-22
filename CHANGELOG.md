@@ -7,6 +7,41 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **The secretary sees what you dealt with yourself.** Your own messages never reached it, so a
+  todo you had settled in Slack or Google Chat stayed at the top of every digest.
+  - Each batch now carries the last messages of its conversations, yours marked as yours, and a
+    message you already answered comes with your answer: a todo only if you still owe something.
+  - It is shown the open todos with what happened since: what you wrote where they came from, the
+    replies the fleet sent for you, the state of the Jira tickets they name. When you write
+    something about one, that alone has it checked, once. It closes what is settled and says why, on
+    the card and on the Inbox page, with **Reopen** on both; one you reopened stays open unless
+    something newer settles it.
+  - News about something already on the list updates that todo instead of adding another.
+  - The daily digest checks the list first, then shows what still needs you, what was closed and
+    why, and only what is new since the last one.
+- **It reads in larger, calmer batches.** A message to you waits until its conversation has been
+  quiet for 5 minutes, 10 at most, even when another conversation's batch goes out earlier; one you
+  answered meanwhile hurries nothing. Channels wait 30 minutes or 50 messages. Set the waits on the web, Inbox → **Settings**; a change applies at once.
+  - `FLEET_SECRETARY_DEBOUNCE_SECS` (now 300, was 30) and `FLEET_SECRETARY_BATCH_SECS` (now 1800,
+    was 600) are the defaults, with the new `FLEET_SECRETARY_MAX_WAIT_SECS` (600). Values set in
+    `.env` still count until you set the waits on the web.
+  - It records a whole batch's decisions in one command (`fleet agent decide`).
+- **Its session is compacted** at `FLEET_SECRETARY_COMPACT_AT_TOKENS` (150000; 0 turns it off), as
+  the brain's is at its own size. It was never compacted before.
+- **Fresh session** for the secretary on the web too (Inbox → Settings), the same as
+  `/secretary_reset`.
+- `FLEET_MODEL` defaults to `claude-opus-5-6` (was `claude-opus-5-5`); a value set in `.env` stays.
+  Each node needs a Claude Code that knows the model: run `claude update` there.
+- The capture check no longer flags a day on which you answered your messages yourself, or old todos
+  took the new ones in.
+- Migration `0056_secretary_context.sql`: four nullable columns on `todos`, one on `feed_messages`
+  and an index there; no existing row is changed.
+- **To do once:** when the node that runs the secretary has updated, send `/secretary_reset` (or press
+  Fresh session), so it starts without its old history. Until that node has updated, the secretary gets its batches
+  without the open todos.
+
+## v0.2.63 — 2026-12-18
+
 - **Your Google Calendar in the web UI** (Calendar, in the sidebar): your calendars by day, week,
   month or year, on affectUI's Calendar. Add an event, change or delete one (one occurrence or a
   whole series' title, place and notes), and answer an invitation. Every change goes to Google
