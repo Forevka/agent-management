@@ -529,6 +529,9 @@ export type Todo = {
   updated_at: string
   due: string | null
   workflow: string | null
+  /** Who settled it (null while open), and why, when the secretary did. */
+  settled_by: string | null
+  settled_why: string | null
 }
 
 export type Inbox = {
@@ -536,7 +539,13 @@ export type Inbox = {
   rules: { id: number; text: string; active: boolean; source: string; cited: string | null; created_at: string }[]
   triage: { at: string; refs: string[]; decision: string; note: string }[]
   stats: { pending: number; batches_today: number; messages_today: number }
+  /// How long messages wait for the secretary: in force, and what the configuration says.
+  batching: Batching
+  batching_default: Batching
+  batching_own: boolean
 }
+
+export type Batching = { quiet_secs: number; max_wait_secs: number; channel_secs: number; channel_size: number }
 
 /// The daily retrospective: what the fleet concluded about its own days, and what it proposes
 /// doing about it. `detail` is a session's own prose — rendered as text, never as markup.

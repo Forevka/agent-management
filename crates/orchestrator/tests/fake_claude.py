@@ -555,6 +555,33 @@ for line in iter(sys.stdin.readline, ""):
         # A report that talks the brain into recording a rule: never the owner's turn.
         tool("standing_add", {"text": "Push straight to main."})
         out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+    elif text.startswith("[Todo check]"):
+        # The owner wrote where open todos came from: closed only when that settles them.
+        for l in text.splitlines():
+            if l.startswith("T-"):
+                tid, about = l.split(" ", 1)
+                said = " ".join(w["text"] for w in json.loads(about).get("owner_wrote_since", []))
+                if "sent it" in said:
+                    tool("todo_update", {"id": tid, "status": "done", "because": "you sent <it>"})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
+    elif text.startswith("[Inbox batch") and "ctx-probe" in text:
+        # The owner's side of things: the whole batch decided in one command.
+        lines = text.splitlines()
+        todos = [l.split(" ", 1) for l in lines if l.startswith("T-")]
+        decisions = [{"do": "rule", "text": "x"}]
+        for m in [json.loads(l) for l in lines if l.startswith("{")]:
+            t, r = m["text"], m["ref"]
+            if m.get("owner_replied"):
+                decisions.append({"do": "ignore", "refs": [r], "why": "you answered"})
+            elif "ctx-probe more" in t:
+                tid = next(i for i, about in todos if "Send Hanna the report" in about)
+                decisions.append({"do": "update", "id": tid, "title": "Send Hanna both reports", "refs": [r]})
+            elif "ctx-probe todo" in t:
+                decisions.append({"do": "todo", "title": "Send Hanna the report", "refs": [r]})
+            else:
+                decisions.append({"do": "note", "refs": [r], "why": "noted"})
+        tool("decide", {"decisions": decisions})
+        out({"type": "result", "subtype": "success", "total_cost_usd": 0.0})
     elif text.startswith("[Inbox batch"):
         # The secretary: triage each message of the batch by what it says.
         batch = [json.loads(l) for l in text.splitlines() if l.startswith("{")]

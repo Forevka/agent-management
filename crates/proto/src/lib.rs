@@ -465,6 +465,7 @@ pub const ALLOWED_AS_THEY_ARE: &[&str] = &[
     "feature",
     "decisions",
     "refine",
+    "decide",
     "todo",
     "escalate",
     "digest",

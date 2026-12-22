@@ -17,6 +17,11 @@
 //! own ([`BRAIN_COMMAND`]), and the turn the compaction takes is counted apart from the owner's
 //! (see `secretary::Turns`).
 //!
+//! The secretary's is too, sooner still (`FLEET_SECRETARY_COMPACT_AT_TOKENS`): it is given every
+//! message the owner receives, on a small model, and each of its turns re-read 650k-700k tokens
+//! of batches long dealt with. What it needs of them is in the database (its todos, its rules,
+//! what it decided), so its summary is short ([`SECRETARY_COMMAND`]).
+//!
 //! Checked with the real CLI (2.1.341, stream-json both ways): `/compact <instructions>` as a
 //! message runs Claude's compaction with those instructions (a `status` line `compacting`, then
 //! one with `compact_result` `success` or `failed`, a `compact_boundary` with `pre_tokens` and
@@ -62,6 +67,15 @@ pub const BRAIN_COMMAND: &str = "/compact Keep what you need to go on as the orc
      `--project <slug>` when they wrote in that project's \"needs you\"), never what you write \
      in your own session.";
 
+/// [`COMMAND`] for the secretary: its todos, rules and decisions are kept by the fleet, so what
+/// is left is what the owner told it and what is still going on.
+pub const SECRETARY_COMMAND: &str = "/compact Keep what you need to go on as the owner's \
+     secretary: what the owner told you about people, priorities and how they want messages \
+     handled, in their words; what they asked you that is not answered yet; which conversations \
+     are still going on, who waits on whom in each, and the todo (T-n) each belongs to; and that \
+     you act only through `fleet agent`. Leave out messages already dealt with: the todos, the \
+     rules and every message can be read again.";
+
 /// Starts the note the text after a compaction carries, so a text handed back and delivered again
 /// is not given a second one.
 const NOTE_START: &str = "[The orchestrator compacted your session";
@@ -79,18 +93,21 @@ const BRIEF_CHARS: usize = 6000;
 /// is not sent another: a compaction that keeps failing must not cost a call before every turn.
 const RETRY_AFTER_HOURS: i32 = 6;
 
-/// The least `FLEET_COMPACT_AT_TOKENS` and `FLEET_BRAIN_COMPACT_AT_TOKENS` may be (when not 0): a compacted session still carries its
+/// The least `FLEET_COMPACT_AT_TOKENS`, `FLEET_BRAIN_COMPACT_AT_TOKENS` and
+/// `FLEET_SECRETARY_COMPACT_AT_TOKENS` may be (when not 0): a compacted session still carries its
 /// system prompt, tools, the files Claude restores and the note, tens of thousands of tokens, and
 /// a threshold below that would compact it again before every turn.
 pub const MIN_TOKENS: i64 = 100_000;
 
 /// The context at which this task's session is compacted, if it ever is: a worker's and a
-/// feature owner's at `FLEET_COMPACT_AT_TOKENS`, the brain's at `FLEET_BRAIN_COMPACT_AT_TOKENS`
-/// (`0` turns either off). Not the fleet's other sessions (replaced, not compacted, when they go
+/// feature owner's at `FLEET_COMPACT_AT_TOKENS`, the brain's at `FLEET_BRAIN_COMPACT_AT_TOKENS`,
+/// the secretary's at `FLEET_SECRETARY_COMPACT_AT_TOKENS` (`0` turns any of them off). Not the fleet's other sessions (replaced, not compacted, when they go
 /// wrong), and not a planner's, which is short and sealed.
 fn threshold(o: &Orchestrator, task: &TaskRow) -> Option<i64> {
     let at = if is_brain(task) {
         o.cfg.brain_compact_at_tokens
+    } else if is_secretary(task) {
+        o.cfg.secretary_compact_at_tokens
     } else if crate::model::is_builtin_task(&task.id) || task.is_estimate() {
         return None;
     } else {
@@ -103,10 +120,16 @@ fn is_brain(task: &TaskRow) -> bool {
     task.id == crate::model::BRAIN_TASK
 }
 
+fn is_secretary(task: &TaskRow) -> bool {
+    task.id == crate::model::SECRETARY_TASK
+}
+
 /// The command that compacts this task's session.
 pub fn command(task: &TaskRow) -> &'static str {
     if is_brain(task) {
         BRAIN_COMMAND
+    } else if is_secretary(task) {
+        SECRETARY_COMMAND
     } else {
         COMMAND
     }
@@ -231,6 +254,9 @@ pub async fn after(o: &Orchestrator, task: &TaskRow, tokens: i64, text: &str) ->
     if is_brain(task) {
         return format!("{}{NOTE_END}{text}", brain_note(tokens));
     }
+    if is_secretary(task) {
+        return format!("{}{NOTE_END}{text}", secretary_note(tokens));
+    }
     // A feature's ticket asks its feature owner first: it planned how the ticket fits.
     let owner = match feature_owner(o, &task.id).await {
         Ok(owner) => owner,
@@ -287,6 +313,18 @@ fn brain_note(tokens: i64) -> String {
     )
 }
 
+/// The secretary's note: what it can read again.
+fn secretary_note(tokens: i64) -> String {
+    format!(
+        "{NOTE_START} before this message: its context had grown to about {}k tokens, so what \
+         came before is now a summary (unless that failed, and you still have it all). Nothing \
+         is lost: `fleet agent todo list`, `fleet agent rule list`, `fleet agent feed read` and \
+         your memory have what the summary left out. Do not triage or answer again what was \
+         already dealt with.]",
+        tokens / 1000
+    )
+}
+
 /// The start of `brief`, at most [`BRIEF_CHARS`], cut at the end of a line: a brief quotes others'
 /// words as JSON strings, one per line, and a cut inside one would leave it open over what follows.
 fn brief_start(brief: &str) -> &str {
@@ -336,6 +374,8 @@ pub fn page_note(task: &TaskRow, tokens: i64) -> String {
         tokens / 1000,
         if is_brain(task) {
             "FLEET_BRAIN_COMPACT_AT_TOKENS"
+        } else if is_secretary(task) {
+            "FLEET_SECRETARY_COMPACT_AT_TOKENS"
         } else {
             "FLEET_COMPACT_AT_TOKENS"
         }
@@ -346,7 +386,7 @@ pub fn page_note(task: &TaskRow, tokens: i64) -> String {
 /// is not delivered again as a message, since the session it was for is compacted (or not) when
 /// its next text goes.
 pub fn is_command(text: &str) -> bool {
-    text == COMMAND || text == BRAIN_COMMAND
+    text == COMMAND || text == BRAIN_COMMAND || text == SECRETARY_COMMAND
 }
 
 /// Whether `text` is one that followed a compaction (it carries [`after`]'s note). Handed back by
@@ -408,7 +448,8 @@ mod tests {
     fn the_command_is_claudes() {
         assert!(COMMAND.starts_with("/compact "));
         assert!(BRAIN_COMMAND.starts_with("/compact "));
-        assert!(is_command(COMMAND) && is_command(BRAIN_COMMAND));
+        assert!(SECRETARY_COMMAND.starts_with("/compact "));
+        assert!(is_command(COMMAND) && is_command(BRAIN_COMMAND) && is_command(SECRETARY_COMMAND));
         assert!(!is_command("/compact"));
     }
 }

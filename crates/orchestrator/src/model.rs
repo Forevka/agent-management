@@ -345,6 +345,13 @@ pub struct TodoRow {
     /// A workflow (task id) this todo is about: "Run workflow" nudges it instead of the brain
     /// creating a new task.
     pub workflow_task: Option<String>,
+    /// Why the secretary settled it, when it did.
+    pub settled_why: Option<String>,
+    /// The newest of the owner's messages about it the secretary was shown (`inbox_context`).
+    pub evidence_id: Option<i64>,
+    /// When the owner last reopened it, and when the secretary last changed what it says.
+    pub reopened_at: Option<DateTime<Utc>>,
+    pub edited_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, FromRow)]

@@ -696,12 +696,33 @@ EOF
 Messages are named by refs like `slack:D0123:1700000000.000100` (source, conversation,
 message). Copy them exactly from the batch or from `feed read`.
 
+## A batch, in one command
+
+Give all of a batch's decisions at once, as a JSON array with one object per decision:
+
+```
+fleet agent decide - <<'EOF'
+[
+  {"do": "ignore", "refs": ["slack:C1:1.1", "slack:C1:1.2"], "why": "chatter"},
+  {"do": "note", "refs": ["slack:C2:1.3"], "why": "Alice shipped the release"},
+  {"do": "todo", "title": "Reply to Alice about the invoice", "detail": "...", "refs": ["slack:D1:1.4"], "due": "2026-11-20"},
+  {"do": "update", "id": "T-12", "title": "Send Bob both reports by Friday", "refs": ["slack:D2:1.5"]},
+  {"do": "update", "id": "T-9", "status": "done", "because": "you sent Olya the file on Tuesday"},
+  {"do": "escalate", "summary": "...", "refs": ["slack:C3:1.6"]}
+]
+EOF
+```
+
+It answers one line per decision. A refused one does not undo the others: send only that one
+again. The commands below do the same one at a time.
+
 ## Triage
 
 - `fleet agent triage ignore <ref>... [--why "bots"]`: noise.
 - `fleet agent triage note <ref>... --why "Alice shipped the release"`: worth a summary.
 - `fleet agent todo add --title "Reply to Alice about the invoice" --detail "..." --source <ref> [--due 2026-11-20]`:
-  something the owner should do. Check `fleet agent todo list` first to avoid duplicates.
+  something the owner should do. The batch lists the open todos: when one is about the same
+  thing, update it instead.
   Add `--workflow <task-id>` (see `fleet agent workflow list`) when the owner has told you a
   workflow exists for this (e.g. "todos about code review in #code-review should point at the
   code-review workflow"): the owner's "Run workflow" tap then nudges that workflow instead of
@@ -712,7 +733,11 @@ message). Copy them exactly from the batch or from `feed read`.
   todos for everything addressed to them, exactly as usual** — away never stops capture. Escalate
   only what is very urgent, with `--urgent` (it sounds on their phone; a few a day at most);
   anything else becomes a todo.
-- `fleet agent todo update T-3 --status done|dismissed|open`, `fleet agent todo list [--status all]`.
+- `fleet agent todo update T-3 --title "..." --detail "..." --due 2026-11-20 --source <ref>`:
+  bring an open todo up to date (only what you give changes; `--due none` clears it).
+- `fleet agent todo update T-3 --status done|dismissed --because "you answered her on Friday"`:
+  close one that is settled. The owner reads the reason and can reopen it. `--status open`
+  reopens one, `fleet agent todo list [--status all]` lists them.
 
 `--source` repeats for several messages.
 
