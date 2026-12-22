@@ -1083,7 +1083,7 @@ async fn card(o: &Arc<Orchestrator>, args: &Value) -> Result<String> {
         );
         let answers = opt["answers"]
             .as_object()
-            .context("an option needs its answers: {\"Q-12\": \"approve\"}")?;
+            .context("an option needs its answers, a line per request: \"Q-12: approve\"")?;
         let mut normalised = serde_json::Map::new();
         for (q, spec) in answers {
             let id = parse(q)?;

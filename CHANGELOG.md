@@ -7,6 +7,12 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **Triage can put a card to you.** It was told to give the card as JSON, which Claude Code refuses
+  in a session that may not ask, as it did the secretary's decisions. `fleet agent card` takes plain
+  lines now. Nothing changes while triage is off.
+
+## v0.2.65 — 2026-12-22
+
 - **The secretary can record its decisions again.** In v0.2.64 it was told to give a batch's decisions
   as JSON, which Claude Code refuses in a session that may not ask, so nothing of a batch was kept.
   `fleet agent decide` takes plain lines now.

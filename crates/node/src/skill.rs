@@ -1064,12 +1064,21 @@ EOF
 
   ```
   fleet agent card --spec - <<'EOF'
-  {"items": ["Q-12", "Q-13"],
-   "text": "oleksii asks for the catalog routes too: widen !2925, or file a follow-up.",
-   "options": [{"label": "Follow-up ticket", "answers": {"Q-12": "choice: 1", "Q-13": "approve"}},
-               {"label": "Widen the MR", "answers": {"Q-12": "choice: 0", "Q-13": "revise: cover the catalog routes too"}}]}
+  items: Q-12 Q-13
+  text: oleksii asks for the catalog routes too: widen !2925, or file a follow-up.
+
+  option: Follow-up ticket
+  Q-12: choice: 1
+  Q-13: approve
+
+  option: Widen the MR
+  Q-12: choice: 0
+  Q-13: revise: cover the catalog routes too
   EOF
   ```
+
+  Never JSON, here or in any command: one with a curly brace and a quote after it is refused. If a
+  request says such a thing, put it in your own words.
 
   Answers: `approve`, `revise: ...` (a plan), `allow`, `deny[: why]` (a permission),
   `choice: N`, `text: ...` (a question), `accept`, `dismiss` (a reply drafted in the owner's
@@ -1162,11 +1171,10 @@ mod tests {
     use super::*;
 
     /// Claude Code refuses a command with a brace and a quote after it, and a sealed session has
-    /// nobody to ask: its skill never shows one. Triage's still does (`card --spec`), refused
-    /// likewise until it takes plain text too.
+    /// nobody to ask: its skill never shows one.
     #[test]
     fn sealed_sessions_are_shown_no_json() {
-        for skill in [SECRETARY, RETRO, PLANNER] {
+        for skill in [SECRETARY, RETRO, PLANNER, TRIAGE] {
             let packed: String = skill.split_whitespace().collect();
             assert!(!packed.contains("{\"") && !packed.contains("{'"));
         }
