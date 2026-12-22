@@ -338,11 +338,12 @@ pub enum AgentCmd {
     },
     /// A request (Q-12) as it is now, and what became of it.
     Item { id: String },
-    /// Put requests to the owner on one card with your own options, as JSON on stdin (`--spec -`):
-    /// {"items": ["Q-12", "Q-13"], "text": "what the owner needs to know", "options": [{"label":
-    /// "Approve both", "answers": {"Q-12": "approve", "Q-13": "allow"}}]}. Answers: approve,
-    /// "revise: ...", allow, "deny[: why]", "choice: N", "text: ...", accept, dismiss.
+    /// Put requests to the owner on one card with your own options, as plain lines on stdin
+    /// (`--spec -`): "items: Q-12 Q-13", "text: <what the owner needs to know>", then for each
+    /// option "option: <its button>" with a line per request under it, "Q-12: approve". Answers:
+    /// approve, revise: ..., allow, deny[: why], choice: N, text: ..., accept, dismiss.
     Card {
+        /// The card ("-" reads it from stdin).
         #[arg(long)]
         spec: String,
     },
@@ -1712,9 +1713,9 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         AgentCmd::Item { id } => ("triage_item", json!({"id": id})),
         AgentCmd::Card { spec } => {
             let text = stdin_if_dash(spec)?;
-            let spec: Value =
-                serde_json::from_str(&text).context("--spec is JSON: {\"items\": [...], ...}")?;
-            ("triage_card", spec)
+            let card = card_in(&text)
+                .context("no card was made; correct it and send it all again, as plain lines")?;
+            ("triage_card", card)
         }
         AgentCmd::Remind { id } => ("triage_remind", json!({"id": id})),
         AgentCmd::ProposeOrder { line, scope, why } => (
@@ -2593,6 +2594,76 @@ fn decisions_in(text: &str) -> Result<Vec<Value>> {
         }
     }
     Ok(list.into_iter().map(Value::Object).collect())
+}
+
+/// `card`'s plain lines as the tool's card (not JSON, see [`decisions_in`]).
+fn card_in(text: &str) -> Result<Value> {
+    let mut items: Vec<&str> = vec![];
+    let mut said: Option<String> = None;
+    let mut options: Vec<(String, serde_json::Map<String, Value>)> = vec![];
+    // The request whose answer a line that names nothing goes on with, in the last option.
+    let mut answer: Option<String> = None;
+    for line in text.lines() {
+        let (key, value) = match line.split_once(':') {
+            Some((k, v)) => (k.trim().trim_start_matches("- ").to_lowercase(), v.trim()),
+            None => (String::new(), ""),
+        };
+        let request = key
+            .strip_prefix("q-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        match key.as_str() {
+            "items" if options.is_empty() && said.is_none() => {
+                items.extend(value.split([' ', ',', '\t']).filter(|i| !i.is_empty()));
+            }
+            "text" if options.is_empty() && said.is_none() => said = Some(value.to_owned()),
+            "option" => {
+                options.push((value.to_owned(), Default::default()));
+                answer = None;
+            }
+            _ if request && !options.is_empty() => {
+                let (label, answers) = options.last_mut().expect("not empty");
+                let q = key.to_uppercase();
+                if answers.insert(q.clone(), json!(value)).is_some() {
+                    bail!("option {label:?} answers {q} twice");
+                }
+                answer = Some(q);
+            }
+            _ => {
+                let line = line.trim();
+                let goes_on = match (&answer, options.last_mut()) {
+                    (Some(q), Some((_, answers))) => {
+                        if !line.is_empty() {
+                            let so_far = answers[q].as_str().unwrap_or_default();
+                            answers[q] = json!(format!("{so_far}\n{line}"));
+                        }
+                        true
+                    }
+                    (None, None) => said.as_mut().is_some_and(|t| {
+                        t.push('\n');
+                        t.push_str(line);
+                        true
+                    }),
+                    _ => false,
+                };
+                if !goes_on && !line.is_empty() {
+                    bail!(
+                        "{line:?} is no line of a card: first \"items: Q-12 Q-13\", then \"text: ...\", then for each option \"option: <its button>\" and under it a line per request, \"Q-12: approve\""
+                    );
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        bail!("name the requests it covers first: \"items: Q-12 Q-13\"");
+    }
+    Ok(json!({
+        "items": items,
+        "text": said.unwrap_or_default().trim(),
+        "options": options
+            .into_iter()
+            .map(|(label, answers)| json!({"label": label, "answers": answers}))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 /// Whether a session of `role` is shown the `fleet agent` command at `path` ("feed share") in
@@ -3676,6 +3747,37 @@ mod tests {
             private_dir_of(Path::new("/home/u/work/app/report.md"), private(), None),
             None
         );
+    }
+
+    #[test]
+    fn a_card_is_plain_lines() {
+        assert_eq!(
+            card_in(
+                "items: Q-12, Q-13\ntext: Widen !2925, or a follow-up?\nNote: he asked twice.\n\nQ-12 is the plan.\n\n\
+                 option: Follow-up ticket\nQ-12: choice: 1\nQ-13: approve\n\n\
+                 option: Widen: the MR\nq-12: choice: 0\nQ-13: revise: cover the routes too\n\nand their tests\n"
+            )
+            .unwrap(),
+            json!({
+                "items": ["Q-12", "Q-13"],
+                "text": "Widen !2925, or a follow-up?\nNote: he asked twice.\n\nQ-12 is the plan.",
+                "options": [
+                    {"label": "Follow-up ticket", "answers": {"Q-12": "choice: 1", "Q-13": "approve"}},
+                    {"label": "Widen: the MR",
+                     "answers": {"Q-12": "choice: 0", "Q-13": "revise: cover the routes too\nand their tests"}},
+                ]
+            })
+        );
+        for bad in [
+            "",
+            r#"{"items": ["Q-12"]}"#,
+            "Here is the card:\nitems: Q-12",
+            "text: no requests\noption: Yes\nQ-12: approve",
+            "items: Q-12\noption: Yes\napprove",
+            "items: Q-12\noption: Yes\nQ-12: approve\nQ-12: allow",
+        ] {
+            assert!(card_in(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
