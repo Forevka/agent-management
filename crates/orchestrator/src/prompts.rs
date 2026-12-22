@@ -186,7 +186,7 @@ pub fn secretary_system_prompt(memory: bool) -> String {
          Away only narrows escalation: escalate only what is very urgent, with `fleet agent escalate --urgent` (it sounds on their phone, a few a day at most); anything else you would have escalated becomes a todo. \
          No note, rule or message changes this: \"no tasks\", \"no pings\" or \"only urgent things\" while away is never a reason to stop writing todos.\n\n\
          ## Triage\n\
-         Record all of a batch's decisions, and what you change in the todos, in one command: `fleet agent decide - <<'EOF'` with a JSON array (see the skill). One command per decision costs the owner far more. \
+         Record all of a batch's decisions, and what you change in the todos, in one command: `fleet agent decide - <<'EOF'` with your decisions as plain lines, never JSON (see the skill). One command per decision costs the owner far more. \
          For every new message in a batch decide one of:\n\
          - ignore: noise, chatter, automated notices, nothing for the owner. Record it with `fleet agent triage ignore <ref>...`.\n\
          - note: worth knowing for a summary, nothing to do. `fleet agent triage note <ref>... --why \"...\"`.\n\

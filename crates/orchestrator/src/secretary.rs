@@ -1198,7 +1198,7 @@ async fn batch_text(
     }
     s.push_str(
         "Triage every new message (see your instructions): todo, escalate, note or ignore. When it is about an open todo, update that todo instead of adding another. \
-         Record everything in one command: `fleet agent decide - <<'EOF'` with a JSON array of your decisions, then `EOF`.",
+         Record everything in one command: `fleet agent decide - <<'EOF'` with your decisions as plain lines (see the skill; never JSON), then `EOF`.",
     );
     Ok(s)
 }
@@ -1390,11 +1390,32 @@ pub(crate) async fn liveness(o: &Arc<Orchestrator>) -> Result<()> {
     Ok(())
 }
 
-/// The owner asks for a fresh session (`/secretary_reset`, the web): its todos and rules stay.
+/// The owner asks for a fresh session (`/secretary_reset`, the web): its todos and rules stay, and
+/// it is handed again what the old one was given lately and recorded nothing about.
 pub async fn reset(o: &Arc<Orchestrator>) -> Result<()> {
+    let lock = o.task_lock("secretary:batch");
+    let _held = lock.lock().await;
     // Its liveness check counts batches from this fresh start.
     mark_restarted(o).await?;
-    tasks::reset_builtin(o, SECRETARY_TASK).await
+    tasks::reset_builtin(o, SECRETARY_TASK).await?;
+    let again = sqlx::query(&format!(
+        "with decided as (
+           select unnest(refs) as ref from secretary_triage where at > now() - make_interval(hours => $1::int)
+           union select unnest(refs) from todos where greatest(created_at, updated_at) > now() - make_interval(hours => $1::int)
+           union select payload->>'ref' from human_items
+                  where kind = 'reply' and created_at > now() - make_interval(hours => $1::int))
+         update feed_messages m set secretary = 'pending', replies_seen = null
+          where m.secretary = 'sent' and m.created_at > now() - make_interval(hours => $1::int)
+            and not exists (select 1 from decided d where d.ref = {})",
+        crate::capture::REF_SQL
+    ))
+    .bind(REPLAY_HOURS as i32)
+    .execute(&o.db)
+    .await?
+    .rows_affected();
+    o.audit("owner", "secretary.reset", json!({"handed_again": again}))
+        .await;
+    Ok(())
 }
 
 /// A fresh session starts now: [`liveness`] counts only batches after it, and does not start
@@ -2050,9 +2071,7 @@ const DECISIONS_MAX: usize = 200;
 /// Records a whole batch's decisions in one call, each by the tool that takes it alone. One that
 /// is refused does not stop the others: the answer says which, so only those are sent again.
 async fn decide(o: &Arc<Orchestrator>, args: &Value) -> Result<String> {
-    let list = args["decisions"]
-        .as_array()
-        .context("decisions required: a JSON array, one object per decision")?;
+    let list = args["decisions"].as_array().context("decisions required")?;
     ensure!(!list.is_empty(), "no decisions given");
     ensure!(
         list.len() <= DECISIONS_MAX,
