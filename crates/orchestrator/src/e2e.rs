@@ -18007,7 +18007,18 @@ async fn secretary_context_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: 
         "{}",
         last[0]
     );
+    // A fresh session from the web, as with /secretary_reset; its todos stay.
+    api_post(o, "/api/inbox", json!({"op": "reset"})).await;
+    let session: Option<String> =
+        sqlx::query_scalar("select session_id from tasks where id = 'secretary'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(session, None);
+    assert_eq!(todo(kept).await.status, "open");
     for q in [
+        // The flows after this one start with no fresh start on record.
+        "delete from kv where key = 'secretary_restarted_at'",
         "delete from todos where title like '%Hanna%'",
         "delete from feed_messages where channel_id in ('D-han', 'D-ivo')",
     ] {

@@ -606,7 +606,7 @@ impl Config {
         // node happens to have, so the same task could run on different models on two machines,
         // and the fleet would have no way to say which. Pinned here, overridable per agent and
         // per task as before.
-        let model = std::env::var("FLEET_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into());
+        let model = std::env::var("FLEET_MODEL").unwrap_or_else(|_| "claude-opus-5-6".into());
         crate::model::check_model_value("FLEET_MODEL", model.trim()).context(
             "FLEET_MODEL must be a Claude model name (an alias, an id, a Vertex or Bedrock id)",
         )?;

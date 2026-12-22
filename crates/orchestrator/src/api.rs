@@ -2220,6 +2220,13 @@ async fn inbox_act(State(o): State<O>, h: HeaderMap, Json(a): Json<Act>) -> Api 
             crate::inbox_context::set_batching(&o, to).await?;
             Ok(Json(json!({"done": "saved"})))
         }
+        // The same as /secretary_reset.
+        "reset" => {
+            secretary::reset(&o).await?;
+            Ok(Json(
+                json!({"done": "the secretary starts a fresh session with its next batch"}),
+            ))
+        }
         other => Err(ApiError(
             StatusCode::BAD_REQUEST,
             format!("unknown operation {other:?}"),

@@ -1390,6 +1390,13 @@ pub(crate) async fn liveness(o: &Arc<Orchestrator>) -> Result<()> {
     Ok(())
 }
 
+/// The owner asks for a fresh session (`/secretary_reset`, the web): its todos and rules stay.
+pub async fn reset(o: &Arc<Orchestrator>) -> Result<()> {
+    // Its liveness check counts batches from this fresh start.
+    mark_restarted(o).await?;
+    tasks::reset_builtin(o, SECRETARY_TASK).await
+}
+
 /// A fresh session starts now: [`liveness`] counts only batches after it, and does not start
 /// another for a while. The owner's /secretary_reset says so too.
 pub(crate) async fn mark_restarted(o: &Orchestrator) -> Result<()> {

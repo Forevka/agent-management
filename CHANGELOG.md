@@ -28,12 +28,16 @@ below is one release. How to add to this file is in `CLAUDE.md`
   - It records a whole batch's decisions in one command (`fleet agent decide`).
 - **Its session is compacted** at `FLEET_SECRETARY_COMPACT_AT_TOKENS` (150000; 0 turns it off), as
   the brain's is at its own size. It was never compacted before.
+- **Fresh session** for the secretary on the web too (Inbox → Settings), the same as
+  `/secretary_reset`.
+- `FLEET_MODEL` defaults to `claude-opus-5-6` (was `claude-opus-5-5`); a value set in `.env` stays.
+  Each node needs a Claude Code that knows the model: run `claude update` there.
 - The capture check no longer flags a day on which you answered your messages yourself, or old todos
   took the new ones in.
 - Migration `0056_secretary_context.sql`: four nullable columns on `todos`, one on `feed_messages`
   and an index there; no existing row is changed.
-- **To do once:** when the node that runs the secretary has updated, send `/secretary_reset`, so it
-  starts without its old history. Until that node has updated, the secretary gets its batches
+- **To do once:** when the node that runs the secretary has updated, send `/secretary_reset` (or press
+  Fresh session), so it starts without its old history. Until that node has updated, the secretary gets its batches
   without the open todos.
 
 ## v0.2.63 — 2026-12-18

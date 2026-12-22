@@ -853,9 +853,7 @@ async fn command(
             "The orchestrator brain will start a fresh session on your next message.".into()
         }
         "/secretary_reset" => {
-            // Its liveness check counts batches from this fresh start.
-            crate::secretary::mark_restarted(o).await?;
-            tasks::reset_builtin(o, crate::model::SECRETARY_TASK).await?;
+            crate::secretary::reset(o).await?;
             "The secretary will start a fresh session with its next batch or your next message in the Inbox (its todos and rules stay).".into()
         }
         "/triage_reset" => {
