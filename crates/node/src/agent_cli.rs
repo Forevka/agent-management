@@ -435,11 +435,12 @@ pub enum AgentCmd {
     #[command(subcommand)]
     Feature(FeatureCmd),
     // Secretary only.
-    /// Record a whole batch's decisions at once: a JSON array, one object per decision, each with
-    /// "do": ignore or note (refs, why), todo (title, detail, refs, due, workflow), update (id,
-    /// status with because, title, detail, due, refs) or escalate (summary, refs, urgent).
+    /// Record a whole batch's decisions at once, as plain lines: a decision starts with "ignore: <why>",
+    /// "note: <why>", "todo: <title>", "update: T-3" or "escalate: <summary>", with a "name: value" line
+    /// for each of its fields under it: refs (all), detail, due, workflow (todo), title, detail, due,
+    /// status with because (update), urgent (escalate). A blank line between decisions.
     Decide {
-        /// The array ("-" reads it from stdin).
+        /// The decisions ("-" reads them from stdin).
         #[arg(default_value = "-")]
         decisions: String,
     },
@@ -1877,13 +1878,10 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         }
         AgentCmd::Decide { decisions } => {
             let text = stdin_if_dash(decisions)?;
-            let list: Value = serde_json::from_str(text.trim()).context(
-                "not valid JSON: give one array, [{\"do\": \"ignore\", \"refs\": [\"...\"], \"why\": \"...\"}, ...]",
-            )?;
-            if !list.is_array() {
-                bail!("give one JSON array with an object per decision");
-            }
-            ("decide", json!({"decisions": list}))
+            (
+                "decide",
+                json!({"decisions": decisions_in(&text).context("nothing was recorded; correct it and send it all again, with only decisions in it")?}),
+            )
         }
         AgentCmd::Escalate {
             summary,
@@ -2476,6 +2474,125 @@ pub fn help_role(
     }
     let agent = args.get(1).is_some_and(|a| a == "agent");
     (agent && !has_token && in_claude_code).then(|| SESSION_ROLE.to_owned())
+}
+
+/// `decide`'s plain lines as the tool's decisions. Not JSON: Claude Code refuses a command with a
+/// brace and a quote after it, in a heredoc too, whatever the session allows (2.1.326, 2.1.355),
+/// and a sealed session has nobody to ask.
+fn decisions_in(text: &str) -> Result<Vec<Value>> {
+    const FIELDS: [&str; 10] = [
+        "refs", "why", "title", "detail", "due", "workflow", "status", "because", "summary",
+        "urgent",
+    ];
+    let mut list: Vec<serde_json::Map<String, Value>> = vec![];
+    // The field a line that names none goes on with.
+    let mut field = String::new();
+    for line in text.lines() {
+        let named = line.split_once(':').map(|(k, v)| {
+            let k = k.trim().trim_start_matches("- ").to_lowercase();
+            let k = match k.as_str() {
+                "ref" | "source" | "sources" => "refs".to_owned(),
+                _ => k,
+            };
+            (k, v.trim())
+        });
+        let starts = |k: &str| match k {
+            "ignore" | "note" => Some("why"),
+            "todo" => Some("title"),
+            "update" => Some("id"),
+            "escalate" => Some("summary"),
+            _ => None,
+        };
+        if let Some((k, v)) = &named
+            && let Some(first) = starts(k)
+        {
+            list.push(serde_json::Map::from_iter([("do".to_owned(), json!(k))]));
+            field = first.to_owned();
+            if !v.is_empty() {
+                list.last_mut()
+                    .expect("just added")
+                    .insert(field.clone(), json!(v));
+            }
+            continue;
+        }
+        let Some(d) = list.last_mut() else {
+            if line.trim().is_empty() {
+                continue;
+            }
+            bail!(
+                "a decision starts with \"ignore:\", \"note:\", \"todo:\", \"update:\" or \"escalate:\", not {line:?}"
+            );
+        };
+        let value = match named {
+            Some((k, v)) if FIELDS.contains(&k.as_str()) => {
+                if k != "refs" && d.contains_key(&k) {
+                    bail!(
+                        "two \"{k}:\" lines in one decision; start the next one with what it does"
+                    );
+                }
+                field = k;
+                v
+            }
+            _ => line.trim(),
+        };
+        match field.as_str() {
+            "refs" => {
+                let refs = d.entry("refs").or_insert_with(|| json!([]));
+                for r in value
+                    .split([' ', ',', '\t'])
+                    .filter(|r| !matches!(*r, "" | "-" | "*"))
+                {
+                    if r.matches(':').count() < 2 {
+                        bail!("{r:?} is not a message ref (source:conversation:message)");
+                    }
+                    refs.as_array_mut().expect("made above").push(json!(r));
+                }
+            }
+            "urgent" => {
+                let urgent = match value.trim_end_matches('.').to_lowercase().as_str() {
+                    "" => continue,
+                    "yes" | "true" => true,
+                    "no" | "false" => false,
+                    _ => bail!("\"urgent:\" is yes or no, not {value:?}"),
+                };
+                d.insert("urgent".into(), json!(urgent));
+            }
+            _ => {
+                let said = d.get(&field).and_then(Value::as_str).unwrap_or_default();
+                let said = if said.is_empty() {
+                    value.to_owned()
+                } else {
+                    format!("{said}\n{value}")
+                };
+                d.insert(field.clone(), json!(said));
+            }
+        }
+    }
+    if list.is_empty() {
+        bail!("no decisions given");
+    }
+    for d in &mut list {
+        // Most likely a line of the text before it that began with "Note:", which took its refs.
+        if d["do"] != "update"
+            && d.get("refs")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            let first = ["title", "why", "summary"].iter().find_map(|k| d.get(*k));
+            bail!(
+                "\"{}: {}\" has no refs. Every decision but an update names its messages, and a line that begins with \"note:\", \"todo:\" and the like starts a decision of its own",
+                d["do"].as_str().unwrap_or_default(),
+                first.and_then(Value::as_str).unwrap_or_default()
+            );
+        }
+        // The blank line before the next decision is nobody's text.
+        for v in d.values_mut() {
+            if let Value::String(s) = v {
+                *s = s.trim().to_owned();
+            }
+        }
+    }
+    Ok(list.into_iter().map(Value::Object).collect())
 }
 
 /// Whether a session of `role` is shown the `fleet agent` command at `path` ("feed share") in
@@ -4005,14 +4122,35 @@ mod tests {
         assert_eq!(
             call(&[
                 "decide",
-                r#"[{"do": "ignore", "refs": ["s:c:1"], "why": "bots"}]"#
+                "ignore: bots\nrefs: s:c:1 s:c:2\n\n\
+                 todo: Reply to Ann: the invoice\ndetail: She asks twice.\n\nNote the date: Friday.\nrefs: s:d:3\ns:d:4\ndue: 2026-12-25\n\n\
+                 update: T-9\nstatus: done\nbecause: you sent it\n\
+                 update: T-3\ndetail:\n\n\
+                 escalate: Outage\nsource:\n- s:c:5\nurgent: Yes\n\n\
+                 note:\nrefs: s:c:6"
             ]),
             (
                 "decide",
-                json!({"decisions": [{"do": "ignore", "refs": ["s:c:1"], "why": "bots"}]})
+                json!({"decisions": [
+                    {"do": "ignore", "why": "bots", "refs": ["s:c:1", "s:c:2"]},
+                    {"do": "todo", "title": "Reply to Ann: the invoice",
+                     "detail": "She asks twice.\n\nNote the date: Friday.", "refs": ["s:d:3", "s:d:4"], "due": "2026-12-25"},
+                    {"do": "update", "id": "T-9", "status": "done", "because": "you sent it"},
+                    {"do": "update", "id": "T-3", "detail": ""},
+                    {"do": "escalate", "summary": "Outage", "refs": ["s:c:5"], "urgent": true},
+                    {"do": "note", "refs": ["s:c:6"]},
+                ]})
             )
         );
-        for bad in ["not json", r#"{"do": "ignore"}"#] {
+        for bad in [
+            "",
+            "Here are my decisions",
+            r#"[{"do": "ignore"}]"#,
+            "ignore: x\nrefs: the first one",
+            "todo: Reply to Ann\ndetail: She asks twice.\nNote: by Friday.\nrefs: s:d:3",
+            "escalate: x\nrefs: s:c:5\nurgent: soon",
+            "todo: x\ndue: 2026-12-25\ndue: 2026-12-26",
+        ] {
             let c = T::try_parse_from(["t", "decide", bad]).unwrap();
             assert!(to_call(c.cmd).is_err(), "{bad}");
         }

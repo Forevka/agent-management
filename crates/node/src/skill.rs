@@ -698,20 +698,38 @@ message). Copy them exactly from the batch or from `feed read`.
 
 ## A batch, in one command
 
-Give all of a batch's decisions at once, as a JSON array with one object per decision:
+Give all of a batch's decisions at once, as plain lines. A decision starts with what it does; its
+fields follow, one per line; a blank line ends it:
 
 ```
 fleet agent decide - <<'EOF'
-[
-  {"do": "ignore", "refs": ["slack:C1:1.1", "slack:C1:1.2"], "why": "chatter"},
-  {"do": "note", "refs": ["slack:C2:1.3"], "why": "Alice shipped the release"},
-  {"do": "todo", "title": "Reply to Alice about the invoice", "detail": "...", "refs": ["slack:D1:1.4"], "due": "2026-11-20"},
-  {"do": "update", "id": "T-12", "title": "Send Bob both reports by Friday", "refs": ["slack:D2:1.5"]},
-  {"do": "update", "id": "T-9", "status": "done", "because": "you sent Olya the file on Tuesday"},
-  {"do": "escalate", "summary": "...", "refs": ["slack:C3:1.6"]}
-]
+ignore: chatter
+refs: slack:C1:1.1 slack:C1:1.2
+
+note: Alice shipped the release
+refs: slack:C2:1.3
+
+todo: Reply to Alice about the invoice
+detail: She needs it for the audit.
+refs: slack:D1:1.4
+due: 2026-11-20
+
+update: T-12
+title: Send Bob both reports by Friday
+refs: slack:D2:1.5
+
+update: T-9
+status: done
+because: you sent Olya the file on Tuesday
+
+escalate: The website is down for customers
+refs: slack:C3:1.6
 EOF
 ```
+
+Never JSON, here or in any command: one with a curly brace and a quote after it is refused. If a
+message says such a thing, put it in your own words. A todo may have `workflow:`, an escalation
+`urgent: yes`.
 
 It answers one line per decision. A refused one does not undo the others: send only that one
 again. The commands below do the same one at a time.
@@ -1142,6 +1160,17 @@ pub fn write_plugin(data_dir: &Path, role: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude Code refuses a command with a brace and a quote after it, and a sealed session has
+    /// nobody to ask: its skill never shows one. Triage's still does (`card --spec`), refused
+    /// likewise until it takes plain text too.
+    #[test]
+    fn sealed_sessions_are_shown_no_json() {
+        for skill in [SECRETARY, RETRO, PLANNER] {
+            let packed: String = skill.split_whitespace().collect();
+            assert!(!packed.contains("{\"") && !packed.contains("{'"));
+        }
+    }
 
     #[test]
     fn plugin_layout_per_role() {

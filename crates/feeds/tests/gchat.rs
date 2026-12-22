@@ -429,6 +429,7 @@ async fn the_owner_is_recognised_from_direct_messages_without_token_info() {
         refresh_token: "r3fresh".into(),
         token_uri: format!("{}/token", server.uri()),
     };
+    let src_creds = creds.clone();
     let mut src = GChatSource::new(creds)
         .with_endpoints(&server.uri(), &format!("{}/tokeninfo", server.uri()))
         .with_request_gap(Duration::ZERO);
@@ -452,19 +453,29 @@ async fn the_owner_is_recognised_from_direct_messages_without_token_info() {
     );
     // Direct messages are not threaded: no thread id.
     assert!(msgs.iter().all(|m| m.thread_id.is_none()));
-    // The residual limitation this in-band path still has: these two direct-message spaces
-    // appeared only after the first poll (an empty `spaces.list` at cold start, so there was
-    // nothing for `bootstrap_owner_from_dms` to learn from), so the owner is recognised only
-    // once DM2's own message is reached, mid-poll; DM1's owner message, processed earlier in
-    // the same poll, is stamped `from_owner: false`. A cold start where the direct-message
-    // spaces already exist does not have this gap (see
-    // `the_owner_is_learned_from_direct_messages_before_any_message_is_delivered`).
-    let by_id = |id: &str| msgs.iter().find(|m| m.id == id).unwrap();
-    assert!(!by_id("spaces/DM1/messages/b").from_owner, "the known gap");
-    assert!(
-        by_id("spaces/DM2/messages/b").from_owner,
-        "owner known by now"
-    );
+    // Known before the first of them is delivered, though these spaces appeared only after the
+    // first poll.
+    let owners = |msgs: &[fleet_feeds::FeedMessage]| {
+        let mut ids: Vec<String> = msgs
+            .iter()
+            .filter(|m| m.from_owner)
+            .map(|m| m.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let theirs = ["spaces/DM1/messages/b", "spaces/DM2/messages/b"];
+    assert_eq!(owners(&msgs), theirs);
+
+    // A restart goes on from its cursor, which does not say who the owner is: they are found
+    // again before anything is delivered.
+    let mut cursor = src.cursor();
+    cursor["spaces"] = json!({});
+    let mut again = GChatSource::new(src_creds)
+        .with_endpoints(&server.uri(), &format!("{}/tokeninfo", server.uri()))
+        .with_request_gap(Duration::ZERO);
+    again.restore_cursor(cursor);
+    assert_eq!(owners(&again.poll().await.unwrap()), theirs);
 }
 
 #[tokio::test]
@@ -498,8 +509,7 @@ async fn the_owner_is_learned_from_direct_messages_before_any_message_is_deliver
         ]})))
         .mount(&server)
         .await;
-    // Each space's single most recent message, as `pageSize=1&orderBy=createTime desc` returns
-    // it. users/111 (the owner) is the latest sender in DM2 and DM3: the second of those is
+    // Each space's latest message, as `orderBy=createTime desc` returns it. users/111 (the owner) is the latest sender in DM2 and DM3: the second of those is
     // what resolves the owner, so DM4 must never be queried.
     for (dm, sender_id, name) in [
         ("DM1", "users/222", "Bob"),
@@ -508,7 +518,7 @@ async fn the_owner_is_learned_from_direct_messages_before_any_message_is_deliver
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/v1/spaces/{dm}/messages")))
-            .and(query_param("pageSize", "1"))
+            .and(query_param("pageSize", "20"))
             .and(query_param("orderBy", "createTime desc"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"messages": [
                 {"name": format!("spaces/{dm}/messages/latest"), "createTime": at(-50),

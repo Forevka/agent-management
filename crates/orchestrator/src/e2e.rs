@@ -18007,8 +18007,67 @@ async fn secretary_context_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: 
         "{}",
         last[0]
     );
-    // A fresh session from the web, as with /secretary_reset; its todos stay.
+    // A fresh session from the web, as with /secretary_reset; its todos stay, and it gets again
+    // what nothing was recorded about.
+    let given = |id: &'static str, refs: &'static str| async move {
+        sqlx::query(
+            "insert into feed_messages (source, channel_id, msg_id, author, text, ts, secretary)
+             values ('memchat', 'D-ivo', $1, 'Ivo', 'reset-probe', extract(epoch from now()), 'sent')",
+        )
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query("insert into secretary_triage (refs, decision, note) values (array[$1], 'note', 'reset-probe')")
+            .bind(refs)
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    given("lost", "memchat:D-ivo:other").await;
+    given("noted", "memchat:D-ivo:noted").await;
+    // The owner's own, from an account the feed did not recognise then, and does now.
+    given("own", "memchat:D-ivo:other").await;
+    for q in [
+        "update feed_messages set author_id = 'U-ownprobe' where text = 'reset-probe' and msg_id = 'own'",
+        "insert into feed_messages (source, channel_id, msg_id, author, author_id, text, ts, from_owner)
+         values ('memchat', 'D-ivo', 'own-2', 'Owner', 'U-ownprobe', 'mine', extract(epoch from now()), true)",
+        "update todos set evidence_id = 1 where status = 'open'",
+    ] {
+        sqlx::query(q).execute(db).await.unwrap();
+    }
+    let earlier: Vec<i64> = sqlx::query_scalar(
+        "select id from feed_messages where secretary = 'sent' and text <> 'reset-probe'",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
     api_post(o, "/api/inbox", json!({"op": "reset"})).await;
+    let states: Vec<(String, String)> = sqlx::query_as(
+        "select msg_id, secretary from feed_messages where text = 'reset-probe' order by msg_id",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        states,
+        [
+            ("lost".to_owned(), "pending".to_owned()),
+            ("noted".to_owned(), "sent".to_owned()),
+            ("own".to_owned(), "sent".to_owned())
+        ]
+    );
+    assert_eq!(
+        todo(kept).await.evidence_id,
+        None,
+        "what they wrote about it is shown again"
+    );
+    // The other flows' messages are not the later ones' business.
+    sqlx::query("update feed_messages set secretary = 'sent' where id = any($1)")
+        .bind(&earlier)
+        .execute(db)
+        .await
+        .unwrap();
     let session: Option<String> =
         sqlx::query_scalar("select session_id from tasks where id = 'secretary'")
             .fetch_one(db)
@@ -18019,6 +18078,7 @@ async fn secretary_context_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: 
     for q in [
         // The flows after this one start with no fresh start on record.
         "delete from kv where key = 'secretary_restarted_at'",
+        "delete from secretary_triage where note = 'reset-probe'",
         "delete from todos where title like '%Hanna%'",
         "delete from feed_messages where channel_id in ('D-han', 'D-ivo')",
     ] {

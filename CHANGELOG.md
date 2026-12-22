@@ -7,6 +7,18 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **The secretary can record its decisions again.** In v0.2.64 it was told to give a batch's decisions
+  as JSON, which Claude Code refuses in a session that may not ask, so nothing of a batch was kept.
+  `fleet agent decide` takes plain lines now.
+- **Fresh session** (Inbox → Settings, `/secretary_reset`) hands the new session again what the old
+  one was given in the last 48 hours and recorded nothing about.
+- **Google Chat knows your messages as yours after a restart too.** With a token that does not name
+  its account, the fleet forgot who you are at each start and took your own messages for someone
+  else's. It now looks through your latest direct messages at every start.
+- **To do once:** press Fresh session when the node that runs the secretary has updated.
+
+## v0.2.64 — 2026-12-22
+
 - **The secretary sees what you dealt with yourself.** Your own messages never reached it, so a
   todo you had settled in Slack or Google Chat stayed at the top of every digest.
   - Each batch now carries the last messages of its conversations, yours marked as yours, and a
