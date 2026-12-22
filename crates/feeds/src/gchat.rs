@@ -46,6 +46,9 @@ use crate::{
     Replier, Source,
 };
 
+/// How often a start tries to read the direct messages for the owner, when some cannot be read.
+const OWNER_LOOKS: u8 = 5;
+
 /// The Chat API root.
 pub const DEFAULT_BASE_URL: &str = "https://chat.googleapis.com";
 /// Google's token-info endpoint, used once to learn the owner's account id.
@@ -547,8 +550,8 @@ pub struct GChatSource {
     page_size: u32,
     max_pages_per_space: usize,
     owner_checked: bool,
-    /// Whether the direct messages were looked through for the owner since the start.
-    owner_sought: bool,
+    /// How many more times the direct messages may be looked through for the owner.
+    owner_looks: u8,
     rate_limited_until: Option<Instant>,
     last_errors: Vec<(String, FeedError)>,
 }
@@ -594,7 +597,7 @@ impl GChatSource {
             page_size: 100,
             max_pages_per_space: 10,
             owner_checked: false,
-            owner_sought: false,
+            owner_looks: OWNER_LOOKS,
             rate_limited_until: None,
             last_errors: Vec::new(),
         }
@@ -689,10 +692,9 @@ impl GChatSource {
         Ok(())
     }
 
-    /// The senders of a direct-message space's latest messages; none if the fetch fails (logged:
-    /// the space is simply left for in-band learning).
-    async fn latest_senders(&self, space: &str) -> Vec<RawUser> {
-        let page: MessagePage = match self
+    /// The senders of a direct-message space's latest messages.
+    async fn latest_senders(&self, space: &str) -> Result<Vec<RawUser>, FeedError> {
+        let page: MessagePage = self
             .client
             .call(
                 reqwest::Method::GET,
@@ -700,18 +702,12 @@ impl GChatSource {
                 &[("pageSize", "20"), ("orderBy", "createTime desc")],
                 None,
             )
-            .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!(space, error = %e, "google chat: could not peek a direct message space while learning the owner");
-                return Vec::new();
-            }
-        };
-        page.messages
+            .await?;
+        Ok(page
+            .messages
             .into_iter()
             .filter_map(|v| serde_json::from_value::<RawMessage>(v).ok()?.sender)
-            .collect()
+            .collect())
     }
 
     /// Learns the owner from direct messages before a start's first message is delivered (after a
@@ -722,12 +718,13 @@ impl GChatSource {
     /// had each produced a live message after startup — mislabelling the owner's own messages
     /// as a third party's in the meantime. One extra, paced request per direct-message space
     /// (bounded: the owner cannot be in more direct-message spaces than exist), stopping as soon
-    /// as the owner is known. Once per start, and not when the owner is already known (from
-    /// token-info or `with_owner`).
+    /// as the owner is known. Once per start (a few times when a space could not be read), and
+    /// not when the owner is already known (from token-info or `with_owner`).
     async fn bootstrap_owner_from_dms(&mut self, spaces: &[RawSpace]) {
-        if self.owner_sought || self.dir.owner().is_some() {
+        if self.owner_looks == 0 || self.dir.owner().is_some() {
             return;
         }
+        let (mut looked, mut failed) = (false, false);
         for space in spaces
             .iter()
             .filter(|s| s.kind() == ConversationKind::Direct)
@@ -735,11 +732,27 @@ impl GChatSource {
             if self.dir.owner().is_some() {
                 return;
             }
-            self.owner_sought = true;
-            for sender in self.latest_senders(&space.name).await {
-                self.dir
-                    .learn(&space.name, ConversationKind::Direct, &sender);
+            looked = true;
+            match self.latest_senders(&space.name).await {
+                Ok(senders) => {
+                    for sender in senders {
+                        self.dir
+                            .learn(&space.name, ConversationKind::Direct, &sender);
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(space = space.name, error = %e, "google chat: could not peek a direct message space while learning the owner");
+                    failed = true;
+                    if matches!(e, FeedError::RateLimited(_)) {
+                        break;
+                    }
+                }
             }
+        }
+        if failed {
+            self.owner_looks -= 1;
+        } else if looked {
+            self.owner_looks = 0;
         }
     }
 

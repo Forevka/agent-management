@@ -1878,7 +1878,10 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         }
         AgentCmd::Decide { decisions } => {
             let text = stdin_if_dash(decisions)?;
-            ("decide", json!({"decisions": decisions_in(&text)?}))
+            (
+                "decide",
+                json!({"decisions": decisions_in(&text).context("nothing was recorded; correct it and send it all again, with only decisions in it")?}),
+            )
         }
         AgentCmd::Escalate {
             summary,
@@ -2473,9 +2476,6 @@ pub fn help_role(
     (agent && !has_token && in_claude_code).then(|| SESSION_ROLE.to_owned())
 }
 
-/// Whether a session of `role` is shown the `fleet agent` command at `path` ("feed share") in
-/// its help.
-///
 /// `decide`'s plain lines as the tool's decisions. Not JSON: Claude Code refuses a command with a
 /// brace and a quote after it, in a heredoc too, whatever the session allows (2.1.326, 2.1.355),
 /// and a sealed session has nobody to ask.
@@ -2538,7 +2538,10 @@ fn decisions_in(text: &str) -> Result<Vec<Value>> {
         match field.as_str() {
             "refs" => {
                 let refs = d.entry("refs").or_insert_with(|| json!([]));
-                for r in value.split([' ', ',', '\t']).filter(|r| !r.is_empty()) {
+                for r in value
+                    .split([' ', ',', '\t'])
+                    .filter(|r| !matches!(*r, "" | "-" | "*"))
+                {
                     if r.matches(':').count() < 2 {
                         bail!("{r:?} is not a message ref (source:conversation:message)");
                     }
@@ -2546,9 +2549,13 @@ fn decisions_in(text: &str) -> Result<Vec<Value>> {
                 }
             }
             "urgent" => {
-                if !value.is_empty() {
-                    d.insert("urgent".into(), json!(matches!(value, "yes" | "true")));
-                }
+                let urgent = match value.trim_end_matches('.').to_lowercase().as_str() {
+                    "" => continue,
+                    "yes" | "true" => true,
+                    "no" | "false" => false,
+                    _ => bail!("\"urgent:\" is yes or no, not {value:?}"),
+                };
+                d.insert("urgent".into(), json!(urgent));
             }
             _ => {
                 let said = d.get(&field).and_then(Value::as_str).unwrap_or_default();
@@ -2564,8 +2571,21 @@ fn decisions_in(text: &str) -> Result<Vec<Value>> {
     if list.is_empty() {
         bail!("no decisions given");
     }
-    // The blank line before the next decision is nobody's text.
     for d in &mut list {
+        // Most likely a line of the text before it that began with "Note:", which took its refs.
+        if d["do"] != "update"
+            && d.get("refs")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            let first = ["title", "why", "summary"].iter().find_map(|k| d.get(*k));
+            bail!(
+                "\"{}: {}\" has no refs. Every decision but an update names its messages, and a line that begins with \"note:\", \"todo:\" and the like starts a decision of its own",
+                d["do"].as_str().unwrap_or_default(),
+                first.and_then(Value::as_str).unwrap_or_default()
+            );
+        }
+        // The blank line before the next decision is nobody's text.
         for v in d.values_mut() {
             if let Value::String(s) = v {
                 *s = s.trim().to_owned();
@@ -2575,6 +2595,9 @@ fn decisions_in(text: &str) -> Result<Vec<Value>> {
     Ok(list.into_iter().map(Value::Object).collect())
 }
 
+/// Whether a session of `role` is shown the `fleet agent` command at `path` ("feed share") in
+/// its help.
+///
 /// The orchestrator decides what it accepts (`tools::handle`, from the caller's agent and task,
 /// never from this), so this only keeps a session's help to what it may use. Shown every command,
 /// an agent reaches for ones it will be refused: a worker that read `fleet agent --help` tried
@@ -4103,7 +4126,7 @@ mod tests {
                  todo: Reply to Ann: the invoice\ndetail: She asks twice.\n\nNote the date: Friday.\nrefs: s:d:3\ns:d:4\ndue: 2026-12-25\n\n\
                  update: T-9\nstatus: done\nbecause: you sent it\n\
                  update: T-3\ndetail:\n\n\
-                 escalate: Outage\nsource: s:c:5\nurgent: yes\n\n\
+                 escalate: Outage\nsource:\n- s:c:5\nurgent: Yes\n\n\
                  note:\nrefs: s:c:6"
             ]),
             (
@@ -4124,6 +4147,8 @@ mod tests {
             "Here are my decisions",
             r#"[{"do": "ignore"}]"#,
             "ignore: x\nrefs: the first one",
+            "todo: Reply to Ann\ndetail: She asks twice.\nNote: by Friday.\nrefs: s:d:3",
+            "escalate: x\nrefs: s:c:5\nurgent: soon",
             "todo: x\ndue: 2026-12-25\ndue: 2026-12-26",
         ] {
             let c = T::try_parse_from(["t", "decide", bad]).unwrap();

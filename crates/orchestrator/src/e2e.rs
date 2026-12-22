@@ -18026,6 +18026,16 @@ async fn secretary_context_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: 
     };
     given("lost", "memchat:D-ivo:other").await;
     given("noted", "memchat:D-ivo:noted").await;
+    // The owner's own, from an account the feed did not recognise then, and does now.
+    given("own", "memchat:D-ivo:other").await;
+    for q in [
+        "update feed_messages set author_id = 'U-ownprobe' where text = 'reset-probe' and msg_id = 'own'",
+        "insert into feed_messages (source, channel_id, msg_id, author, author_id, text, ts, from_owner)
+         values ('memchat', 'D-ivo', 'own-2', 'Owner', 'U-ownprobe', 'mine', extract(epoch from now()), true)",
+        "update todos set evidence_id = 1 where status = 'open'",
+    ] {
+        sqlx::query(q).execute(db).await.unwrap();
+    }
     let earlier: Vec<i64> = sqlx::query_scalar(
         "select id from feed_messages where secretary = 'sent' and text <> 'reset-probe'",
     )
@@ -18043,8 +18053,14 @@ async fn secretary_context_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: 
         states,
         [
             ("lost".to_owned(), "pending".to_owned()),
-            ("noted".to_owned(), "sent".to_owned())
+            ("noted".to_owned(), "sent".to_owned()),
+            ("own".to_owned(), "sent".to_owned())
         ]
+    );
+    assert_eq!(
+        todo(kept).await.evidence_id,
+        None,
+        "what they wrote about it is shown again"
     );
     // The other flows' messages are not the later ones' business.
     sqlx::query("update feed_messages set secretary = 'sent' where id = any($1)")

@@ -1341,9 +1341,10 @@ pub(crate) async fn liveness(o: &Arc<Orchestrator>) -> Result<()> {
         let _held = lock.lock().await;
         mark_restarted(o).await?;
         tasks::reset_builtin(o, SECRETARY_TASK).await?;
+        crate::people::mend_owner_accounts(o).await;
         let replayed = sqlx::query(
             "update feed_messages set secretary = 'pending', replies_seen = null
-              where secretary = 'sent'
+              where secretary = 'sent' and from_owner is not true and text <> ''
                 and created_at > greatest(coalesce($1, '-infinity'), now() - make_interval(hours => $2::int))",
         )
         .bind(last)
@@ -1397,7 +1398,17 @@ pub async fn reset(o: &Arc<Orchestrator>) -> Result<()> {
     let _held = lock.lock().await;
     // Its liveness check counts batches from this fresh start.
     mark_restarted(o).await?;
+    // A batch still on its way is among what is handed again.
+    sqlx::query(
+        "delete from messages where task_id = $1 and run_id is null and from_agent is null
+            and (text like '[Inbox batch%' or text like '[Todo check]%')",
+    )
+    .bind(SECRETARY_TASK)
+    .execute(&o.db)
+    .await?;
     tasks::reset_builtin(o, SECRETARY_TASK).await?;
+    // What the owner wrote before their account was recognised is theirs, not a colleague's.
+    crate::people::mend_owner_accounts(o).await;
     let again = sqlx::query(&format!(
         "with decided as (
            select unnest(refs) as ref from secretary_triage where at > now() - make_interval(hours => $1::int)
@@ -1406,6 +1417,7 @@ pub async fn reset(o: &Arc<Orchestrator>) -> Result<()> {
                   where kind = 'reply' and created_at > now() - make_interval(hours => $1::int))
          update feed_messages m set secretary = 'pending', replies_seen = null
           where m.secretary = 'sent' and m.created_at > now() - make_interval(hours => $1::int)
+            and m.from_owner is not true and m.text <> ''
             and not exists (select 1 from decided d where d.ref = {})",
         crate::capture::REF_SQL
     ))
@@ -1413,6 +1425,10 @@ pub async fn reset(o: &Arc<Orchestrator>) -> Result<()> {
     .execute(&o.db)
     .await?
     .rows_affected();
+    // And what the owner wrote about the open todos.
+    sqlx::query("update todos set evidence_id = null where status = 'open'")
+        .execute(&o.db)
+        .await?;
     o.audit("owner", "secretary.reset", json!({"handed_again": again}))
         .await;
     Ok(())
