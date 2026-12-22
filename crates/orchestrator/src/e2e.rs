@@ -12307,6 +12307,32 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
         "and on the task's page"
     );
 
+    //    A review's plan as agents really write it, grading its findings and re-reading what it
+    //    posted, asks the owner nothing: the habit approves that one too.
+    let graded = review(41, "Review it; the findings are graded.").await;
+    done(graded.id.clone()).await;
+    let (plan, by): (String, Option<String>) = sqlx::query_as(
+        "select payload->>'plan', answer->>'by' from human_items
+          where task_id = $1 and kind = 'plan'",
+    )
+    .bind(&graded.id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(plan.contains("No Blocker or High"), "{plan}");
+    assert!(plan.contains("to confirm"), "{plan}");
+    assert_eq!(
+        by,
+        sqlx::query_scalar::<_, Option<String>>(
+            "select answer->>'by' from human_items where task_id = $1 and kind = 'plan'"
+        )
+        .bind(&fourth.id)
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        "approved by the habit, as the fourth was"
+    );
+
     // 5. A plan that says the owner is wanted still waits for them — the stopper beats the habit.
     let unclear = review(5, "Review it. The acceptance criteria are unclear.").await;
     let plan = wait_for("the unclear plan waits for the owner", || {
@@ -12349,6 +12375,67 @@ async fn habit_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) {
     assert!(checked.is_some(), "looking at a plan counts as evaluating");
     owner_answer(o, plan.id, Answer::Approve).await.unwrap();
     done(unclear.id).await;
+
+    //    Left to the owner three times in a row, the habit says so once, with the reason and the
+    //    way to pause it; a fourth adds nothing, and acting again starts the count over.
+    let skipped = || async {
+        sqlx::query_scalar::<_, i32>("select skipped_in_a_row from habits where id = $1")
+            .bind(habit.id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    let told = || {
+        chat.ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::Send { html, keyboard, topic, notify, .. }
+                        if html.contains(&format!("Your habit H-{} has left", habit.id))
+                            && html.contains("open question")
+                            && !keyboard.is_empty()
+                            && *topic == needs_you
+                            && *notify == Notify::Silent
+                )
+            })
+            .count()
+    };
+    wait_for("the first skip is counted", || async {
+        (skipped().await == 1).then_some(())
+    })
+    .await;
+    for (n, says) in [(42, 0), (43, 1), (44, 1)] {
+        let task = review(n, "Review it. The acceptance criteria are unclear.").await;
+        let plan = wait_for("the unclear plan waits for the owner", || {
+            open_item(db, &task.id, "plan")
+        })
+        .await;
+        let count = n - 40;
+        wait_for("the skip is counted", || async {
+            (i64::from(skipped().await) == count).then_some(())
+        })
+        .await;
+        // Said after it is counted, so given a moment; the last round checks it is not repeated.
+        if says == 1 {
+            wait_for("the habit says it never acts", || async {
+                (told() > 0).then_some(())
+            })
+            .await;
+        }
+        assert_eq!(told(), says, "after {count} in a row");
+        owner_answer(o, plan.id, Answer::Approve).await.unwrap();
+        done(task.id).await;
+    }
+    let acts = review(45, "Review it.").await;
+    done(acts.id).await;
+    assert_eq!(told(), 1, "said once, however many more it left");
+    wait_for("acting starts the count over", || async {
+        (skipped().await == 0).then_some(())
+    })
+    .await;
 
     // 6. One tap takes it back: the habit pauses, and the next plan of that shape waits again.
     //    The button names the task it was posted about, so it cannot stop a later one.

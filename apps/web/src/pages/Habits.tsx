@@ -153,10 +153,12 @@ export default function Habits() {
                 Once a day the orchestrator looks at what you have been deciding and asking for. If
                 the same decision has gone your way three times in a fortnight with nothing sent
                 back for changes, it offers a habit as an ordinary Approve / Reject card — and only
-                your tap creates one. A habit never answers a plan that names a blocker, an open
-                question or an unclear acceptance criterion, never answers while another question of
-                that task is open, and stands aside for good once you send any plan of that shape
-                back. Each one is capped per day (see each habit above), and the card it leaves in
+                your tap creates one. A habit leaves to you a plan whose words say something
+                blocks it, or that has an open question or an unclear acceptance criterion (a
+                review’s “no Blocker or High findings” is none of these), never answers while
+                another question of that task is open, and stands aside for good once you send any
+                plan of that shape back. If it leaves three plans in a row to you, it tells you
+                once. Each one is capped per day (see each habit above), and the card it leaves in
                 the task’s topic has a button that stops the task and pauses the habit.
               </Text>
               <Text as="p" size="2" tone="muted">

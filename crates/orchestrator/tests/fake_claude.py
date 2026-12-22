@@ -462,6 +462,10 @@ for line in iter(sys.stdin.readline, ""):
         plan = "# Plan\n1. Read the diff\n2. Post the review"
         if "unclear" in text:
             plan += "\n\nOpen question: which branch is the target?"
+        # What a real review's plan says, and what once stopped every habit: it asks nobody.
+        if "graded" in text:
+            plan += ("\n\nNo Blocker or High findings, so I approve."
+                     "\n\n## Verification\nRe-fetch the threads to confirm they were posted.")
         r = tool("permission", {"tool_name": "ExitPlanMode", "input": {"plan": plan}})
         out({"type": "plan_decision", "decision": json.loads(r["result"])})
         tool("complete", {"summary": "Reviewed and posted."})

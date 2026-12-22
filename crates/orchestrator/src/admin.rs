@@ -2285,15 +2285,15 @@ pub async fn prepare(o: &Orchestrator, action: AdminAction) -> Result<(AdminActi
                     let summary = format!(
                         "From now on, approve the plan of tasks in project {slug} whose title \
                          looks like {} — you approved {approved} of these by hand in the last {} \
-                         days and sent none back{}. Nothing else changes: a plan that names a \
-                         blocker, an open question or an unclear acceptance criterion still \
-                         waits for you, so does a task with another question of its own open, \
-                         and the habit stands aside for good once you send any plan of this \
-                         shape back. At most 10 a day, each posted in the task's topic with a \
-                         button that stops the task and pauses this. Note that it covers tasks \
-                         I create, including ones I create after reading a ticket or a Slack \
-                         message — their briefs are not part of what you are approving here. \
-                         Learned from: {}.",
+                         days and sent none back{}. Nothing else changes: a plan that says \
+                         something blocks it or is unclear, or has an open question, still \
+                         waits for you, so does a task with another question \
+                         of its own open, and the habit stands aside for good once you send \
+                         any plan of this shape back. At most 10 a day, each posted in the \
+                         task's topic with a button that stops the task and pauses this. Note \
+                         that it covers tasks I create, including ones I create after reading \
+                         a ticket or a Slack message — their briefs are not part of what you \
+                         are approving here. Learned from: {}.",
                         q(&pattern),
                         crate::habits::WINDOW_DAYS,
                         if unseen > 0 {
