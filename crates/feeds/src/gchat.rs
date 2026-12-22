@@ -547,6 +547,8 @@ pub struct GChatSource {
     page_size: u32,
     max_pages_per_space: usize,
     owner_checked: bool,
+    /// Whether the direct messages were looked through for the owner since the start.
+    owner_sought: bool,
     rate_limited_until: Option<Instant>,
     last_errors: Vec<(String, FeedError)>,
 }
@@ -592,6 +594,7 @@ impl GChatSource {
             page_size: 100,
             max_pages_per_space: 10,
             owner_checked: false,
+            owner_sought: false,
             rate_limited_until: None,
             last_errors: Vec::new(),
         }
@@ -686,16 +689,15 @@ impl GChatSource {
         Ok(())
     }
 
-    /// The sender of a direct-message space's single most recent message, or `None` if it has
-    /// none (or the fetch fails, logged and treated the same as none: the space is simply left
-    /// for in-band learning).
-    async fn latest_sender(&self, space: &str) -> Option<RawUser> {
+    /// The senders of a direct-message space's latest messages; none if the fetch fails (logged:
+    /// the space is simply left for in-band learning).
+    async fn latest_senders(&self, space: &str) -> Vec<RawUser> {
         let page: MessagePage = match self
             .client
             .call(
                 reqwest::Method::GET,
                 &format!("{space}/messages"),
-                &[("pageSize", "1"), ("orderBy", "createTime desc")],
+                &[("pageSize", "20"), ("orderBy", "createTime desc")],
                 None,
             )
             .await
@@ -703,27 +705,27 @@ impl GChatSource {
             Ok(p) => p,
             Err(e) => {
                 tracing::debug!(space, error = %e, "google chat: could not peek a direct message space while learning the owner");
-                return None;
+                return Vec::new();
             }
         };
         page.messages
             .into_iter()
-            .find_map(|v| serde_json::from_value::<RawMessage>(v).ok())
-            .and_then(|m| m.sender)
+            .filter_map(|v| serde_json::from_value::<RawMessage>(v).ok()?.sender)
+            .collect()
     }
 
-    /// Learns the owner from direct messages before the cursor starts, so every message
-    /// delivered from then on is tagged correctly from the first one: once `cursor.start` is
-    /// set, `to_feed_message` reads whatever `self.dir.owner()` says *at that moment*, and
+    /// Learns the owner from direct messages before a start's first message is delivered (after a
+    /// restart too: the cursor does not keep who they are), so every message
+    /// is tagged correctly from the first one: `to_feed_message` reads whatever `self.dir.owner()` says *at that moment*, and
     /// there is no way to tell the owner from a direct message's other person except comparing
     /// senders across spaces, which otherwise would not happen until two direct-message spaces
     /// had each produced a live message after startup — mislabelling the owner's own messages
     /// as a third party's in the meantime. One extra, paced request per direct-message space
     /// (bounded: the owner cannot be in more direct-message spaces than exist), stopping as soon
-    /// as the owner is known. Does nothing once the owner is already known (from token-info, a
-    /// prior run's cursor restore, or `with_owner`).
-    async fn bootstrap_owner_from_dms(&self, spaces: &[RawSpace]) {
-        if self.dir.owner().is_some() {
+    /// as the owner is known. Once per start, and not when the owner is already known (from
+    /// token-info or `with_owner`).
+    async fn bootstrap_owner_from_dms(&mut self, spaces: &[RawSpace]) {
+        if self.owner_sought || self.dir.owner().is_some() {
             return;
         }
         for space in spaces
@@ -733,7 +735,8 @@ impl GChatSource {
             if self.dir.owner().is_some() {
                 return;
             }
-            if let Some(sender) = self.latest_sender(&space.name).await {
+            self.owner_sought = true;
+            for sender in self.latest_senders(&space.name).await {
                 self.dir
                     .learn(&space.name, ConversationKind::Direct, &sender);
             }
@@ -875,11 +878,10 @@ impl Source for GChatSource {
             Err(e) => return Err(e),
         };
         self.dir.update_spaces(&spaces);
+        self.bootstrap_owner_from_dms(&spaces).await;
         let Some(start) = self.cursor.start.clone() else {
             // The first poll only marks where watching begins: no message is delivered from
-            // this call. But the owner's identity has to be resolved before that line is drawn
-            // (see `bootstrap_owner_from_dms`), or messages right after it would be mislabelled.
-            self.bootstrap_owner_from_dms(&spaces).await;
+            // this call.
             self.cursor.start = Some(now_rfc3339());
             return Ok(Vec::new());
         };
