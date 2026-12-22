@@ -13,7 +13,7 @@
     "app-shell": {
       "tier": "pro",
       "files": {
-        "app-shell.tsx": "94d078a5c4131c8913c871d156d7efd683f9bb52c43433f2277a3166d14b1f0e"
+        "app-shell.tsx": "bcf10016f7f4eab131793652d74377dd6ed82b2ed2cab9d1538f1270544c73f0"
       },
       "dependencies": [
         "@hugeicons/react",
