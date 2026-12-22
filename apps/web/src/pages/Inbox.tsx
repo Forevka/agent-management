@@ -71,7 +71,8 @@ function Waits({ d, reload }: { d: InboxT; reload: () => Promise<unknown> }) {
   const def = d.batching_default
   const saved = async () => {
     await reload()
-    setDraft({})
+    // What was typed since Save stays.
+    setDraft((now) => (now === draft ? {} : now))
   }
   return (
     <Stack gap="4">

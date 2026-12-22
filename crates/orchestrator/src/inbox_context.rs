@@ -113,8 +113,8 @@ pub async fn set_batching(o: &Orchestrator, b: Option<Batching>) -> Result<()> {
 
 /// Whether the secretary's node runs this release, and so has the commands a batch names
 /// (`decide`, `todo update --because`). Right after a release it does not, until it has updated:
-/// a batch then keeps to what the older one knows. One that never ran has no node yet, and will
-/// start on whichever is there.
+/// a batch then keeps to what the older one knows, as it does while the secretary has no node (it
+/// may start on an older one).
 pub async fn node_is_level(o: &Orchestrator) -> Result<bool> {
     let version: Option<String> = sqlx::query_scalar(
         "select n.app_version from tasks t join nodes n on n.id = t.node_id where t.id = $1",
@@ -122,7 +122,7 @@ pub async fn node_is_level(o: &Orchestrator) -> Result<bool> {
     .bind(SECRETARY_TASK)
     .fetch_optional(&o.db)
     .await?;
-    Ok(version.is_none_or(|v| fleet_proto::node_is_current(&v)))
+    Ok(version.is_some_and(|v| fleet_proto::node_is_current(&v)))
 }
 
 /// Messages shown before a new one to the owner personally, and before one of a channel (there
@@ -618,17 +618,23 @@ pub fn todo_lines(todos: &[OpenTodo], max: usize) -> (String, Vec<&OpenTodo>) {
     (text, whole)
 }
 
-/// Records what the secretary was shown of what the owner wrote, so it starts no other check.
-pub async fn shown(o: &Orchestrator, seen: &[(i64, i64)]) -> Result<()> {
+/// Records what the secretary was shown of what the owner wrote, so it starts no other check. Not
+/// on a todo whose mark has moved since it was read: the secretary gave it another source
+/// meanwhile ([`sources_added`]), whose replies were not in what it was shown.
+pub async fn shown(o: &Orchestrator, seen: &[Seen]) -> Result<()> {
     if seen.is_empty() {
         return Ok(());
     }
-    let (ids, tops): (Vec<i64>, Vec<i64>) = seen.iter().copied().unzip();
+    let ids: Vec<i64> = seen.iter().map(|s| s.todo).collect();
+    let was: Vec<Option<i64>> = seen.iter().map(|s| s.was).collect();
+    let tops: Vec<i64> = seen.iter().map(|s| s.newest).collect();
     sqlx::query(
         "update todos t set evidence_id = greatest(coalesce(t.evidence_id, 0), s.top)
-           from unnest($1::bigint[], $2::bigint[]) as s(id, top) where t.id = s.id",
+           from unnest($1::bigint[], $2::bigint[], $3::bigint[]) as s(id, was, top)
+          where t.id = s.id and t.evidence_id is not distinct from s.was",
     )
     .bind(&ids)
+    .bind(&was)
     .bind(&tops)
     .execute(&o.db)
     .await?;
@@ -666,11 +672,26 @@ pub async fn sources_added(o: &Orchestrator, id: i64, refs: &[String]) -> Result
     Ok(())
 }
 
+/// How far the secretary has seen what the owner wrote about a todo.
+#[derive(Debug, PartialEq)]
+pub struct Seen {
+    todo: i64,
+    /// Its mark (`evidence_id`) when it was read.
+    was: Option<i64>,
+    newest: i64,
+}
+
 /// What [`shown`] is told of `todos`.
-pub fn seen(todos: &[&OpenTodo]) -> Vec<(i64, i64)> {
+pub fn seen(todos: &[&OpenTodo]) -> Vec<Seen> {
     todos
         .iter()
-        .filter_map(|t| Some((t.row.id, t.newest?)))
+        .filter_map(|t| {
+            Some(Seen {
+                todo: t.row.id,
+                was: t.row.evidence_id,
+                newest: t.newest?,
+            })
+        })
         .collect()
 }
 
@@ -763,7 +784,14 @@ mod tests {
         let two = list[0].line().len() + list[2].line().len();
         let (text, shown) = todo_lines(&list, two);
         assert_eq!(ids(&shown), [1, 3]);
-        assert_eq!(seen(&shown), [(1, 9)]);
+        assert_eq!(
+            seen(&shown),
+            [Seen {
+                todo: 1,
+                was: None,
+                newest: 9
+            }]
+        );
         // The one left out still has its title there, so nobody writes it again.
         assert!(
             text.contains("T-2 {\"title\":\"Reply to Alice\"}\n"),

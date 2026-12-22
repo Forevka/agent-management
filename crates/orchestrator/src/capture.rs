@@ -140,7 +140,7 @@ impl CaptureDay {
         self.todos == 0
             && self.updated == 0
             && (self.personal - self.answered >= CAPTURE_PERSONAL
-                || self.messages - self.app_messages >= CAPTURE_MESSAGES)
+                || self.messages - self.app_messages - self.answered >= CAPTURE_MESSAGES)
     }
 
     pub fn line(&self) -> String {
@@ -236,12 +236,9 @@ pub async fn capture_days(
               from todos where created_by = 'secretary' and created_at >= $1 and created_at < $2 group by 1
          ),
          u as (
-            select day, count(*) as n from (
-               select (at at time zone $3)::date as day from secretary_triage
-                where decision = 'todo' and note like '% (updated)' and at >= $1 and at < $2
-               union all
-               select (updated_at at time zone $3)::date from todos
-                where updated_by = 'secretary' and updated_at >= $1 and updated_at < $2) w
+            select (at at time zone $3)::date as day, count(distinct detail->>'todo') as n
+              from audit_log
+             where actor = 'secretary' and action in ('todo.update', 'todo.status') and at >= $1 and at < $2
              group by 1
          )
          select to_char(d.day, 'YYYY-MM-DD'), coalesce(b.n, 0)::int8, coalesce(a.n, 0)::int8,
@@ -1113,6 +1110,13 @@ mod tests {
         };
         assert!(worked(3, 0).stalled());
         assert!(!worked(4, 0).stalled() && !worked(0, 1).stalled());
+        assert!(
+            !CaptureDay {
+                answered: 100,
+                ..day(120, 100, 0)
+            }
+            .stalled()
+        );
         assert!(day(240, 30, 0).line().contains("capture may have stopped"));
         assert!(!day(3, 0, 0).line().contains("capture"));
     }

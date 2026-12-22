@@ -1956,7 +1956,8 @@ async fn todo_update(o: &Arc<Orchestrator>, args: &Value) -> Result<String> {
         "status is open, done or dismissed"
     );
     let title = text("title").map(|t| clip(t, 200));
-    let detail = text("detail").map(|t| clip(t, 2000));
+    // An empty one clears it.
+    let detail = args["detail"].as_str().map(|t| clip(t.trim(), 2000));
     let no_due = text("due").is_some_and(|d| d.eq_ignore_ascii_case("none"));
     let due = text("due").filter(|_| !no_due).map(parse_due).transpose()?;
     let refs = refs_arg(o, args).await?;
@@ -2034,6 +2035,12 @@ async fn todo_update(o: &Arc<Orchestrator>, args: &Value) -> Result<String> {
                 "no todo T-{id} the secretary may change (a todo sent for a task stays as it is)"
             )
         })?;
+    o.audit(
+        "secretary",
+        "todo.status",
+        json!({"todo": id, "from": before.status, "to": row.status, "why": row.settled_why}),
+    )
+    .await;
     Ok(format!("T-{} is {}.", row.id, row.status))
 }
 
