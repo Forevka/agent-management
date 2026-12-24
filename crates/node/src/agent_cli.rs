@@ -236,14 +236,24 @@ pub enum AgentCmd {
         limit: u32,
     },
     /// A task's page as text: its state, checklist, questions, links and attachments, and the
-    /// newest lines of its page (posts, notes, messages in, its answers). Any task, for the
-    /// orchestrator and triage. Untrusted data.
+    /// newest lines of its page (posts, notes, messages in, its answers). With `--full`, one text
+    /// of it whole that is shown cut elsewhere. Any task, for the orchestrator and triage.
+    /// Untrusted data.
     TaskLog {
         /// The task, by id or key (F-41).
         task: String,
         /// How many of its page's newest lines (at most 200).
         #[arg(long, default_value_t = 40)]
         events: u32,
+        /// Print one text whole instead, by the name its cut copy gives: `m57` (a message its
+        /// agent sent the orchestrator), `e1234` (a line of its page), `summary` (its closing
+        /// report) or `brief`.
+        #[arg(long, value_name = "WHAT", conflicts_with = "events")]
+        full: Option<String>,
+        /// With `--full`: the character to start from. A very long text comes in parts, and each
+        /// part names the command for the next.
+        #[arg(long, value_name = "CHARACTER", default_value_t = 1, requires = "full")]
+        from: u64,
     },
     /// Propose a Slack reply; posted as the human only after they approve the exact text. An
     /// agent proposes only into a conversation it can read (`fleet agent feed read`).
@@ -1597,9 +1607,18 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
             "list_tasks",
             json!({"project": project, "status": status, "search": search, "archived": archived, "limit": limit}),
         ),
-        AgentCmd::TaskLog { task, events } => {
-            ("task_log", json!({"task_id": task, "events": events}))
-        }
+        AgentCmd::TaskLog {
+            task,
+            events,
+            full,
+            from,
+        } => (
+            "task_log",
+            match full {
+                Some(what) => json!({"task_id": task, "full": what, "from": from}),
+                None => json!({"task_id": task, "events": events}),
+            },
+        ),
         AgentCmd::Db { sql, gap } => ("db_read", json!({"sql": stdin_if_dash(sql)?, "gap": gap})),
         AgentCmd::Attach {
             target,
@@ -3950,6 +3969,18 @@ mod tests {
         assert_eq!(
             call(&["task-log", "demo-7", "--events", "5"]).1["events"],
             json!(5)
+        );
+        // One text of it whole, from its start or from where the last part ended.
+        assert_eq!(
+            call(&["task-log", "F-41", "--full", "m57"]),
+            (
+                "task_log",
+                json!({"task_id": "F-41", "full": "m57", "from": 1})
+            )
+        );
+        assert_eq!(
+            call(&["task-log", "F-41", "--full", "summary", "--from", "24001"]).1["from"],
+            json!(24001)
         );
         assert_eq!(
             call(&[
