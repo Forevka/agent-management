@@ -626,7 +626,9 @@ impl Orchestrator {
                     crate::secretary::turn_ended(self, &task_id, &run_id, v);
                 }
             }
-            AgentEventKind::Stderr { line } => self.record(&task_id, "err", &line).await?,
+            AgentEventKind::Stderr { line } => {
+                self.record(&task_id, "err", &line).await?;
+            }
             AgentEventKind::Exited { code } => {
                 // Taken first, whatever happens below, so the set never keeps an ended run.
                 let on_purpose = self.closing.lock().unwrap().remove(&run_id);
@@ -1016,7 +1018,7 @@ impl Orchestrator {
         Ok(())
     }
 
-    pub(crate) async fn record(&self, task_id: &str, kind: &str, data: &str) -> Result<()> {
+    pub(crate) async fn record(&self, task_id: &str, kind: &str, data: &str) -> Result<i64> {
         let id: i64 = sqlx::query_scalar(
             "insert into task_events (task_id, kind, data) values ($1, $2, $3) returning id",
         )
@@ -1029,7 +1031,7 @@ impl Orchestrator {
         // order, and a reader only needs to know that something newer than it has seen exists.
         self.events
             .send_modify(|newest| *newest = (*newest).max(id));
-        Ok(())
+        Ok(id)
     }
 
     /// Keeps a text the fleet sent into a task's session (`in`), so its transcript reads as the
@@ -1062,10 +1064,17 @@ impl Orchestrator {
     /// Keeps something said about a task on its page instead of in Telegram: `post` for what its
     /// agent said, `note` for the orchestrator's own words (it started, finished, waits). The
     /// owner reads a task on the web; Telegram is for what needs them.
-    pub async fn note(&self, task: &TaskRow, kind: &str, html: &str) {
+    ///
+    /// The line it became, by which its whole text is read (`history::Whole::Line`), if it was
+    /// kept.
+    pub async fn note(&self, task: &TaskRow, kind: &str, html: &str) -> Option<i64> {
         let text = crate::chat::unhtml(html);
-        if let Err(e) = self.record(&task.id, kind, text.trim()).await {
-            tracing::warn!("keeping a {kind} of {}: {e:#}", task.id);
+        match self.record(&task.id, kind, text.trim()).await {
+            Ok(line) => Some(line),
+            Err(e) => {
+                tracing::warn!("keeping a {kind} of {}: {e:#}", task.id);
+                None
+            }
         }
     }
 

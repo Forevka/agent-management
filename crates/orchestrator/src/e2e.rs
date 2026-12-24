@@ -2530,7 +2530,24 @@ async fn brain_reads_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("at most 20000 are kept"), "{e}");
-    let log = said(brain("task_log", json!({"task_id": task.id, "events": 1})).await);
+    // Nor is one that cannot be kept at all called posted.
+    let e = call_as(o, &agent, &task.id, "post", json!({"text": "half\0gone"}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("NUL character"), "{e}");
+    // A note of one long line is its own title, which the owner's page shows bounded.
+    o.note(&task, "note", &format!("one line {}", "on ".repeat(900)))
+        .await;
+    let page = crate::history::of_task(o, &task.id).await.unwrap().unwrap();
+    let title = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["title"].as_str())
+        .find(|t| t.starts_with("one line "))
+        .unwrap();
+    assert_eq!(title.chars().count(), 600);
+    let log = said(brain("task_log", json!({"task_id": task.id, "events": 2})).await);
     assert!(
         log.contains(&format!("(cut: --full e{post})")) && !log.contains("THE END OF THE POST"),
         "{log}"
@@ -3290,8 +3307,29 @@ async fn agent_to_brain_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         whole.contains(&crate::tasks::untrusted(&report, usize::MAX)),
         "{whole}"
     );
+    // What it is told names the page's own line of this report, which a later one does not
+    // replace, as it does `summary`.
+    let line: i64 = sqlx::query_scalar(
+        "select id from task_events
+          where task_id = 'demo-TWO' and kind = 'note' and data like '✅ Done.%'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    sqlx::query("update tasks set summary = 'A later report.' where id = 'demo-TWO'")
+        .execute(db)
+        .await
+        .unwrap();
+    let kept = said(
+        brain(
+            "task_log",
+            json!({"task_id": two_key, "full": format!("e{line}")}),
+        )
+        .await,
+    );
+    assert!(kept.contains("THE LAST FINDING"), "{kept}");
     let cut = format!(
-        "(Cut: 1500 of {} characters. Read it all with `fleet agent task-log {two_key} --full summary`.)",
+        "(Cut: 1500 of {} characters. Read it all with `fleet agent task-log {two_key} --full e{line}`.)",
         report.chars().count()
     );
     wait_for("the brain hears the report, cut", || async {

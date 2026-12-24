@@ -683,7 +683,8 @@ async fn build(o: &Orchestrator, task_id: &str, jira: bool) -> Result<Option<Val
             ),
             "note" => {
                 let (title, rest) = data.trim().split_once('\n').unwrap_or((data.trim(), ""));
-                let mut e = Entry::new(*at, "note", title.trim()).whole(line);
+                // Which can be a whole message, when that has no second line.
+                let mut e = Entry::new(*at, "note", clip(title.trim(), TEXT)).whole(line);
                 if !rest.trim().is_empty() {
                     e = e.text(rest.trim());
                 }

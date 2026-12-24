@@ -41,6 +41,7 @@ const KEPT_MAX: usize = 20_000;
 /// Refuses a text longer than the fleet keeps, rather than keeping its start and calling that the
 /// text: the agent still has the whole of it, and can attach it.
 fn kept_whole(what: &str, text: &str) -> Result<()> {
+    storable(what, text)?;
     let n = text.chars().count();
     ensure!(
         n <= KEPT_MAX,
@@ -48,6 +49,22 @@ fn kept_whole(what: &str, text: &str) -> Result<()> {
          file (`fleet agent attach <file> --title \"...\"`) and send a shorter one that names it"
     );
     Ok(())
+}
+
+/// Refuses a text Postgres cannot keep: a line of a task's page is kept on a best-effort basis
+/// (`Orchestrator::note`), so the agent would be told its words are there when they are not.
+fn storable(what: &str, text: &str) -> Result<()> {
+    ensure!(
+        !text.contains('\0'),
+        "{what} contains a NUL character, which cannot be kept: send it without"
+    );
+    Ok(())
+}
+
+/// The name a notice of a task's closing report gives it: the line of the page that keeps this
+/// very report. `summary` is only the latest one, once the task is reopened and finishes again.
+fn report_name(line: Option<i64>) -> history::Whole {
+    line.map_or(history::Whole::Summary, history::Whole::Line)
 }
 
 /// Returns `Ok(None)` when the answer comes later (a permission prompt waiting for the human).
@@ -506,6 +523,7 @@ pub(crate) async fn act(
         "ask_agent" => {
             let target_name = args["agent"].as_str().context("agent required")?;
             let text = args["message"].as_str().context("message required")?;
+            storable("the message", text)?;
             // An agent reaches the orchestrator: what only it can do (a ticket, another task, a
             // word to another project), or what the owner told the agent to ask it ("ask
             // orchestrator to create a separate ticket", Q-145, which had no way through and the
@@ -745,6 +763,11 @@ pub(crate) async fn act(
             // brain (the summary is the agent's own words, framed as quoted data); a retry finds
             // the task done already and does not tell it again.
             if finished {
+                // Noted once (a retry adds no second "Done"), and first: what the brain is told
+                // names this line.
+                let line = o
+                    .note(&task, "note", &format!("✅ Done.\n{}", esc(&summary)))
+                    .await;
                 // A merge request the summary gives the address of, when the agent linked none.
                 // Not for a workflow's runs, which each follow work of their own.
                 crate::links::from_summary(o, &task, &summary).await;
@@ -757,7 +780,7 @@ pub(crate) async fn act(
                         agent.name,
                         task.project,
                         tasks::untrusted(&summary, REPORT_SHOWN),
-                        history::cut_note(&task, &summary, REPORT_SHOWN, history::Whole::Summary)
+                        history::cut_note(&task, &summary, REPORT_SHOWN, report_name(line))
                     ),
                 );
                 // The project remembers what was done, whether or not the agent retained
@@ -785,7 +808,6 @@ pub(crate) async fn act(
             {
                 tracing::warn!("skipping {}'s open steps failed: {e:#}", task.id);
             }
-            // Noted once: a retry adds no second "Done".
             if finished {
                 // A finished task asks nothing. Whatever is still open is a question the agent
                 // went on without, and leaving it would keep the owner "needed" for a task that
@@ -794,8 +816,6 @@ pub(crate) async fn act(
                 {
                     tracing::warn!("closing {}'s open questions failed: {e:#}", task.id);
                 }
-                o.note(&task, "note", &format!("✅ Done.\n{}", esc(&summary)))
-                    .await;
             }
             // The session ends after this turn, freeing the node; follow-ups resume it. Not a
             // joined session of the owner's: it stays joined, to scope on to other work (a stop
@@ -829,6 +849,14 @@ pub(crate) async fn act(
                     .rows_affected()
                     == 1;
             if finished {
+                // First, as for `complete`: what the brain is told names this line.
+                let line = o
+                    .note(
+                        &task,
+                        "note",
+                        &format!("📌 Workflow set up.\n{}", esc(&summary)),
+                    )
+                    .await;
                 tasks::notify_brain(
                     o,
                     &task,
@@ -839,7 +867,7 @@ pub(crate) async fn act(
                         task.project,
                         schedule.unwrap_or("on-demand only"),
                         tasks::untrusted(&summary, REPORT_SHOWN),
-                        history::cut_note(&task, &summary, REPORT_SHOWN, history::Whole::Summary)
+                        history::cut_note(&task, &summary, REPORT_SHOWN, report_name(line))
                     ),
                 );
                 crate::memory::remember_outcome(
@@ -865,12 +893,6 @@ pub(crate) async fn act(
                 {
                     tracing::warn!("closing {}'s open questions failed: {e:#}", task.id);
                 }
-                o.note(
-                    &task,
-                    "note",
-                    &format!("📌 Workflow set up.\n{}", esc(&summary)),
-                )
-                .await;
                 if let Err(e) = workflows::start(o, &task, schedule).await {
                     tracing::warn!("setting up {}'s workflow card failed: {e:#}", task.id);
                 }
