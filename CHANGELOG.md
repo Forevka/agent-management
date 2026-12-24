@@ -7,6 +7,14 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **The orchestrator can read an agent's whole message.** A long message, closing report or line of a
+  task's page reached it cut, with no way to read the rest. A cut text now names the command that
+  prints all of it (`fleet agent task-log F-n --full ...`).
+- **Posts and closing reports are kept whole,** up to 20,000 characters (a post was cut at 1,500, a
+  report at 4,000). A longer one is refused, and the agent is told to attach it as a file.
+
+## v0.2.66 — 2026-12-22
+
 - **Triage can put a card to you.** It was told to give the card as JSON, which Claude Code refuses
   in a session that may not ask, as it did the secretary's decisions. `fleet agent card` takes plain
   lines now. Nothing changes while triage is off.
