@@ -7,6 +7,16 @@ below is one release. How to add to this file is in `CLAUDE.md`
 
 ## Unreleased
 
+- **A list of people says when it is cut.** `fleet agent people` stopped at 20 records and called
+  that all of them, so agents took colleagues they know for strangers. It now says "20 of 54", and
+  `--all` lists every one (`--from` continues a long list).
+- **The retrospective sees what it overwrites.** Updating a person's record answers with the old
+  brief, projects and other values it replaced, so a mistake can be put back.
+- **Fewer doubled people.** When someone wrote whose record lacks their user id, the retrospective's
+  digest names the record with the same name instead of saying there is none.
+
+## v0.2.67 — 2026-12-24
+
 - **The orchestrator can read an agent's whole message.** A long message, closing report or line of a
   task's page reached it cut, with no way to read the rest. A cut text now names the command that
   prints all of it (`fleet agent task-log F-n --full ...`).

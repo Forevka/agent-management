@@ -3007,7 +3007,10 @@ async fn people(State(o): State<O>, h: HeaderMap, Query(q): Query<PeopleQuery>) 
         tag: q.tag,
         project: q.project,
         language: q.language,
-        limit: q.limit.unwrap_or(200),
+        limit: Some(match q.limit {
+            Some(n) if n > 0 => n.min(500),
+            _ => 200,
+        }),
     };
     Ok(Json(crate::people::list_json(&o, &filter).await?))
 }

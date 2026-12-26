@@ -6695,6 +6695,24 @@ async fn jira_mirror_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool) {
         !section.contains("me-1"),
         "the owner is nobody's colleague: {section}"
     );
+    // A record with a ticket holder's name but not their account id is pointed at, not hidden.
+    let namesake: i64 =
+        sqlx::query_scalar("insert into people (name) values ('dee commenter') returning id")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    let section = crate::people::jira_section(o, 7).await.unwrap();
+    assert!(
+        section.contains(&format!(
+            "no record by this id, possibly #{namesake} \"dee commenter\""
+        )) && section.contains("· no record\n"),
+        "{section}"
+    );
+    sqlx::query("delete from people where id = $1")
+        .bind(namesake)
+        .execute(db)
+        .await
+        .unwrap();
     let run: i64 = sqlx::query_scalar(
         "insert into retro_runs (day, verdict) values ('jira-people', 'test') returning id",
     )
@@ -14609,6 +14627,116 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
         found.result
     );
     assert!(found.result.contains("untrusted data"));
+
+    // More records than one list shows: the answer says how many there are and how to get the
+    // rest, with a query too, and `all` leaves nobody out.
+    sqlx::query(
+        "insert into people (name, projects)
+         select 'Colleague ' || lpad(n::text, 2, '0'), '{bulk}' from generate_series(1, 25) n",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let records: i64 = sqlx::query_scalar("select count(*) from people")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    for (query, total) in [(None, records), (Some("bulk"), 25)] {
+        let ask = |all: bool| {
+            let args = json!({"query": query, "all": all});
+            let alice = &alice;
+            async move {
+                call_as(o, alice, "demo-BS-1", "people", args)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .result
+            }
+        };
+        let cut = ask(false).await;
+        assert!(
+            cut.starts_with(&format!("20 of {total} people record(s)"))
+                && cut.contains(&format!("other {} are NOT listed: add --all", total - 20)),
+            "{cut}"
+        );
+        assert_eq!(cut.matches("\\\"id\\\":").count(), 20, "{cut}");
+        let whole = ask(true).await;
+        assert!(!whole.contains("NOT listed"), "{whole}");
+        assert_eq!(
+            whole.matches("\\\"id\\\":").count() as i64,
+            total,
+            "{whole}"
+        );
+        assert!(
+            (1..=25).all(|n| whole.contains(&format!("Colleague {n:02}"))),
+            "{whole}"
+        );
+    }
+    // Continuing a long list starts where it is told to, by name, and not past the end.
+    let ask_from = |from: i64| async move {
+        crate::people::tool(o, &json!({"query": "bulk", "all": true, "from": from})).await
+    };
+    let last = ask_from(24).await.unwrap();
+    assert!(
+        last.starts_with("Records 24 to 25 of 25 matching \"bulk\", by name; these are the last")
+            && last.contains("Colleague 24")
+            && last.contains("Colleague 25")
+            && !last.contains("Colleague 23"),
+        "{last}"
+    );
+    assert!(ask_from(26).await.is_err() && ask_from(0).await.is_err());
+    sqlx::query("delete from people where 'bulk' = any(projects)")
+        .execute(db)
+        .await
+        .unwrap();
+
+    // Someone whose record does not have their user id yet: the digest points at the record of
+    // that name instead of saying there is none, and links nothing by itself.
+    sqlx::query(
+        "insert into feed_messages (source, channel_id, msg_id, author, text, ts, author_id, from_owner)
+         values ('slack', 'C-notes', 'olya-1', ' OLYA ', 'hello', 1763000002, 'U0OLYA', false)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let olya: i64 = sqlx::query_scalar("select id from people where name = 'Olya'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let section = crate::people::digest_section(o, 1).await.unwrap();
+    assert!(
+        section.contains(&format!(
+            "\"U0OLYA\" \" OLYA \" · 1 message(s) · no record by this id, possibly #{olya} \"Olya\"\n"
+        )) && section.contains(&format!("· #{zed_id} \"Zed Example\"\n")),
+        "{section}"
+    );
+    let linked: i64 =
+        sqlx::query_scalar("select count(*) from person_contacts where person_id = $1")
+            .bind(olya)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(linked, 0, "a name alone links nobody");
+    // Someone else writing under Zed's name: his record has a Slack id already, and it says so.
+    sqlx::query(
+        "insert into feed_messages (source, channel_id, msg_id, author, text, ts, author_id, from_owner)
+         values ('slack', 'C-notes', 'twin-1', 'Zed  Example', 'hello', 1763000003, 'U0TWIN', false)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let section = crate::people::digest_section(o, 1).await.unwrap();
+    assert!(
+        section.contains(&format!(
+            "possibly #{zed_id} \"Zed Example\" (who has another id here)"
+        )),
+        "{section}"
+    );
+    sqlx::query("delete from feed_messages where msg_id in ('olya-1', 'twin-1')")
+        .execute(db)
+        .await
+        .unwrap();
+
     let one = call_as(o, &alice, "demo-BS-1", "people", json!({"id": zed_id}))
         .await
         .unwrap()
@@ -14658,6 +14786,11 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
             .iter()
             .any(|t| t["tag"] == "night-owl")
     );
+    for (limit, shown) in [("1", 1), ("0", 2), ("-3", 2), ("9999", 2)] {
+        let list = api_get(o, &format!("/api/people?limit={limit}")).await;
+        assert_eq!(list["people"].as_array().unwrap().len(), shown, "{list}");
+        assert_eq!(list["total"], 2);
+    }
     let none = api_get(o, "/api/people?language=en&tag=night-owl").await;
     assert_eq!(none["people"].as_array().unwrap().len(), 0, "{none}");
     let uri = format!("/api/people/{zed_id}");
@@ -14742,13 +14875,20 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     let added = crate::people::retro_write(
         o,
         run,
-        &json!({"id": zed_id, "add_observations": ["Answers within the hour"],
+        &json!({"name": "ZED example", "add_observations": ["Answers within the hour"],
                 "add_contacts": [{"source": "slack", "handle": "@zed-renamed", "native_id": "U0ZED"}],
-                "brief": "Owns the notes and search modules."}),
+                "brief": "Owns the notes and search modules.", "projects": ["notes"]}),
     )
     .await
     .unwrap();
-    assert!(added.contains("Updated #"), "{added}");
+    // By name it is the record that exists, and what the write replaced can be put back.
+    assert!(
+        added.contains(&format!("Updated #{zed_id}"))
+            && added.contains(
+                "brief was \"Owns the notes module.\"; projects were \"notes\", \"Billing\"."
+            ),
+        "{added}"
+    );
     let after: crate::people::Person = sqlx::query_as("select * from people where id = $1")
         .bind(zed_id)
         .fetch_one(db)
@@ -14822,7 +14962,10 @@ async fn people_flow(o: &Arc<Orchestrator>, db: &sqlx::PgPool, chat: &FakeChat) 
     )
     .await
     .unwrap();
-    assert!(same.contains("already says that"), "{same}");
+    assert!(
+        same.contains("already says that") && !same.contains("Replaced"),
+        "{same}"
+    );
     let at_after: chrono::DateTime<chrono::Utc> =
         sqlx::query_scalar("select updated_at from people where id = $1")
             .bind(zed_id)

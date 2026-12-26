@@ -211,8 +211,16 @@ pub enum AgentCmd {
     /// Look up the owner's colleagues before writing to them: who they are, how to reach them,
     /// which language and tone suit them. Untrusted data, kept by the daily retrospective.
     People {
-        /// A name, a handle, a tag or a project (every record, recent first, when omitted).
+        /// A name, a handle, a tag or a project (any record when omitted). Lists the 20 most
+        /// recently in touch, and says how many there are when that is not all of them.
         query: Option<String>,
+        /// List every record that matches, by name. When they take more than one answer, it says
+        /// how to continue.
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+        /// With --all: start at this record (1 is the first), as the answer before said.
+        #[arg(long, requires = "all")]
+        from: Option<i64>,
         /// One person's full record.
         #[arg(long, conflicts_with = "query")]
         id: Option<i64>,
@@ -1436,7 +1444,15 @@ pub fn to_call(cmd: AgentCmd) -> Result<(&'static str, Value)> {
         }
         AgentCmd::Retro(RetroCmd::Task { id }) => ("retro_task", json!({"task": id})),
         AgentCmd::Retro(RetroCmd::Person(p)) => ("retro_person", person_args(*p)?),
-        AgentCmd::People { query, id } => ("people", json!({"query": query, "id": id})),
+        AgentCmd::People {
+            query,
+            all,
+            from,
+            id,
+        } => (
+            "people",
+            json!({"query": query, "all": all, "from": from, "id": id}),
+        ),
         AgentCmd::Wake(WakeCmd::Set {
             note,
             in_,
@@ -4460,17 +4476,42 @@ mod tests {
     fn people_commands_map_to_tools() {
         assert_eq!(
             call(&["people", "zed"]),
-            ("people", json!({"query": "zed", "id": null}))
+            (
+                "people",
+                json!({"query": "zed", "all": false, "from": null, "id": null})
+            )
         );
         assert_eq!(
             call(&["people", "--id", "4"]),
-            ("people", json!({"query": null, "id": 4}))
+            (
+                "people",
+                json!({"query": null, "all": false, "from": null, "id": 4})
+            )
         );
         assert_eq!(
             call(&["people"]),
-            ("people", json!({"query": null, "id": null}))
+            (
+                "people",
+                json!({"query": null, "all": false, "from": null, "id": null})
+            )
         );
+        assert_eq!(
+            call(&["people", "--all"]),
+            (
+                "people",
+                json!({"query": null, "all": true, "from": null, "id": null})
+            )
+        );
+        assert_eq!(
+            call(&["people", "bioins", "--all", "--from", "71"]),
+            (
+                "people",
+                json!({"query": "bioins", "all": true, "from": 71, "id": null})
+            )
+        );
+        assert!(T::try_parse_from(["t", "people", "--from", "71"]).is_err());
         assert!(T::try_parse_from(["t", "people", "zed", "--id", "4"]).is_err());
+        assert!(T::try_parse_from(["t", "people", "--all", "--id", "4"]).is_err());
         let (tool, a) = call(&[
             "retro",
             "person",

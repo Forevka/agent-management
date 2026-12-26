@@ -45,6 +45,12 @@ const CARD_MAX: usize = 1500;
 /// At most this many cards go along with one batch of messages, so a busy channel cannot turn a
 /// batch into a directory.
 const CARDS_MAX: usize = 10;
+/// The `people` tool lists this many records unless it is asked for all of them.
+const LIST_DEFAULT: i64 = 20;
+/// The most characters of records one answer lists, counted once quoted: Claude Code cuts what a
+/// command prints at 30 000, and a list cut there would lose people silently again. Only whole
+/// records are listed, and the answer says when some did not fit.
+const LIST_MAX: usize = 24_000;
 /// The digest lists at most this many of the day's authors.
 const DIGEST_AUTHORS: i64 = 25;
 
@@ -424,7 +430,16 @@ pub struct Filter {
     pub tag: Option<String>,
     pub project: Option<String>,
     pub language: Option<String>,
-    pub limit: i64,
+    /// At most this many records; `None` for every one.
+    pub limit: Option<i64>,
+}
+
+/// A record a search found, with how many it found in all.
+#[derive(sqlx::FromRow)]
+struct Found {
+    #[sqlx(flatten)]
+    person: Person,
+    total: i64,
 }
 
 /// A `LIKE` pattern that finds `q` anywhere, with its own wildcards taken literally.
@@ -437,7 +452,9 @@ fn like(q: &str) -> String {
     )
 }
 
-pub async fn search(o: &Orchestrator, f: &Filter) -> Result<Vec<Person>> {
+/// The records a filter matches, most recently in touch first and at most `f.limit` of them, and
+/// how many it matches in all: a caller that shows a list can then say when it is cut.
+pub async fn search(o: &Orchestrator, f: &Filter) -> Result<(Vec<Person>, i64)> {
     // A handle is looked up without its `@`, so "@zed" finds "zed" and the other way round.
     let q =
         f.q.as_deref()
@@ -447,8 +464,8 @@ pub async fn search(o: &Orchestrator, f: &Filter) -> Result<Vec<Person>> {
     let q = q.map(like);
     let tag_filter = f.tag.as_deref().and_then(tag);
     let language = f.language.as_deref().map(language).transpose()?.flatten();
-    Ok(sqlx::query_as(
-        "select p.* from people p
+    let found: Vec<Found> = sqlx::query_as(
+        "select p.*, count(*) over () as total from people p
           where ($1::text is null
                  or p.name ilike $1 or coalesce(p.position, '') ilike $1
                  or exists (select 1 from unnest(p.tags) t where t ilike $1 or t ilike $2)
@@ -466,9 +483,11 @@ pub async fn search(o: &Orchestrator, f: &Filter) -> Result<Vec<Person>> {
     .bind(tag_filter)
     .bind(f.project.as_deref().map(str::trim).filter(|p| !p.is_empty()))
     .bind(language)
-    .bind(if f.limit <= 0 { 200 } else { f.limit.min(500) })
+    .bind(f.limit)
     .fetch_all(&o.db)
-    .await?)
+    .await?;
+    let total = found.first().map_or(0, |r| r.total);
+    Ok((found.into_iter().map(|r| r.person).collect(), total))
 }
 
 pub async fn get(o: &Orchestrator, id: i64) -> Result<Option<Person>> {
@@ -575,8 +594,69 @@ pub fn line(p: &Person) -> String {
     clip(&s, 300)
 }
 
+/// What a list of records opens with: how many there are and, when it is cut, that it is and how
+/// to see the rest. A reader who took a cut list for the whole would think a known colleague has
+/// no record, and write a second one over the first. `from` is the number of the first record
+/// listed when every one was asked for, `None` for the short list.
+fn list_header(from: Option<usize>, shown: usize, total: usize, query: Option<&str>) -> String {
+    if shown == total {
+        return match query {
+            Some(q) => format!("{total} people record(s) match {q:?}"),
+            None => format!("All {total} people record(s)"),
+        };
+    }
+    let matching = query
+        .map(|q| format!(" matching {q:?}"))
+        .unwrap_or_default();
+    let Some(from) = from else {
+        let narrow = match query {
+            Some(_) => "be more specific",
+            None => "give a name",
+        };
+        return format!(
+            "{shown} of {total} people record(s){matching}, most recently in touch first; the \
+             other {} are NOT listed: add --all, or {narrow}",
+            total - shown
+        );
+    };
+    let last = from + shown - 1;
+    let rest = match total - last {
+        0 => "these are the last".to_owned(),
+        more => format!(
+            "{more} more are NOT listed here: run the same command with --from {}",
+            last + 1
+        ),
+    };
+    format!("Records {from} to {last} of {total}{matching}, by name; {rest}")
+}
+
+/// The records as a JSON list, quoted for an agent, and how many are in it: whole records from
+/// the first, never part of one, as many as fit in `max` characters. The first is always there,
+/// whatever its size.
+fn whole_records(records: &[Value], max: usize) -> (String, usize) {
+    let mut list = String::from("[");
+    // The brackets, and the quotes around the whole.
+    let (mut used, mut shown) = (4, 0);
+    for r in records {
+        let r = r.to_string();
+        // Quoted, a record grows; its own two quotes are not in the list, but a comma is.
+        used += tasks::untrusted(&r, usize::MAX).chars().count() - 1;
+        if shown > 0 && used > max {
+            break;
+        }
+        if shown > 0 {
+            list.push(',');
+        }
+        list.push_str(&r);
+        shown += 1;
+    }
+    list.push(']');
+    (tasks::untrusted(&list, usize::MAX), shown)
+}
+
 /// The read-only `people` tool, every agent's: one person in full (`id`), or the records a
-/// query matches (all of them, recent first, without one).
+/// query matches (any record, without one): the [`LIST_DEFAULT`] most recently in touch, or every
+/// one with `all`, by name and in as many answers as they take (`from` continues).
 pub async fn tool(o: &Orchestrator, args: &Value) -> Result<String> {
     let id = match &args["id"] {
         Value::Null => None,
@@ -603,11 +683,12 @@ pub async fn tool(o: &Orchestrator, args: &Value) -> Result<String> {
         .as_str()
         .map(str::trim)
         .filter(|q| !q.is_empty());
-    let rows = search(
+    let all = args["all"].as_bool().unwrap_or(false);
+    let (mut rows, total) = search(
         o,
         &Filter {
             q: q.map(str::to_owned),
-            limit: 20,
+            limit: (!all).then_some(LIST_DEFAULT),
             ..Default::default()
         },
     )
@@ -620,6 +701,21 @@ pub async fn tool(o: &Orchestrator, args: &Value) -> Result<String> {
             ),
             None => "There are no people records yet.".into(),
         });
+    }
+    let from = match args["from"].as_i64() {
+        Some(n) if all => usize::try_from(n)
+            .ok()
+            .filter(|n| (1..=rows.len()).contains(n))
+            .with_context(|| {
+                format!("from must be 1 to {}: that many records match", rows.len())
+            })?,
+        _ => 1,
+    };
+    if all {
+        // By name: when someone was last in touch changes with every message, and a person who
+        // moved up between two answers would be in neither.
+        rows.sort_by_key(|p| p.name.to_lowercase());
+        rows.drain(..from - 1);
     }
     let ids: Vec<i64> = rows.iter().map(|p| p.id).collect();
     let contacts = contacts_of(o, &ids).await?;
@@ -637,10 +733,10 @@ pub async fn tool(o: &Orchestrator, args: &Value) -> Result<String> {
             })
         })
         .collect();
+    let (list, shown) = whole_records(&list, LIST_MAX);
     Ok(format!(
-        "{} people record(s) ({FRAME}); `fleet agent people --id <n>` shows one in full: {}",
-        rows.len(),
-        tasks::untrusted(&serde_json::to_string(&list)?, 8000)
+        "{} ({FRAME}); `fleet agent people --id <n>` shows one in full: {list}",
+        list_header(all.then_some(from), shown, usize::try_from(total)?, q),
     ))
 }
 
@@ -937,6 +1033,33 @@ pub async fn mend_owner_accounts(o: &Orchestrator) {
 /// (and its instruction) out of the digest, and it cannot push them out either.
 pub const DIGEST_SECTION_MAX: usize = 3000;
 
+/// What the digest says of someone's record: the one with their user id, or else one that only
+/// has their name. A record made before the fleet knew that id would otherwise read as "no
+/// record", and the new record written for them by name would overwrite it. Only a hint: anyone
+/// can choose the name they write under, so nothing is linked until the retrospective has looked,
+/// and a record that already has another user id on this source (`true`) is said to: that is more
+/// likely a namesake, or someone posing as them.
+fn record_note(record: Option<(i64, &str)>, same_name: Option<(i64, &str, bool)>) -> String {
+    match (record, same_name) {
+        (Some((id, name)), _) => format!("#{id} {}", tasks::untrusted(name, 80)),
+        (None, Some((id, name, other_id))) => format!(
+            "no record by this id, possibly #{id} {}{}",
+            tasks::untrusted(name, 80),
+            if other_id {
+                " (who has another id here)"
+            } else {
+                ""
+            }
+        ),
+        (None, None) => "no record".into(),
+    }
+}
+
+/// What `possibly #n` ([`record_note`]) asks of the retrospective: said once, since the lines
+/// share a small space.
+const SAME_NAME: &str = "\"possibly #n\" is a record of that name without this user id: if what \
+     they wrote shows it is them, add the contact to it with `--id n`. ";
+
 /// The digest's People section: who wrote in the owner's conversations over the window, with
 /// whether each has a record yet, so the retrospective knows whom to create or update. Bounded
 /// (authors are listed while they fit, the instruction always comes last), and the names are
@@ -959,40 +1082,66 @@ pub async fn digest_section(o: &Orchestrator, days: i64) -> Result<String> {
     // The owner is not a colleague to keep a record of. Their messages say so since this table
     // learned it (`from_owner`); older rows are told apart as before: the owner's own messages
     // are not queued for the secretary unless they are in a triage channel.
-    let authors: Vec<(String, String, Option<String>, i64, Option<i64>, Option<String>)> =
-        sqlx::query_as(
-            "select m.source, m.author_id, max(m.author), count(*)::int8, max(p.id), max(p.name)
-               from feed_messages m
-               left join person_contacts c on c.source = m.source and c.native_id = m.author_id
-               left join people p on p.id = c.person_id
-              where m.created_at > now() - make_interval(days => $1::int) and m.author_id is not null
-                and coalesce(not m.from_owner,
-                             m.secretary is not null
-                             or exists (select 1 from feed_channels f
-                                         where f.source = m.source and f.channel_id = m.channel_id and f.triage))
-                and not exists (select 1 from feed_messages f
-                                 where f.from_owner and f.source = m.source and f.author_id = m.author_id)
-              group by m.source, m.author_id
-              order by count(*) desc, m.source, m.author_id
-              limit $2",
-        )
-        .bind(days as i32)
-        .bind(DIGEST_AUTHORS)
-        .fetch_all(&o.db)
-        .await?;
+    #[allow(clippy::type_complexity)]
+    let authors: Vec<(
+        String,
+        String,
+        Option<String>,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        bool,
+    )> = sqlx::query_as(
+        "select x.source, x.author_id, x.author, x.n, x.person, x.person_name, s.id, s.name,
+                exists (select 1 from person_contacts c
+                         where c.person_id = s.id and c.source = x.source and c.native_id is not null)
+           from (
+               select m.source, m.author_id, max(m.author) as author, count(*)::int8 as n,
+                      max(p.id) as person, max(p.name) as person_name,
+                      array_agg(distinct lower(btrim(regexp_replace(m.author, '\\s+', ' ', 'g')))) as names
+                 from feed_messages m
+                 left join person_contacts c on c.source = m.source and c.native_id = m.author_id
+                 left join people p on p.id = c.person_id
+                where m.created_at > now() - make_interval(days => $1::int) and m.author_id is not null
+                  and coalesce(not m.from_owner,
+                               m.secretary is not null
+                               or exists (select 1 from feed_channels f
+                                           where f.source = m.source and f.channel_id = m.channel_id and f.triage))
+                  and not exists (select 1 from feed_messages f
+                                   where f.from_owner and f.source = m.source and f.author_id = m.author_id)
+                group by m.source, m.author_id
+                order by count(*) desc, m.source, m.author_id
+                limit $2
+             ) x
+           -- Without a record by user id: one with a name they wrote under.
+           left join lateral (
+               select p.id, p.name from people p
+                where lower(p.name) = any(x.names) order by p.id limit 1
+             ) s on x.person is null
+          order by x.n desc, x.source, x.author_id",
+    )
+    .bind(days as i32)
+    .bind(DIGEST_AUTHORS)
+    .fetch_all(&o.db)
+    .await?;
     let lines: Vec<String> = authors
         .iter()
-        .map(|(source, id, name, n, person, person_name)| {
-            let record = match (person, person_name) {
-                (Some(p), Some(name)) => format!("#{p} {}", tasks::untrusted(name, 80)),
-                _ => "no record".into(),
-            };
-            format!(
-                "- {source} {} {} · {n} message(s) · {record}\n",
-                tasks::untrusted(id, 60),
-                tasks::untrusted(name.as_deref().unwrap_or("?"), 80),
-            )
-        })
+        .map(
+            |(source, id, name, n, person, person_name, same, same_name, other_id)| {
+                let record = record_note(
+                    person.zip(person_name.as_deref()),
+                    same.zip(same_name.as_deref())
+                        .map(|(p, n)| (p, n, *other_id)),
+                );
+                format!(
+                    "- {source} {} {} · {n} message(s) · {record}\n",
+                    tasks::untrusted(id, 60),
+                    tasks::untrusted(name.as_deref().unwrap_or("?"), 80),
+                )
+            },
+        )
         .collect();
     Ok(people_section(records, &lines, o.cfg.retro.max_people))
 }
@@ -1018,8 +1167,14 @@ pub async fn jira_section(o: &Orchestrator, days: i64) -> Result<String> {
         i64,
         Option<i64>,
         Option<String>,
+        Option<i64>,
+        Option<String>,
+        bool,
     )> = sqlx::query_as(
-        "select * from (
+        "select x.*, s.id, s.name,
+                exists (select 1 from person_contacts c
+                         where c.person_id = s.id and c.source = 'jira' and c.native_id is not null)
+           from (
                select u.account_id, u.display_name, u.time_zone, u.projects,
                       (select count(*) from jira_issues i
                         where i.assignee_id = u.account_id and i.gone_at is null) as assigned,
@@ -1035,9 +1190,12 @@ pub async fn jira_section(o: &Orchestrator, days: i64) -> Result<String> {
                 where u.last_seen > now() - make_interval(days => $1::int)
                   and not exists (select 1 from jira_accounts a where a.account_id = u.account_id)
              ) x
+             -- Without a record by account id: one with their name.
+             left join people s on x.person is null and lower(s.name) = lower(btrim(regexp_replace(x.display_name, '\\s+', ' ', 'g')))
              -- People without a record first, so the section keeps surfacing new ones rather
              -- than the same busiest, already recorded, every day.
-             order by (person is null) desc, assigned + reported + commented desc, display_name
+             order by (x.person is null) desc, x.assigned + x.reported + x.commented desc,
+                      x.display_name
              limit $2",
     )
     .bind(days.max(1) as i32)
@@ -1046,11 +1204,11 @@ pub async fn jira_section(o: &Orchestrator, days: i64) -> Result<String> {
     .await?;
     let lines: Vec<String> = rows
         .iter()
-        .map(|(id, name, tz, projects, assigned, reported, commented, person, person_name)| {
-            let record = match (person, person_name) {
-                (Some(p), Some(n)) => format!("#{p} {}", tasks::untrusted(n, 80)),
-                _ => "no record".into(),
-            };
+        .map(|(id, name, tz, projects, assigned, reported, commented, person, person_name, same, same_name, other_id)| {
+            let record = record_note(
+                person.zip(person_name.as_deref()),
+                same.zip(same_name.as_deref()).map(|(p, n)| (p, n, *other_id)),
+            );
             format!(
                 "- jira {} {} · tz {} · holds {assigned}, filed {reported}, commented on {commented} ticket(s) · projects {} · {record}\n",
                 tasks::untrusted(id, 60),
@@ -1068,14 +1226,16 @@ pub fn jira_people_section(lines: &[String]) -> String {
     let head = "\n## People seen in Jira\nWho holds, filed or commented on the projects' tickets \
                 lately (account id, name — third-party data —, time zone, what they did, projects, \
                 their record):\n";
-    let tail = "Record them with `fleet agent retro person` like the people above (the same cap), \
-                with the contact `{\"source\": \"jira\", \"native_id\": \"<account id>\", \
-                \"handle\": \"<name>\"}` and their projects; their time zone and what they do on \
+    let tail = format!(
+        "{SAME_NAME}Record them with `fleet agent retro person` like the people above (the same cap), \
+                with the contact `{{\"source\": \"jira\", \"native_id\": \"<account id>\", \
+                \"handle\": \"<name>\"}}` and their projects; their time zone and what they do on \
                 the tickets (who files the bugs, who reviews, who owns which area) are observations. \
                 Jira gives no job titles: write a position only when something they wrote says it. \
                 Merge with an existing record of the same person rather than make a second. \
                 Skip automation, bots and app accounts (Jira Automation, integrations): they \
-                are nobody.\n";
+                are nobody.\n"
+    );
     let mut s = head.to_owned();
     if lines.is_empty() {
         s.push_str("Nobody new.\n");
@@ -1092,7 +1252,7 @@ pub fn jira_people_section(lines: &[String]) -> String {
         used += n;
         s.push_str(l);
     }
-    s.push_str(tail);
+    s.push_str(&tail);
     s
 }
 
@@ -1105,7 +1265,7 @@ pub fn people_section(records: i64, lines: &[String], max_writes: i64) -> String
          third-party data):\n"
     );
     let tail = format!(
-        "After your review, keep these records with `fleet agent retro person` (at most \
+        "{SAME_NAME}After your review, keep these records with `fleet agent retro person` (at most \
          {max_writes} writes this run): create or update the people above and anyone the \
          material or your memory (`fleet agent memory recall`) tells you about, recording only \
          what the material supports. Read what each of them wrote (`fleet agent feed search` \
@@ -1132,6 +1292,60 @@ pub fn people_section(records: i64, lines: &[String], max_writes: i64) -> String
     }
     s.push_str(&tail);
     s
+}
+
+/// The values a write replaced or cleared, as they were, so an overwrite nobody meant shows in the
+/// answer and can be undone from it. Nothing for a field that was empty, nor for a new contact.
+/// Observations and tags are never replaced, only added or removed by their own text, so whoever
+/// removed one has it already; `last_interaction` only moves forward and could not be put back.
+fn replaced(before: &Person, after: &Person, was: &[ContactRow], is: &[ContactRow]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (field, old, new, max) in [
+        ("name", Some(&before.name), Some(&after.name), NAME_MAX),
+        (
+            "position",
+            before.position.as_ref(),
+            after.position.as_ref(),
+            POSITION_MAX,
+        ),
+        (
+            "brief",
+            before.brief.as_ref(),
+            after.brief.as_ref(),
+            BRIEF_MAX,
+        ),
+        (
+            "language",
+            before.language.as_ref(),
+            after.language.as_ref(),
+            NAME_MAX,
+        ),
+    ] {
+        if let Some(old) = old
+            && Some(old) != new
+        {
+            out.push(format!("{field} was {}", tasks::untrusted(old, max)));
+        }
+    }
+    if !before.projects.is_empty() && before.projects != after.projects {
+        let old: Vec<String> = before
+            .projects
+            .iter()
+            .map(|p| tasks::untrusted(p, PROJECT_MAX))
+            .collect();
+        out.push(format!("projects were {}", old.join(", ")));
+    }
+    for (source, native_id, handle) in was.iter().filter(|c| !is.contains(c)) {
+        let id = native_id
+            .as_deref()
+            .map(|id| format!(" (user id {})", tasks::untrusted(id, NATIVE_ID_MAX)))
+            .unwrap_or_default();
+        out.push(format!(
+            "the {source} contact was {}{id}",
+            tasks::untrusted(handle, HANDLE_MAX)
+        ));
+    }
+    out
 }
 
 /// `retro_person`: the retrospective creates or updates one record. By `id`, or by `name` (the
@@ -1257,8 +1471,18 @@ pub async fn retro_write(o: &Orchestrator, run: i64, args: &Value) -> Result<Str
     } else if changed.is_empty() {
         format!("{who} already says that. {left} write(s) left this run.")
     } else {
+        let old = replaced(&before, &p, &was, &is);
+        let old = if old.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Replaced (the old values, untrusted data; write them back if you did not mean \
+                 to): {}.",
+                old.join("; ")
+            )
+        };
         format!(
-            "Updated {who}: {}. {left} write(s) left this run.",
+            "Updated {who}: {}. {left} write(s) left this run.{old}",
             changed.join(", ")
         )
     })
@@ -1541,7 +1765,7 @@ pub fn json(p: &Person, contacts: &[Contact]) -> Value {
 /// The list page: the people a filter matches, and the tags and projects in use (with how often),
 /// which is where the owner sees which tags recur and deserve a field of their own.
 pub async fn list_json(o: &Orchestrator, f: &Filter) -> Result<Value> {
-    let rows = search(o, f).await?;
+    let (rows, _) = search(o, f).await?;
     let contacts = contacts_of(o, &rows.iter().map(|p| p.id).collect::<Vec<_>>()).await?;
     let total: i64 = sqlx::query_scalar("select count(*) from people")
         .fetch_one(&o.db)
@@ -2049,6 +2273,147 @@ mod tests {
         }
         p.observations = vec!["x".repeat(OBSERVATION_MAX); MAX_OBSERVATIONS];
         assert!(super::card(&p, &[]).chars().count() <= CARD_MAX);
+    }
+
+    /// A cut list says so, with the true total and how to see the rest; a whole one says that.
+    #[test]
+    fn a_list_says_when_it_is_cut() {
+        assert_eq!(
+            list_header(None, 20, 54, None),
+            "20 of 54 people record(s), most recently in touch first; the other 34 are NOT \
+             listed: add --all, or give a name"
+        );
+        assert_eq!(
+            list_header(None, 20, 31, Some("bioins")),
+            "20 of 31 people record(s) matching \"bioins\", most recently in touch first; the \
+             other 11 are NOT listed: add --all, or be more specific"
+        );
+        assert_eq!(
+            list_header(Some(1), 54, 54, None),
+            "All 54 people record(s)"
+        );
+        assert_eq!(
+            list_header(None, 3, 3, Some("zed")),
+            "3 people record(s) match \"zed\""
+        );
+        // Every record was asked for, and they take more than one answer.
+        assert_eq!(
+            list_header(Some(1), 70, 200, None),
+            "Records 1 to 70 of 200, by name; 130 more are NOT listed here: run the same command \
+             with --from 71"
+        );
+        assert_eq!(
+            list_header(Some(141), 60, 200, Some("bioins")),
+            "Records 141 to 200 of 200 matching \"bioins\", by name; these are the last"
+        );
+    }
+
+    /// What does not fit is left out whole, each answer stays under what Claude Code prints of a
+    /// command, and following the answers reads every record once.
+    #[test]
+    fn a_list_holds_whole_records_and_continues_where_it_stopped() {
+        let records: Vec<Value> = (0..200)
+            .map(|i| json!({"id": i, "name": format!("Є \"{i}\""), "handles": vec!["slack @someone (U0123ABC)"; 5]}))
+            .collect();
+        let read = |s: &str| -> Vec<Value> {
+            serde_json::from_str(&serde_json::from_str::<String>(s).unwrap()).unwrap()
+        };
+        let (mut seen, mut answers) = (Vec::new(), 0);
+        while seen.len() < records.len() {
+            let (s, shown) = whole_records(&records[seen.len()..], LIST_MAX);
+            assert!(s.chars().count() <= LIST_MAX, "{}", s.chars().count());
+            let page = read(&s);
+            assert_eq!(page.len(), shown);
+            seen.extend(page);
+            answers += 1;
+        }
+        assert_eq!(seen, records);
+        assert!(answers > 1, "the test needs more than one answer's worth");
+        assert_eq!(whole_records(&records, 1).1, 1, "one is always shown");
+        assert_eq!(whole_records(&[], 10), ("\"[]\"".to_owned(), 0));
+    }
+
+    /// An overwrite can be undone from the answer; adding to a record has nothing to undo.
+    #[test]
+    fn replaced_values_are_given_back() {
+        let mut before = person();
+        before.brief = Some("Owns notes.\nReviews \"search\".".into());
+        before.projects = vec!["notes".into(), "billing".into()];
+        before.language = Some("uk".into());
+        let contact = |handle: &str| {
+            (
+                "slack".to_owned(),
+                Some("U0ZED".to_owned()),
+                handle.to_owned(),
+            )
+        };
+        let mut after = before.clone();
+        after.name = "Zed E.".into();
+        after.position = Some("Backend lead".into());
+        after.brief = Some("Something else".into());
+        after.projects = vec!["notes".into()];
+        after.language = None;
+        assert_eq!(
+            replaced(&before, &after, &[contact("@zed")], &[contact("@zed2")]),
+            [
+                "name was \"Zed Example\"",
+                "brief was \"Owns notes.\\nReviews \\\"search\\\".\"",
+                "language was \"uk\"",
+                "projects were \"notes\", \"billing\"",
+                "the slack contact was \"@zed\" (user id \"U0ZED\")",
+            ],
+            "a position that was empty has no old value"
+        );
+        let mut added = before.clone();
+        added.position = Some("Backend lead".into());
+        added.observations = vec!["Works late".into()];
+        added.tags = vec!["night-owl".into()];
+        let nothing: Vec<String> = vec![];
+        assert_eq!(
+            replaced(
+                &before,
+                &added,
+                &[contact("@zed")],
+                &[contact("@zed"), contact("@other")]
+            ),
+            nothing
+        );
+        // A brief as long as one may be comes back whole.
+        before.brief = Some("b".repeat(BRIEF_MAX));
+        let old = replaced(&before, &after, &[], &[]).join(" ");
+        assert!(old.contains(&"b".repeat(BRIEF_MAX)));
+    }
+
+    /// Someone whose record has only their name is not "no record", and is not linked either.
+    #[test]
+    fn the_digest_points_at_a_record_of_the_same_name() {
+        assert_eq!(
+            record_note(Some((4, "Zed")), Some((9, "Zed", false))),
+            "#4 \"Zed\"",
+            "the user id decides"
+        );
+        assert_eq!(record_note(None, None), "no record");
+        assert_eq!(
+            record_note(None, Some((36, "Zed\n- slack", false))),
+            "no record by this id, possibly #36 \"Zed\\n- slack\"",
+            "a name cannot add a line"
+        );
+        assert_eq!(
+            record_note(None, Some((36, "Zed", true))),
+            "no record by this id, possibly #36 \"Zed\" (who has another id here)"
+        );
+        // A day of such people still fits, with what to do about them said once.
+        let lines: Vec<String> = (0..DIGEST_AUTHORS)
+            .map(|i| {
+                let note = record_note(None, Some((i, "Zed Example", false)));
+                format!("- slack \"U0{i:07}\" \"Zed Example\" · 3 message(s) · {note}\n")
+            })
+            .collect();
+        let s = people_section(54, &lines, 30);
+        assert!(s.chars().count() <= DIGEST_SECTION_MAX);
+        assert_eq!(s.matches(SAME_NAME).count(), 1);
+        assert!(s.matches("possibly #").count() >= 15, "{s}");
+        assert!(jira_people_section(&lines).contains(SAME_NAME));
     }
 
     #[test]
